@@ -237,17 +237,54 @@ stateDiagram-v2
 | `vine status [<task_id>] [--json]` | Inspects commits ahead/behind, metadata filtering, and lifecycle state. | `vine status --json` |
 | `vine collisions [--json]` | Forecasts file footprint overlaps across active strands before merge. | `vine collisions --json` |
 | `vine gate [--skeleton] [--json] [-- <cmd...>]` | Evaluates Keys 1 & 2 (mechanical merge-tree, live test suite, and changelog). Supports `--skeleton` (allows interface stubs without consumers, permits `UNIMPLEMENTED_CONTRACT`), `--allow-no-changelog`, `--ensure-unreleased`, and `-- <cmd...>`. | `vine gate --skeleton --json` |
-| `vine submit [--skeleton] [--author <agent_id>] [--commit <msg>] [--listen]` | Worker command: evaluates Keys 1 & 2, auto-commits dirty working tree if requested, transitions strand to `READY_FOR_AUDIT`, and optionally enters foreground listener. Pass `--skeleton` for pre-plan contract stubs. `--author` requires a unique agent ID (e.g. `rhizo-sequoia` from `rhizo name`), NEVER a role title like `implementer`. | `vine submit --skeleton --author rhizo-sequoia --commit "feat: contract skeleton" --listen` |
-| `vine audit inspect [<task_id>] [--json]` | Independent Auditor command: prints full production diff into auditor context and stamps `inspected_tree_sha` in Redis (mandatory before `approve`). | `vine audit inspect <task_id>` |
-| `vine audit status` | Queries current audit state, author, auditor, and rejection reasons. | `vine audit status --json` |
-| `vine audit approve --auditor <agent_id> --evidence <text> [--ticket <hex>]` | Independent Auditor command: verifies Five Pillars, Keys 1 & 2, prior diff inspection (`inspected_tree_sha == merge_tree_sha`), delivery ticket, and substantive verification evidence citing changed files (>= 20 chars; cannot be bypassed with `--force`), stamps cryptographic `audit_token`, and marks `AUDIT_RATIFIED`. `--auditor` requires a unique agent ID (e.g. `rhizo-kestrel` from `rhizo name`), NEVER a role title like `auditor`. The Auditor only ratifies Key 3; the Lead Orchestrator executes `vine weave` (the Auditor is NEVER a merge clerk). | `vine audit approve <task_id> --auditor rhizo-kestrel --ticket <hex> --evidence "Verified src/foo.nim:bar and tests/test_foo.py"` |
-| `vine audit reject --reason <text> --auditor <agent_id>` | Independent Auditor command: marks strand `AUDIT_REJECTED` and records defects for worker remediation. | `vine audit reject --reason "Missing consumer wire" --auditor rhizo-kestrel` |
+| `vine submit [task_id\|path] [--author <agent_id>] [--commit <msg>] [--test-command <cmd>] [--timeout <sec>] [--allow-no-changelog] [--listen] [--json]` | Worker command: evaluates Keys 1 & 2, auto-commits dirty working tree if requested, transitions strand to `READY_FOR_AUDIT`, dispatches `STRAND_SUBMITTED` in Rhizo, and optionally enters foreground listener. `--author` requires a unique agent ID (e.g. `rhizo-sequoia` from `rhizo name`), NEVER a role title unless `--allow-role-id` is set. See full flag reference below. | `vine submit task-101 --author rhizo-sequoia --commit "feat: implement api" --allow-no-changelog --timeout 120 --listen` |
+| `vine audit inspect [task_id\|path] [--dir <path>] [--json]` | Independent Auditor command: prints full production diff into auditor context and stamps `inspected_tree_sha` in Redis (mandatory before `approve`). | `vine audit inspect <task_id>` |
+| `vine audit status [task_id\|path] [--dir <path>] [--json]` | Queries current audit state, author, auditor, and rejection reasons. | `vine audit status <task_id> --json` |
+| `vine audit approve [task_id\|path] --auditor <agent_id> --ticket <hex> --evidence <text>` | Independent Auditor command: verifies Five Pillars, Keys 1 & 2, prior diff inspection (`inspected_tree_sha == merge_tree_sha`), delivery ticket, and substantive verification evidence citing changed files (>= 20 chars; `--force` is banned on `approve`), stamps cryptographic `audit_token`, and marks `AUDIT_RATIFIED`. `--weave` is prohibited (exit code 2; Auditor Merge-Clerk Decoupling — Lead Orchestrator executes `vine weave`). | `vine audit approve <task_id> --auditor rhizo-kestrel --ticket <hex> --evidence "Verified src/foo.nim:bar and tests/test_foo.nim"` |
+| `vine audit reject [task_id\|path] --auditor <agent_id> --reason <text> [--ticket <hex>] [--findings <file>]` | Independent Auditor command: marks strand `AUDIT_REJECTED` and records defects for worker remediation (`--force` / `-f` allowed on `reject` only). | `vine audit reject <task_id> --auditor rhizo-kestrel --ticket <hex> --reason "Missing consumer wire"` |
+| `vine audit set-ticket <task_id\|path> <ticket_hex> [--auditor <agent_id>]` | Stores SHA-256 hash of a delivery ticket in Redis strand metadata (`audit_ticket_hash` and optional `audit_ticket_hash:<auditor>`). | `vine audit set-ticket <task_id> <16-hex> --auditor rhizo-kestrel` |
 | `vine weave [--allow-unaudited]` | Fast-forwards verified and ratified strand into trunk and prunes workspace. Blocks un-audited strands unless `--allow-unaudited` or `--force`. | `vine weave` |
 | `vine changelog [entry]` | Appends entry to changelog under `## [Unreleased]`. Supports `--ensure-unreleased`, `--section <sec>`, and `--check`. | `vine changelog "Add feature"` |
 | `vine list` | Displays active strands, branch mappings, and manifests. | `vine list` |
 | `vine sync` | Re-synchronizes diverged canonical trunk changes into active strand. | `vine sync` |
 | `vine prune [--max-age <hours>]` | Garbage collects stale, merged, or abandoned strands. | `vine prune` |
 | `vine guide <install\|check\|uninstall>` | Manages the Vine Coordination Guide in `AGENTS.md`. | `vine guide install` |
+
+### Complete `vine submit` & `vine audit` Flag Reference
+
+- **`vine submit` Flags**:
+  - `[task_id|path]`: Optional positional target strand ID or directory path (defaults to current strand directory).
+  - `--dir <path>` (`-d`): Explicit path to strand directory.
+  - `--task <id>` (aliases `--task-id`, `--strand`): Explicit target task/strand ID.
+  - `--author <agent_id>` (aliases `--agent`, `--worker`, `--agent-id`, `--id`): Unique agent ID (e.g. `rhizo-sequoia` from `rhizo name`; never a role title unless `--allow-role-id`).
+  - `--commit <msg>` (`-m`, `--message`): Auto-commit dirty strand changes before evaluating Keys 1 & 2.
+  - `--listen` (`-l`): Arm single-shot `rhizo listen` after successful submission.
+  - `--timeout <sec>` (`-t`): Override semantic test execution timeout in seconds.
+  - `--test-command <cmd>` (or trailing `-- <cmd...>`): Override detected/`vine.toml` test runner command.
+  - `--allow-no-tests`: Allow passing Key 2 when no test runner is detected.
+  - `--allow-test-only`: Bypass Two-Point Diff restriction on test-only changes.
+  - `--allow-no-changelog`: Bypass mandatory `## [Unreleased]` changelog update check (`GATE_CHANGELOG_VIOLATION`, exit 5).
+  - `--allow-defeat-devices`: Bypass prompt-interceptor / defeat-device scanner (`ExitGateDefeatDeviceViolation`, exit 7).
+  - `--allow-role-id`: Allow generic role titles as `--author`.
+  - `--skeleton`: Pre-plan contract skeleton mode (permits `UNIMPLEMENTED_CONTRACT` stubs and interface-only skeletons).
+  - `--no-notify`: Silence `STRAND_SUBMITTED` Redis/Rhizo notifications.
+  - `--json`: Output submission result as JSON.
+
+- **`vine audit` Flags (`approve|ratify|reject|inspect|status` and `set-ticket`)**:
+  - `vine audit <approve|ratify|reject|inspect|status> [task_id|path]` and `vine audit set-ticket <task_id|path> <ticket_hex> [--auditor <agent_id>]`
+  - `--task <id>` (aliases `--task-id`, `--strand`): Target task/strand ID.
+  - `--auditor <agent_id>` (aliases `--agent`, `--agent-id`, `--id`): Unique auditor agent ID (e.g. `rhizo-kestrel` from `rhizo name`; never a role title unless `--allow-role-id`).
+  - `--ticket <hex>` (alias `--token`): Delivery ticket hex from `rhizo listen` / `rhizo drain` (`STRAND_SUBMITTED` delivery; strictly required on `approve`).
+  - `--evidence <text>` (alias `--notes`): Substantive verification evidence citing changed files and symbols (>= 20 chars; strictly required on `approve`).
+  - `--reason <text>`: Defect summary / rejection reason (strictly required on `reject`).
+  - `--findings <file>`: Path to audit findings file on `reject` (or inline reason text fallback).
+  - `--dir <path>` (`-d`): Explicit path to strand directory.
+  - `--listen` (`-l`): Arm single-shot `rhizo listen` after audit completion.
+  - `--allow-role-id`: Allow generic role titles as `--auditor`.
+  - `--force` (`-f`): Bypass delivery ticket verification on **`reject` only** — strictly **banned on `approve`**.
+  - `--no-notify`: Silence `AUDIT_RATIFIED` / `AUDIT_REJECTED` Rhizo notifications.
+  - `--json`: Output audit result as JSON.
+  - **`--weave` Prohibition**: Passing `--weave` on `vine audit approve` or `vine audit ratify` is strictly prohibited and rejected with exit code 2 under **Auditor Merge-Clerk Decoupling**; the Lead Orchestrator executes `vine weave`.
 
 ---
 
@@ -280,6 +317,16 @@ vine submit --author <agent_id>
 > [!CRITICAL]
 > **THE WORKER IS NOT THE AUDITOR**: Workers are strictly forbidden from approving their own strands. Calling `vine audit approve` with the same identity as author fails with exit code 6 (`ExitGateAuditViolation`).
 > **UNIQUE AGENT IDs, NOT ROLE NAMES (`ERR_ROLE_AS_ID`)**: `--author` and `--auditor` strictly require your session's unique codename ID (e.g. `rhizo-sequoia`, `rhizo-kestrel` allocated via `rhizo name`). Passing generic role titles (`implementer`, `auditor`, `architect`, etc.) is mechanically rejected with `ERR_ROLE_AS_ID` (exit code 1).
+
+> [!CRITICAL]
+> **Pre-Submit Auditor Registration Invariant & Per-Auditor `audit_ticket` Minting**:
+> - `vine submit` mints cryptographic 16-hex `audit_ticket`s (`audit_ticket_hash:<agent_id>`) via `STRAND_SUBMITTED` delivery in Rhizo **only for agents already registered on the project in Rhizo at the moment `vine submit` runs**; a manual `rhizo send` from an orchestrator does **not** mint a `vine` `audit_ticket`.
+> - **Pre-Submit Auditor Registration Invariant**: The designated independent `@auditor` MUST register in Rhizo (`rhizo open <auditor_id> --tags "<project>,auditor"`) **before** any worker executes `vine submit` (ideally during swarm bootstrap alongside the workers).
+> - **Compliant Zero-`--force` Late-Auditor Recovery**: If an auditor registers after `vine submit` already ran, do **not** bypass with `--force` (`--force` is banned on `vine audit approve`). Instead, once `<auditor_id>` is online in `rhizo who`, the worker re-runs `vine submit --author <author_id> ...` (or the orchestrator dispatches an updated `STRAND_SUBMITTED` ticket generated after registration) so `vine`/`rhizo` mints an authentic `audit_ticket_hash:<auditor_id>`.
+
+> [!IMPORTANT]
+> **Canonical Trunk `ROADMAP.md` & `.garden/seeds/` Handling Rule**:
+> Both `garden plant` and `rhizo task create` automatically edit `ROADMAP.md` (and create `.garden/seeds/<id>.toml`) in the canonical trunk working directory. Orchestrators MUST commit updated `ROADMAP.md` (and any tracked seed files) on canonical trunk `main` **before** running `vine new` or `vine weave` to avoid dirty-trunk surprises or merge conflicts when weaving (and never delegate `ROADMAP.md` updates to `@auditor`).
 
 ### Step 4: Independent Adversarial Audit (Key 3: Five-Pillar Audit Pump)
 The independent **Adversarial Auditor** inspects the strand at `strand_path`:

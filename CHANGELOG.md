@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Vine CLI & Adversarial Audit SOP Documentation (`skills/vine/SKILL.md`, `SKILL.md`)**:
+  - Documented the complete flag sets for `vine submit` (including `--allow-no-changelog`, `--timeout`/`-t`, `--test-command`/`-- <cmd...>`, `--allow-no-tests`, `--allow-test-only`, `--allow-defeat-devices`, `--allow-role-id`, `--skeleton`, `--no-notify`, `--json`) and `vine audit` (`approve|ratify|reject|inspect|status|set-ticket`, `--ticket`, `--evidence`, `--reason`, `--findings`, `--force` reject-only ban on `approve`, and explicit `--weave` exit-2 prohibition under Auditor Merge-Clerk Decoupling).
+  - Added the **Pre-Submit Auditor Registration Invariant** (per-auditor `audit_ticket_hash:<agent_id>` minting on `STRAND_SUBMITTED`, manual `rhizo send` non-minting, and compliant zero-`--force` late-auditor recovery).
+  - Added the **Canonical Trunk `ROADMAP.md` & `.garden/seeds/` Handling Rule** requiring orchestrators to commit trunk `ROADMAP.md` and tracked seed files on `main` before `vine new` or `vine weave` and forbidding delegation of `ROADMAP.md` updates to `@auditor`.
+
 ## [0.2.22] - 2026-11-18
 
 ### Changed
