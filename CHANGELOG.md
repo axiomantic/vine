@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.23] - 2026-11-28
+
 ### Changed
 - **Vine CLI & Adversarial Audit SOP Documentation (`skills/vine/SKILL.md`, `SKILL.md`)**:
   - Documented the complete flag sets for `vine submit` (including `--allow-no-changelog`, `--timeout`/`-t`, `--test-command`/`-- <cmd...>`, `--allow-no-tests`, `--allow-test-only`, `--allow-defeat-devices`, `--allow-role-id`, `--skeleton`, `--no-notify`, `--json`) and `vine audit` (`approve|ratify|reject|inspect|status|set-ticket`, `--ticket`, `--evidence`, `--reason`, `--findings`, `--force` reject-only ban on `approve`, and explicit `--weave` exit-2 prohibition under Auditor Merge-Clerk Decoupling).
