@@ -1111,7 +1111,7 @@ proc doStrandAudit*(
     if effEvidence.len < 20:
       var errObj = newJObject()
       errObj["status"] = %"audit_violation"
-      errObj["error"] = %"Audit evidence required: 'vine audit approve' requires substantive verification evidence (--evidence <text> >= 20 chars). Generic rubber-stamps (e.g. 'LGTM') are rejected. Cite the specific file(s), symbols, and test assertions verified under the Five Pillars."
+      errObj["error"] = %"Audit evidence required: 'vine audit approve' requires substantive verification evidence (--evidence <text> >= 20 chars). Generic rubber-stamps (e.g. 'LGTM') are rejected. Cite the specific file(s), symbols, and test assertions verified under the Six Pillars."
       return (errObj, ExitGateAuditViolation)
 
     let baseBranchForDiff = manifest.getOrDefault("base_branch").getStr("main")

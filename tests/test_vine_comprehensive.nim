@@ -821,21 +821,26 @@ test_command = "pytest tests/ -v"
       let strandPath = parseJson(rNew.outStr)["strand_path"].getStr()
       defer: cleanupStrand(repoDir, strandPath)
 
-      writeFile(strandPath / "src" / "router.py", "def route_query(q: str, classifier) -> str:\n    return classifier.predict(q)\n")
+      writeFile(strandPath / "src" / "router.py", "def route_query(q: str, classifier) -> str:\n    isDeepProjectCreationQuery = 'flight game' in q\n    return f\"{classifier.predict(q)}:{isDeepProjectCreationQuery}\"\n")
       writeFile(strandPath / "src" / "main.py", "from router import route_query\nprint(route_query('flight game', None))\n")
       doAssert gitRun(strandPath, "add src/").code == 0
       doAssert gitRun(strandPath, "commit -q -m \"feat: added classifier router\"").code == 0
 
-      # Static word-blacklist heuristic removed; --allow-defeat-devices remains backwards-compatible no-op
+      # Static word-blacklist heuristic removed; previously blacklisted patterns pass Key 2 cleanly
       let rGate = runVineInProcess(["gate", "--dir", strandPath, "--allow-no-tests", "--json"])
       check rGate.code == 0
       let gd = parseJson(rGate.outStr)
       check gd["status"].getStr() == "green"
       check not gd.hasKey("defeat_device_gate")
+      check not gd.hasKey("defeat_device_error")
 
+      # --allow-defeat-devices remains accepted as a backwards-compatible no-op flag
       let rCompat = runVineInProcess(["gate", "--dir", strandPath, "--allow-no-tests", "--allow-defeat-devices", "--json"])
       check rCompat.code == 0
-      check parseJson(rCompat.outStr)["status"].getStr() == "green"
+      let gdCompat = parseJson(rCompat.outStr)
+      check gdCompat["status"].getStr() == "green"
+      check not gdCompat.hasKey("defeat_device_gate")
+      check not gdCompat.hasKey("defeat_device_error")
 
       let rSub = runVineInProcess(["submit", "--dir", strandPath, "--author", "rhizo-worker", "--allow-no-tests", "--json"])
       check rSub.code == 0
@@ -845,21 +850,29 @@ test_command = "pytest tests/ -v"
       check rUninspected.code == 6
       check rUninspected.combined.contains("Audit inspection required")
 
-      # Human-readable inspect prints Six-Pillar & Anti-Heuristic rubric
+      # Human-readable inspect prints full Key 3 Six-Pillar & Anti-Heuristic rubric block
       let rInspText = runVineInProcess(["audit", "inspect", "--dir", strandPath])
       check rInspText.code == 0
-      check rInspText.outStr.contains("[KEY 3 SIX-PILLAR & ANTI-HEURISTIC AUDIT RUBRIC]")
-      check rInspText.outStr.contains("Pillar 6 (Anti-Heuristic & Non-Arbitrary Decision Logic)")
-      check rInspText.outStr.contains("CRIT-HEURISTIC-HANDWAVE")
-      check rInspText.outStr.contains("CRIT-HEURISTIC-SPEC")
+      let expectedRubricBlock =
+        "--------------------------------------------------------------------------------\n" &
+        "[KEY 3 SIX-PILLAR & ANTI-HEURISTIC AUDIT RUBRIC]\n" &
+        Key3AuditRubric & "\n" &
+        "================================================================================"
+      let rubricIdx = rInspText.outStr.find("--------------------------------------------------------------------------------\n[KEY 3 SIX-PILLAR & ANTI-HEURISTIC AUDIT RUBRIC]")
+      check rubricIdx >= 0
+      check rInspText.outStr[rubricIdx .. ^1].strip() == expectedRubricBlock
 
-      # JSON inspect returns pillars_count == 6 and audit_rubric
+      # JSON inspect returns pillars_count == 6 and exact audit_rubric == Key3AuditRubric
       let rInspJson = runVineInProcess(["audit", "inspect", "--dir", strandPath, "--json"])
       check rInspJson.code == 0
       let inspJson = parseJson(rInspJson.outStr)
       check inspJson["pillars_count"].getInt() == 6
-      check inspJson["audit_rubric"].getStr().contains("Pillar 6 (Anti-Heuristic & Non-Arbitrary Decision Logic)")
-      check inspJson["audit_rubric"].getStr().contains("CRIT-HEURISTIC-SPEC")
+      check inspJson["audit_rubric"].getStr() == Key3AuditRubric
+
+      # Negative control: short evidence cites Six Pillars requirement
+      let rShort = runVineInProcess(["audit", "approve", "--dir", strandPath, "--auditor", "rhizo-auditor", "--evidence", "LGTM", "--json"])
+      check rShort.code == 6
+      check rShort.combined.contains("Cite the specific file(s), symbols, and test assertions verified under the Six Pillars.")
 
       # Negative control: approve fails without cited changed file
       let rUncited = runVineInProcess(["audit", "approve", "--dir", strandPath, "--auditor", "rhizo-auditor", "--evidence", "Verified all six pillars thoroughly with zero heuristic shortcuts.", "--json"])
@@ -1158,7 +1171,7 @@ test_command = "pytest tests/ -v"
       check rLgtm.code == 6
       check rLgtm.combined.contains("Audit evidence required")
 
-      let rUncited = runVineInProcess(["audit", "approve", "--dir", strandPath, "--auditor", "auditor-bob", "--evidence", "Five pillars verified and all invariants ratified.", "--json"])
+      let rUncited = runVineInProcess(["audit", "approve", "--dir", strandPath, "--auditor", "auditor-bob", "--evidence", "Six pillars verified and all invariants ratified.", "--json"])
       check rUncited.code == 6
       check rUncited.combined.contains("Audit evidence violation")
 
