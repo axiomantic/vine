@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Purged Static Word-Matching Gate & Added Key 3 Six-Pillar Anti-Heuristic Rubric (`src/gate.nim`, `src/vine.nim`, `src/guide.nim`, `skills/vine/SKILL.md`, `SKILL.md`, `AGENTS.md`, `tests/test_vine_comprehensive.nim`)**:
+  - Removed hardcoded word-matching `scanForDefeatDevices` heuristic and Key 2/Key 3 static word-blacklist rejections from `src/gate.nim` and `src/vine.nim`, keeping `--allow-defeat-devices` and `allowDefeatDevices` accepted as backwards-compatible no-op flags.
+  - Exported `Key3AuditRubric*` (Six Pillars including **Pillar 6: Anti-Heuristic & Non-Arbitrary Decision Logic** overriding Literal Fidelity via `CRIT-HEURISTIC-SPEC` / `CRIT-HEURISTIC-HANDWAVE`), returning `pillars_count: 6` and `audit_rubric` in `doStrandAuditInspect` JSON and printing `[KEY 3 SIX-PILLAR & ANTI-HEURISTIC AUDIT RUBRIC]` in `vine audit inspect` output.
+  - Updated `src/guide.nim` (`GuideVersion = "v1.8"`), `skills/vine/SKILL.md`, `SKILL.md`, `AGENTS.md`, and `tests/test_vine_comprehensive.nim` (`test_vine_audit_inspect_six_pillar_rubric_and_backcompat_flags`).
+
 ## [0.2.23] - 2026-11-28
 
 ### Changed

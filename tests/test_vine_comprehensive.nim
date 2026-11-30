@@ -808,45 +808,63 @@ test_command = "pytest tests/ -v"
       check parseJson(rW.outStr)["status"].getStr() == "woven"
       check fileExists(repoDir / "src" / "engine.py")
 
-  test "22: test_vine_defeat_device_gate_rejection":
+  test "22: test_vine_audit_inspect_six_pillar_rubric_and_backcompat_flags":
     sandbox:
       allow(nfos.osprocPluginInstance)
-      let repoDir = createRepo("vine_defeat_test")
+      let repoDir = createRepo("vine_rubric_test")
       defer: safeRemoveDir(repoDir)
       commitFile(repoDir, "src/main.py", "# Main entrypoint\nprint('hello')\n", "chore: init")
 
-      let taskId = nextTaskId("task-defeat")
+      let taskId = nextTaskId("task-rubric")
       let rNew = runVineInProcess(["new", taskId, "--repo", repoDir, "--worktree"])
       check rNew.code == 0
       let strandPath = parseJson(rNew.outStr)["strand_path"].getStr()
       defer: cleanupStrand(repoDir, strandPath)
 
-      writeFile(strandPath / "src" / "router.py", "def isDeepProjectCreationQuery(q: str) -> bool:\n    return ('flight game' in q or 'nim_3d_flight_game' in q or 'webworker' in q)\n")
-      writeFile(strandPath / "src" / "main.py", "from router import isDeepProjectCreationQuery\nprint(isDeepProjectCreationQuery('test'))\n")
-      doAssert gitRun(strandPath, "add src/").code == 0
-      doAssert gitRun(strandPath, "commit -q -m \"feat: added router\"").code == 0
-
-      let rGateFail = runVineInProcess(["gate", "--dir", strandPath, "--allow-no-tests", "--json"])
-      check rGateFail.code == 7
-      let gd = parseJson(rGateFail.outStr)
-      check gd["defeat_device_gate"].getStr() == "FAIL"
-      check gd["defeat_device_error"].getStr().contains("Volkswagen Defeat Device Violation")
-      check gd["defeat_devices"].len >= 1
-
-      check runVineInProcess(["submit", "--dir", strandPath, "--author", "worker-1", "--allow-no-tests", "--json"]).code == 7
-
-      let rBypass = runVineInProcess(["gate", "--dir", strandPath, "--allow-no-tests", "--allow-defeat-devices", "--json"])
-      check rBypass.code == 0
-      check parseJson(rBypass.outStr)["defeat_device_gate"].getStr() == "SKIPPED (allow-defeat-devices)"
-
       writeFile(strandPath / "src" / "router.py", "def route_query(q: str, classifier) -> str:\n    return classifier.predict(q)\n")
-      writeFile(strandPath / "src" / "main.py", "from router import route_query\nprint(route_query('test', None))\n")
+      writeFile(strandPath / "src" / "main.py", "from router import route_query\nprint(route_query('flight game', None))\n")
       doAssert gitRun(strandPath, "add src/").code == 0
-      doAssert gitRun(strandPath, "commit -q -m \"fix: genuine classifier routing\"").code == 0
+      doAssert gitRun(strandPath, "commit -q -m \"feat: added classifier router\"").code == 0
 
-      let rClean = runVineInProcess(["gate", "--dir", strandPath, "--allow-no-tests", "--json"])
-      check rClean.code == 0
-      check parseJson(rClean.outStr)["defeat_device_gate"].getStr() == "PASS"
+      # Static word-blacklist heuristic removed; --allow-defeat-devices remains backwards-compatible no-op
+      let rGate = runVineInProcess(["gate", "--dir", strandPath, "--allow-no-tests", "--json"])
+      check rGate.code == 0
+      let gd = parseJson(rGate.outStr)
+      check gd["status"].getStr() == "green"
+      check not gd.hasKey("defeat_device_gate")
+
+      let rCompat = runVineInProcess(["gate", "--dir", strandPath, "--allow-no-tests", "--allow-defeat-devices", "--json"])
+      check rCompat.code == 0
+      check parseJson(rCompat.outStr)["status"].getStr() == "green"
+
+      let rSub = runVineInProcess(["submit", "--dir", strandPath, "--author", "rhizo-worker", "--allow-no-tests", "--json"])
+      check rSub.code == 0
+
+      # Negative control: approve fails without inspect
+      let rUninspected = runVineInProcess(["audit", "approve", "--dir", strandPath, "--auditor", "rhizo-auditor", "--evidence", "Verified src/router.py: route_query wired into main.py", "--json"])
+      check rUninspected.code == 6
+      check rUninspected.combined.contains("Audit inspection required")
+
+      # Human-readable inspect prints Six-Pillar & Anti-Heuristic rubric
+      let rInspText = runVineInProcess(["audit", "inspect", "--dir", strandPath])
+      check rInspText.code == 0
+      check rInspText.outStr.contains("[KEY 3 SIX-PILLAR & ANTI-HEURISTIC AUDIT RUBRIC]")
+      check rInspText.outStr.contains("Pillar 6 (Anti-Heuristic & Non-Arbitrary Decision Logic)")
+      check rInspText.outStr.contains("CRIT-HEURISTIC-HANDWAVE")
+      check rInspText.outStr.contains("CRIT-HEURISTIC-SPEC")
+
+      # JSON inspect returns pillars_count == 6 and audit_rubric
+      let rInspJson = runVineInProcess(["audit", "inspect", "--dir", strandPath, "--json"])
+      check rInspJson.code == 0
+      let inspJson = parseJson(rInspJson.outStr)
+      check inspJson["pillars_count"].getInt() == 6
+      check inspJson["audit_rubric"].getStr().contains("Pillar 6 (Anti-Heuristic & Non-Arbitrary Decision Logic)")
+      check inspJson["audit_rubric"].getStr().contains("CRIT-HEURISTIC-SPEC")
+
+      # Negative control: approve fails without cited changed file
+      let rUncited = runVineInProcess(["audit", "approve", "--dir", strandPath, "--auditor", "rhizo-auditor", "--evidence", "Verified all six pillars thoroughly with zero heuristic shortcuts.", "--json"])
+      check rUncited.code == 6
+      check rUncited.combined.contains("Audit evidence violation")
 
   test "23: test_vine_atomic_submit_commit":
     sandbox:

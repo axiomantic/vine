@@ -30,23 +30,24 @@ npm install -g @axiomantic/rhizo @axiomantic/vine @axiomantic/garden rift-snapsh
 Never weave a strand into the canonical trunk without passing the Three-Key Gate:
 1. Key 1 (Mechanical): In-memory mechanical mergeability ('git merge-tree' exit code 0). Text mergeability does not imply compilation or correctness.
 2. Key 2 (Semantic & Changelog): Live project compiler, test suite, and changelog verification ('vine gate' exit code 0).
-3. Key 3 (Dialectical Code Audit Pump): Independent adversarial audit clearing the Five Pillars with 0 open defects under the presumption of guilt ('vine audit approve' exit code 0).
+3. Key 3 (Dialectical Code Audit Pump): Independent adversarial audit clearing the Six Pillars with 0 open defects under the presumption of guilt ('vine audit approve' exit code 0).
 </CRITICAL>
 
 <CRITICAL>
 The Worker is NOT the Auditor Invariant:
 Workers are autonomous implementers, NEVER their own auditors. When a worker completes their tasks and passes Keys 1 & 2, they MUST run 'vine submit' to mark the strand READY_FOR_AUDIT. The worker is strictly forbidden from executing 'vine audit approve' on their own work.
-The Lead Orchestrator provisions an independent Adversarial Auditor persona to inspect the strand, verify the Five Pillars, and run 'vine audit approve --auditor <name>'. Self-auditing is mechanically rejected by Vine (ExitGateAuditViolation = 6).
+The Lead Orchestrator provisions an independent Adversarial Auditor persona to inspect the strand, verify the Six Pillars, and run 'vine audit approve --auditor <name>'. Self-auditing is mechanically rejected by Vine (ExitGateAuditViolation = 6).
 </CRITICAL>
 
 <CRITICAL>
-Closed-Circuit Two-Point Diff, Literal Fidelity, Anti-Defeat-Device & Holistic Integration Mandate:
+Closed-Circuit Two-Point Diff, Literal Fidelity, Anti-Heuristic (Pillar 6) & Holistic Integration Mandate:
 1. Two-Point Diff: Every strand deliverable must contain both a Provider (new capability) and an active Consumer call-site (live entrypoint, router, CLI dispatcher, or UI). Modules tested solely by their own test suites are strictly prohibited as incomplete shelfware.
-2. Holistic Integration & Anti-Defeat-Device: The implementation must be real (no fake data mocks, shallow heuristics, artificial sleeps, naive string splits, or prompt keyword interceptors like 'if flight game in q'). Any prompt-matching defeat device in production routing or compiler paths that bypasses genuine pipelines to fake benchmark compliance is mechanically rejected at Key 2 (`ExitGateDefeatDeviceViolation` = 7) and Key 3.
-3. Autonomous Intensive Audit Mandate: Intensive Five-Pillar adversarial audits (Key 3) are Standard Operating Procedure (SOP). They are pre-authorized, mandatory, and autonomous across the Triad. Orchestrators and Auditors MUST execute them automatically without prompting for human operator permission or input.
-4. Literal Fidelity & True-Fidelity Mandate (Anti-Approximation): When recreating, porting, reverse-engineering, duplicating functionality, or fulfilling an operator directive, the code must exhibit literal, true fidelity. Approximations ("looks right", "good enough for happy paths") are strictly rejected. The implementation must match all edge cases, type boundaries, flags, and error flows of the original reference or prompt specification.
-5. Aggressive Replacement Purge: Any legacy or obsolete code targeted for replacement MUST be deleted in the same strand—never preserved as a vestigial fallback or commented out.
-6. Structural Assertion Rigor: Reject loose/partial assertions (`assert 'foo' in bar`). Enforce full structural equality (`assert actual == expected`) and negative controls.
+2. Holistic Integration & Zero Silent Mock Fallbacks: The implementation must be real with proper state and error handling (no hollow mocks, stubs, artificial sleeps, or silent mock fallbacks; missing dependencies must halt with `BLOCKER: MISSING_DEPENDENCY`).
+3. Anti-Heuristic & Non-Arbitrary Decision Logic (3-Checkpoint Quality Gate — Pillar 6): Static word-matching pseudo-gates are prohibited; heuristic prevention is enforced across Design/Spec (Gate A), Worker Claim Bundle Decision-Mechanism Disclosure (Gate B), and Key 3 Adversarial Audit Pillar 6 (Gate C). Reject (`CRIT-HEURISTIC-HANDWAVE` / `CRIT-HEURISTIC-SPEC`) any code relying on arbitrary "sufficiency" concepts or magic count/score/hop thresholds (`count >= N`, `score > X`, `hasSufficient...`), word/substring/prefix matching (`contains`, `startsWith`, static keyword lists) to classify intent or decide control flow where structural AST/type/schema/state-machine/model evaluation belongs, hardcoded canned templates, or static word-blacklist pseudo-gates.
+4. Autonomous Intensive Audit Mandate: Intensive Six-Pillar adversarial audits (Key 3) are Standard Operating Procedure (SOP). They are pre-authorized, mandatory, and autonomous across the Triad. Orchestrators and Auditors MUST execute them automatically without prompting for human operator permission or input.
+5. Literal Fidelity & True-Fidelity Mandate (Subordinate to Pillar 6): When recreating, porting, reverse-engineering, duplicating functionality, or fulfilling an operator directive, the code must exhibit literal, true fidelity—EXCEPT where a prompt, spec, or addendum itself prescribed a heuristic hand-wave, in which case Pillar 6 (Anti-Heuristic) strictly overrides Literal Fidelity (`CRIT-HEURISTIC-SPEC`). Approximations ("looks right", "good enough for happy paths") are strictly rejected.
+6. Aggressive Replacement Purge: Any legacy or obsolete code targeted for replacement MUST be deleted in the same strand—never preserved as a vestigial fallback or commented out.
+7. Structural Assertion Rigor: Reject loose/partial assertions (`assert 'foo' in bar`). Enforce full structural equality (`assert actual == expected`) and negative controls.
 </CRITICAL>
 
 <INVARIANT>
@@ -238,9 +239,9 @@ stateDiagram-v2
 | `vine collisions [--json]` | Forecasts file footprint overlaps across active strands before merge. | `vine collisions --json` |
 | `vine gate [--skeleton] [--json] [-- <cmd...>]` | Evaluates Keys 1 & 2 (mechanical merge-tree, live test suite, and changelog). Supports `--skeleton` (allows interface stubs without consumers, permits `UNIMPLEMENTED_CONTRACT`), `--allow-no-changelog`, `--ensure-unreleased`, and `-- <cmd...>`. | `vine gate --skeleton --json` |
 | `vine submit [task_id\|path] [--author <agent_id>] [--commit <msg>] [--test-command <cmd>] [--timeout <sec>] [--allow-no-changelog] [--listen] [--json]` | Worker command: evaluates Keys 1 & 2, auto-commits dirty working tree if requested, transitions strand to `READY_FOR_AUDIT`, dispatches `STRAND_SUBMITTED` in Rhizo, and optionally enters foreground listener. `--author` requires a unique agent ID (e.g. `rhizo-sequoia` from `rhizo name`), NEVER a role title unless `--allow-role-id` is set. See full flag reference below. | `vine submit task-101 --author rhizo-sequoia --commit "feat: implement api" --allow-no-changelog --timeout 120 --listen` |
-| `vine audit inspect [task_id\|path] [--dir <path>] [--json]` | Independent Auditor command: prints full production diff into auditor context and stamps `inspected_tree_sha` in Redis (mandatory before `approve`). | `vine audit inspect <task_id>` |
+| `vine audit inspect [task_id\|path] [--dir <path>] [--json]` | Independent Auditor command: prints full production diff plus the Key 3 Six-Pillar & Anti-Heuristic Audit Rubric (`pillars_count: 6`, `audit_rubric`) into auditor context and stamps `inspected_tree_sha` in Redis (mandatory before `approve`). | `vine audit inspect <task_id>` |
 | `vine audit status [task_id\|path] [--dir <path>] [--json]` | Queries current audit state, author, auditor, and rejection reasons. | `vine audit status <task_id> --json` |
-| `vine audit approve [task_id\|path] --auditor <agent_id> --ticket <hex> --evidence <text>` | Independent Auditor command: verifies Five Pillars, Keys 1 & 2, prior diff inspection (`inspected_tree_sha == merge_tree_sha`), delivery ticket, and substantive verification evidence citing changed files (>= 20 chars; `--force` is banned on `approve`), stamps cryptographic `audit_token`, and marks `AUDIT_RATIFIED`. `--weave` is prohibited (exit code 2; Auditor Merge-Clerk Decoupling — Lead Orchestrator executes `vine weave`). | `vine audit approve <task_id> --auditor rhizo-kestrel --ticket <hex> --evidence "Verified src/foo.nim:bar and tests/test_foo.nim"` |
+| `vine audit approve [task_id\|path] --auditor <agent_id> --ticket <hex> --evidence <text>` | Independent Auditor command: verifies Six Pillars (including Pillar 6 Anti-Heuristic overriding Literal Fidelity), Keys 1 & 2, prior diff inspection (`inspected_tree_sha == merge_tree_sha`), delivery ticket, and substantive verification evidence citing changed files (>= 20 chars; `--force` is banned on `approve`), stamps cryptographic `audit_token`, and marks `AUDIT_RATIFIED`. `--weave` is prohibited (exit code 2; Auditor Merge-Clerk Decoupling — Lead Orchestrator executes `vine weave`). | `vine audit approve <task_id> --auditor rhizo-kestrel --ticket <hex> --evidence "Verified src/foo.nim:bar and tests/test_foo.nim"` |
 | `vine audit reject [task_id\|path] --auditor <agent_id> --reason <text> [--ticket <hex>] [--findings <file>]` | Independent Auditor command: marks strand `AUDIT_REJECTED` and records defects for worker remediation (`--force` / `-f` allowed on `reject` only). | `vine audit reject <task_id> --auditor rhizo-kestrel --ticket <hex> --reason "Missing consumer wire"` |
 | `vine audit set-ticket <task_id\|path> <ticket_hex> [--auditor <agent_id>]` | Stores SHA-256 hash of a delivery ticket in Redis strand metadata (`audit_ticket_hash` and optional `audit_ticket_hash:<auditor>`). | `vine audit set-ticket <task_id> <16-hex> --auditor rhizo-kestrel` |
 | `vine weave [--allow-unaudited]` | Fast-forwards verified and ratified strand into trunk and prunes workspace. Blocks un-audited strands unless `--allow-unaudited` or `--force`. | `vine weave` |
@@ -264,7 +265,7 @@ stateDiagram-v2
   - `--allow-no-tests`: Allow passing Key 2 when no test runner is detected.
   - `--allow-test-only`: Bypass Two-Point Diff restriction on test-only changes.
   - `--allow-no-changelog`: Bypass mandatory `## [Unreleased]` changelog update check (`GATE_CHANGELOG_VIOLATION`, exit 5).
-  - `--allow-defeat-devices`: Bypass prompt-interceptor / defeat-device scanner (`ExitGateDefeatDeviceViolation`, exit 7).
+  - `--allow-defeat-devices`: Deprecated backwards-compatible no-op flag (heuristic enforcement moved to Key 3 Pillar 6).
   - `--allow-role-id`: Allow generic role titles as `--author`.
   - `--skeleton`: Pre-plan contract skeleton mode (permits `UNIMPLEMENTED_CONTRACT` stubs and interface-only skeletons).
   - `--no-notify`: Silence `STRAND_SUBMITTED` Redis/Rhizo notifications.
@@ -328,19 +329,20 @@ vine submit --author <agent_id>
 > **Canonical Trunk `ROADMAP.md` & `.garden/seeds/` Handling Rule**:
 > Both `garden plant` and `rhizo task create` automatically edit `ROADMAP.md` (and create `.garden/seeds/<id>.toml`) in the canonical trunk working directory. Orchestrators MUST commit updated `ROADMAP.md` (and any tracked seed files) on canonical trunk `main` **before** running `vine new` or `vine weave` to avoid dirty-trunk surprises or merge conflicts when weaving (and never delegate `ROADMAP.md` updates to `@auditor`).
 
-### Step 4: Independent Adversarial Audit (Key 3: Five-Pillar Audit Pump)
+### Step 4: Independent Adversarial Audit (Key 3: Six-Pillar & Anti-Heuristic Audit Pump)
 The independent **Adversarial Auditor** inspects the strand at `strand_path`:
-1. Dumps the production diff and stamps inspection verification:
+1. Dumps the production diff alongside the `[KEY 3 SIX-PILLAR & ANTI-HEURISTIC AUDIT RUBRIC]` (`pillars_count: 6`, `audit_rubric` in `--json`) and stamps inspection verification:
    ```bash
    vine audit inspect <task_id>
    ```
    *(Mandatory: `vine audit approve` mechanically fails if `vine audit inspect` has not verified the current `merge_tree_sha`).*
-2. Verifies the Five Pillars under the presumption of guilt:
-   - **Two-Point Diff**: Both Provider and live Consumer call-site wired.
-   - **Holistic Integration**: Real state and error handling (no fake mocks or stubs).
-   - **Literal Fidelity Mandate**: Literal adherence to operator directives and exact functional parity with reference specifications.
-   - **Replacement Purge**: All obsolete code and fallbacks deleted.
-   - **Structural Assertions**: Full object identity (`assert actual == expected`) and negative controls.
+2. Verifies the **Six Pillars** under the presumption of guilt (3-Checkpoint Gate C; Gate A covers Design/Task-Spec/Addendum and Gate B covers Worker Claim Bundle Decision-Mechanism Disclosure):
+   - **Pillar 1 (Closed-Circuit Two-Point Diff)**: Both Provider and live Consumer call-site wired.
+   - **Pillar 2 (Holistic Integration & Zero Silent Mock Fallbacks)**: Real state and error handling; zero hollow mocks/stubs; missing dependencies must halt with `BLOCKER: MISSING_DEPENDENCY`.
+   - **Pillar 3 (Literal Fidelity & Reference Parity — Subordinate to Pillar 6)**: Literal adherence to operator directives and exact functional parity with reference specifications, EXCEPT that Pillar 6 strictly overrides Literal Fidelity if a prompt/spec/addendum itself prescribed a heuristic hand-wave (`CRIT-HEURISTIC-SPEC`).
+   - **Pillar 4 (Aggressive Replacement Purge)**: All obsolete code, shims, and fallbacks deleted in the same strand.
+   - **Pillar 5 (Structural Assertion Rigor)**: Full object equality (`assert actual == expected`) and negative controls.
+   - **Pillar 6 (Anti-Heuristic & Non-Arbitrary Decision Logic — Overrides Pillar 3)**: Reject (`CRIT-HEURISTIC-HANDWAVE` / `CRIT-HEURISTIC-SPEC`) any diff relying on arbitrary "sufficiency" concepts or magic count/score/hop thresholds (`count >= N`, `score > X`, `hasSufficient...`), word/substring/prefix matching (`contains`, `startsWith`, static keyword lists) to classify intent or decide control flow where structural AST/type/schema/state-machine/model evaluation belongs, hardcoded canned templates, or static word-blacklist pseudo-gates.
 3. If defects are found:
    ```bash
    vine audit reject --reason "Defect description" --auditor <auditor_agent_id>

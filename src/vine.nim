@@ -98,7 +98,7 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --allow-no-tests      Allow passing gate without tests"
     echo "  --allow-test-only     Allow test-only changes"
     echo "  --allow-no-changelog  Bypass mandatory changelog update check"
-    echo "  --allow-defeat-devices Bypass defeat device detection"
+    echo "  --allow-defeat-devices [Deprecated no-op] Heuristic enforcement moved to Key 3 Pillar 6"
     echo "  --allow-role-id       Allow generic role titles as agent ID"
     echo "  --skeleton            Pre-plan contract skeleton mode (allows UNIMPLEMENTED_CONTRACT stubs)"
     echo "  --ensure-unreleased   Automatically ensure Unreleased section in changelog"
@@ -118,7 +118,7 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --allow-no-tests      Allow passing without test runner"
     echo "  --allow-test-only     Allow test-only changes"
     echo "  --allow-no-changelog  Bypass mandatory changelog update check"
-    echo "  --allow-defeat-devices Bypass defeat device detection"
+    echo "  --allow-defeat-devices [Deprecated no-op] Heuristic enforcement moved to Key 3 Pillar 6"
     echo "  --allow-role-id       Allow generic role titles as agent ID"
     echo "  --skeleton            Pre-plan contract skeleton mode (allows UNIMPLEMENTED_CONTRACT stubs)"
     echo "  --no-notify           Silence Redis notifications"
@@ -483,8 +483,6 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
           echo "  Skeleton  : Contract Skeleton Mode (UNIMPLEMENTED_CONTRACT allowed)"
         if res.hasKey("changelog_gate"):
           echo "  Changelog : " & res{"changelog_gate"}.getStr()
-        if res.hasKey("defeat_device_gate"):
-          echo "  Defeat-Dev: " & res{"defeat_device_gate"}.getStr()
         if res.hasKey("gate_token"):
           echo "  Gate Token: " & res{"gate_token"}.getStr()
         if res.hasKey("author"):
@@ -512,12 +510,6 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif code == 5:
         stderr.writeLine("[VIOLATION] Changelog Gate Verification Failed:")
         stderr.writeLine(res{"changelog_error"}.getStr())
-      elif code == 7:
-        stderr.writeLine("[VIOLATION] Defeat Device Scan Failed:")
-        stderr.writeLine(res{"defeat_device_error"}.getStr())
-        if res.hasKey("defeat_devices"):
-          for d in res{"defeat_devices"}:
-            stderr.writeLine("  " & d{"file"}.getStr() & ":" & $d{"line_number"}.getInt() & " -> " & d{"line"}.getStr())
     quit(code)
 
   of "submit":
@@ -623,8 +615,6 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       else:
         if res.hasKey("compiler_output"):
           stderr.writeLine("[FAILURE] Gate tests failed during submission:\n" & res{"compiler_output"}.getStr())
-        elif res.hasKey("defeat_device_error"):
-          stderr.writeLine("[VIOLATION] " & res{"defeat_device_error"}.getStr())
         elif res.hasKey("changelog_error"):
           stderr.writeLine("[VIOLATION] " & res{"changelog_error"}.getStr())
         elif res.hasKey("two_point_diff_error"):
@@ -790,6 +780,9 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
           echo "  Inspected Tree SHA: " & res{"inspected_tree_sha"}.getStr("")
           echo "  Base Reference    : " & res{"base_ref"}.getStr("")
           echo "  Stamped in Redis  : Yes (ready for 'vine audit approve')"
+          echo "--------------------------------------------------------------------------------"
+          echo "[KEY 3 SIX-PILLAR & ANTI-HEURISTIC AUDIT RUBRIC]"
+          echo res.getOrDefault("audit_rubric").getStr(Key3AuditRubric)
           echo "================================================================================"
         elif subaction in ["approve", "ratify"]:
           if res.getOrDefault("status").getStr("") in ["already_ratified", "already_woven"]:

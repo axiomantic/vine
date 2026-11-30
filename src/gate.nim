@@ -216,100 +216,16 @@ proc detectTestCommand*(dir: string): string =
     return "ctest --test-dir build --output-on-failure"
   return ""
 
-type
-  DefeatDeviceFinding* = object
-    path*: string
-    lineNum*: int
-    line*: string
-    reason*: string
-
-proc scanForDefeatDevices*(strandDir: string, diffBase: string, branch: string = "HEAD"): seq[DefeatDeviceFinding] =
-  result = @[]
-  var cmd = "git -C " & quoteShell(strandDir) & " diff -U0 " & quoteShell(diffBase) & "..." & quoteShell(branch)
-  if diffBase == branch or diffBase == "HEAD":
-    cmd = "git -C " & quoteShell(strandDir) & " diff -U0 HEAD"
-  let (dOut, dCode) = try: execCmdEx(cmd) except CatchableError: ("", 1)
-  if dCode != 0 or dOut.strip().len == 0:
-    return
-
-  var curFile = ""
-  var curLineNum = 0
-
-  for rawLine in dOut.splitLines():
-    if rawLine.startsWith("diff --git "):
-      curFile = ""
-      curLineNum = 0
-      continue
-    elif rawLine.startsWith("+++ b/"):
-      curFile = rawLine[6..^1].strip().replace('\\', '/')
-      continue
-    elif rawLine.startsWith("@@ "):
-      let plusIdx = rawLine.find('+')
-      if plusIdx > 0:
-        let rest = rawLine[plusIdx + 1 .. ^1]
-        let spaceIdx = rest.find(' ')
-        let chunk = if spaceIdx > 0: rest[0 ..< spaceIdx] else: rest
-        let commaIdx = chunk.find(',')
-        let startLineStr = if commaIdx > 0: chunk[0 ..< commaIdx] else: chunk
-        try: curLineNum = parseInt(startLineStr)
-        except CatchableError: curLineNum = 0
-      continue
-
-    if curFile.len == 0: continue
-    let norm = curFile.toLowerAscii
-    if not (norm.startsWith("src/") or norm.startsWith("scripts/") or norm.startsWith("bin/") or norm.startsWith("lib/") or norm.startsWith("app/")):
-      continue
-    if norm.startsWith("tests/") or norm.startsWith("test/") or
-       norm.contains("/test/") or norm.contains("/tests/") or
-       norm.contains("/fixtures/") or norm.contains("/fixture/") or
-       norm.endsWith(".md") or norm.endsWith(".json") or norm.endsWith(".toml") or
-       norm.endsWith(".yaml") or norm.endsWith(".yml"):
-      continue
-
-    if rawLine.startsWith("+") and not rawLine.startsWith("+++"):
-      let addedLine = rawLine[1..^1]
-      let trimmed = addedLine.strip()
-      let lower = trimmed.toLowerAscii
-
-      if trimmed.len == 0 or trimmed.startsWith("#") or trimmed.startsWith("//") or
-         trimmed.startsWith("/*") or trimmed.startsWith("*"):
-        inc curLineNum
-        continue
-
-      var isInterceptor = false
-      var reason = ""
-
-      let hasQueryVar = lower.contains(" in q") or lower.contains(" in query") or
-                        lower.contains(" in prompt") or lower.contains(" in user_query") or
-                        lower.contains(" in userquery") or lower.contains(" in input_query") or
-                        lower.contains("q.contains(") or lower.contains("query.contains(") or
-                        lower.contains("prompt.contains(") or lower.contains("input.contains(")
-
-      let hasBenchmarkKeywords = lower.contains("flight game") or lower.contains("nim_3d_flight_game") or
-                                 lower.contains("webworker") or lower.contains("benchmark_query")
-
-      let hasTheatricalMocks = lower.contains("epistemicquestions") or lower.contains("mockquestionnaire") or
-                               lower.contains("isdeepprojectcreationquery")
-
-      if hasTheatricalMocks:
-        isInterceptor = true
-        reason = "Theatrical mock questionnaire or hardcoded project query interceptor detected"
-      elif hasQueryVar and (hasBenchmarkKeywords or (lower.count(" or ") >= 1 and (lower.contains("\"") or lower.contains("'")))):
-        isInterceptor = true
-        reason = "Prompt keyword interceptor detected matching user query variables ('in q', 'query.contains', etc.) with domain/benchmark branches"
-      elif hasBenchmarkKeywords and (lower.contains("proc ") or lower.contains("def ") or lower.contains("fn ") or lower.contains("function ")):
-        isInterceptor = true
-        reason = "Hardcoded benchmark keyword routing procedure detected in application code"
-
-      if isInterceptor:
-        result.add(DefeatDeviceFinding(
-          path: curFile,
-          lineNum: curLineNum,
-          line: trimmed,
-          reason: reason
-        ))
-
-      inc curLineNum
+const Key3AuditRubric* = """1. Pillar 1 (Closed-Circuit Two-Point Diff): Provider wired to a live production Consumer call-site.
+2. Pillar 2 (Holistic Integration & Zero Silent Mock Fallbacks): Real state/error handling; zero hollow mocks/stubs; missing dependencies must halt with BLOCKER: MISSING_DEPENDENCY.
+3. Pillar 3 (Literal Fidelity & Reference Parity — Subordinate to Pillar 6): Exact specification adherence, EXCEPT that Pillar 6 (Anti-Heuristic) strictly overrides Literal Fidelity if a task prompt/spec/addendum itself prescribed a heuristic hand-wave (CRIT-HEURISTIC-SPEC).
+4. Pillar 4 (Aggressive Replacement Purge): All superseded legacy code, shims, and fallbacks deleted in the same strand.
+5. Pillar 5 (Structural Assertion Rigor): Complete structural equality (actual == expected) and negative controls; zero loose partial assertions.
+6. Pillar 6 (Anti-Heuristic & Non-Arbitrary Decision Logic): Reject (CRIT-HEURISTIC-HANDWAVE / CRIT-HEURISTIC-SPEC) any diff that relies on:
+   - Arbitrary "sufficiency" concepts or magic count/score/hop thresholds (count >= N, score > X, "hasSufficient...") as a proxy for structural or semantic completeness;
+   - Word, substring, or prefix matching (contains, startsWith, static keyword lists) to classify intent, infer state, or decide control flow where structural AST/type/schema/state-machine/model evaluation belongs;
+   - Hardcoded canned templates or domain/benchmark spoofing instead of dynamic data-driven synthesis;
+   - Static word-blacklist pseudo-gates pretending to be semantic quality gates."""
 
 proc doBraidGate*(
   branchParam: string = "",
@@ -570,39 +486,9 @@ proc doBraidGate*(
     res["two_point_diff"] = %"SKIPPED (allow-test-only)"
     res["changelog_gate"] = %"SKIPPED (allow-test-only)"
 
-  # --- ANTI-DEFEAT-DEVICE SCAN (Volkswagen Defeat Device & Benchmark Interceptor Detection) ---
-  let effAllowDefeat = allowDefeatDevices or cfg.allowDefeatDevices
-  if not effAllowDefeat:
-    let diffBase = if baseRef.len > 0 and baseRef != "HEAD": baseRef
-                   elif manifest != nil and manifest.hasKey("base_branch"): manifest["base_branch"].getStr()
-                   elif manifest != nil and manifest.hasKey("base_commit"): manifest["base_commit"].getStr()
-                   else: "main"
-    let defeatFindings = scanForDefeatDevices(strandDir, diffBase, branch)
-    if defeatFindings.len > 0:
-      res["status"] = %"defeat_device_detected"
-      res["clean"] = %false
-      res["defeat_device_gate"] = %"FAIL"
-      var fArr = newJArray()
-      for f in defeatFindings:
-        var fObj = newJObject()
-        fObj["file"] = %f.path
-        fObj["line_number"] = %f.lineNum
-        fObj["line"] = %f.line
-        fObj["reason"] = %f.reason
-        fArr.add(fObj)
-      res["defeat_devices"] = fArr
-      res["defeat_device_error"] = %(
-        "Volkswagen Defeat Device Violation: Prompt/query keyword interceptor detected in application code (" &
-        defeatFindings[0].path & ":" & $defeatFindings[0].lineNum & "). " &
-        "Deliverables that bypass genuine execution pipelines or emit static mock questionnaires to fake benchmark compliance are strictly prohibited. Pass --allow-defeat-devices to bypass."
-      )
-      if strandTaskId.len > 0:
-        recordGateFailure(strandTaskId, priorState, res["defeat_device_error"].getStr())
-      return (res, ExitGateDefeatDeviceViolation)
-    else:
-      res["defeat_device_gate"] = %"PASS"
-  else:
-    res["defeat_device_gate"] = %"SKIPPED (allow-defeat-devices)"
+  # Backwards-compatible no-op flags (heuristic enforcement moved to Key 3 Pillar 6)
+  discard allowDefeatDevices
+  discard cfg.allowDefeatDevices
 
   # --- KEY 2: Live Compiler & Test Suite Gate (Anti-Green Mirage) ---
   var testOutput = ""
@@ -949,6 +835,8 @@ proc doStrandAuditInspect*(
   res["strand_path"] = %strandDir
   res["inspected_tree_sha"] = %effectiveTreeSha
   res["base_ref"] = %diffBase
+  res["pillars_count"] = %6
+  res["audit_rubric"] = %Key3AuditRubric
   res["diff"] = %diffOut
   return (res, 0)
 
@@ -1297,16 +1185,6 @@ proc doStrandAudit*(
       errObj["status"] = %"audit_tree_diverged"
       errObj["error"] = %"Strand git tree has diverged since gate verification. Re-run 'vine gate' or 'vine submit'."
       return (errObj, ExitGateAuditViolation)
-
-    let auditCfg = loadVineConfig(startDir = strandDir)
-    if not auditCfg.allowDefeatDevices:
-      let defeatFindings = scanForDefeatDevices(strandDir, baseBranch, "HEAD")
-      if defeatFindings.len > 0:
-        var errObj = newJObject()
-        errObj["status"] = %"defeat_device_detected"
-        errObj["error"] = %("Key 3 Audit Violation: Volkswagen Defeat Device detected in strand (" &
-          defeatFindings[0].path & ":" & $defeatFindings[0].lineNum & "). Prompt keyword interceptors and theatrical mocks cannot be ratified.")
-        return (errObj, ExitGateDefeatDeviceViolation)
 
     let effectiveTreeSha = if currentTreeSha.len > 0: currentTreeSha else: recordedTreeSha
     let auditToken = computeAuditToken(gateToken, effectiveTreeSha, auditor)
