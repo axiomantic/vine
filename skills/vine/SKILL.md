@@ -55,7 +55,8 @@ Rift is the primary, preferred workspace engine. Git worktree is supported as a 
 </INVARIANT>
 
 <INVARIANT>
-1:1 Worker Strand Allocation: Workspaces are strictly 1:1 with individual worker tasks/personas (whether top-level Rhizo sessions, `tmux` CLI panes, or persistent drillable subagents in Antigravity IDE / OpenCode Desktop). Never assign multiple concurrent workers to the same strand directory or let opaque ephemeral subagents mutate the parent working tree directly, to prevent Git index collisions and cache corruption.
+1:1 Worker Strand Allocation & Fresh Subagent Per Task: Workspaces (Strands) are strictly 1:1 with individual worker tasks/personas (whether top-level Rhizo sessions, `tmux` CLI panes, or persistent drillable subagents in Antigravity IDE / OpenCode Desktop). Never assign multiple concurrent workers to the same strand directory or let opaque ephemeral subagents mutate the parent working tree directly, to prevent Git index collisions and cache corruption.
+In subagent orchestration mode (`subagents`), both the Vine strand AND the subagent instance are strictly 1:1 with a single task (or single Key 3 audit): NEVER reuse a subagent across different tasks, different strands, or different Key 3 audits. Always spawn a fresh subagent per task and per Key 3 audit to save context and prevent cross-task context pollution; restrict `send_message` strictly to same-strand follow-ups such as Delta Re-Pump remediation, and close completed subagent handles via `rhizo close <name>`.
 </INVARIANT>
 
 <FORBIDDEN>

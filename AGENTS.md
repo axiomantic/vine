@@ -153,6 +153,8 @@ npm install -g @axiomantic/rhizo @axiomantic/vine
 ### 1. Invariants & Strand Identity
 * **1:1 Worker Strand Allocation**:
   Workspaces (Strands) are allocated strictly 1:1 to individual worker tasks/personas (whether top-level Rhizo sessions, `tmux` CLI panes, or persistent drillable subagents in Antigravity IDE / OpenCode Desktop). Never share a single strand directory concurrently across multiple workers or let opaque ephemeral subagents mutate the parent working tree directly.
+* **Fresh Subagent Per Task (1:1 Subagent & Strand Allocation)**:
+  In subagent orchestration mode (`subagents`), **both the Vine strand AND the subagent instance are strictly 1:1 with a single task (or single Key 3 audit)**: NEVER reuse a subagent across different tasks, different strands, or different Key 3 audits. Always spawn a fresh subagent per task and per Key 3 audit to save context and prevent cross-task context pollution; restrict `send_message` strictly to same-strand follow-ups such as Delta Re-Pump remediation, and close completed subagent handles via `rhizo close <name>`.
 * **No Workspace-Scoped Identity Files**:
   Agent identity is strictly decoupled from directory paths. Never create or read `.rhizo.agent` or `.vine.agent` in any project or strand directory.
 * **Zero Dirty Commits**:
@@ -475,8 +477,9 @@ Never declare a task complete or attempt to weave without passing all three keys
 </INVARIANT>
 
 <INVARIANT>
-1:1 Worker Strand Allocation:
+1:1 Worker Strand Allocation & Fresh Subagent Per Task:
 Workspaces (Strands) are allocated strictly 1:1 to individual worker tasks/personas (whether top-level Rhizo sessions, 'tmux' CLI panes, or persistent drillable subagents in Antigravity IDE / OpenCode Desktop). Never share a single strand directory concurrently across multiple workers or let opaque ephemeral subagents mutate the parent working tree directly.
+In subagent orchestration mode ('subagents'), both the Vine strand AND the subagent instance are strictly 1:1 with a single task (or single Key 3 audit): NEVER reuse a subagent across different tasks, different strands, or different Key 3 audits. Always spawn a fresh subagent per task and per Key 3 audit to save context and prevent context pollution; restrict 'send_message' strictly to same-strand follow-ups (such as Delta Re-Pump remediation on AUDIT_REJECTED), and close completed subagent handles via 'rhizo close <name>'.
 </INVARIANT>
 
 <INVARIANT>

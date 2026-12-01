@@ -93,6 +93,7 @@ suite "Vine Comprehensive In-Process Verification Suite (39 Tests)":
     check rootSkill == pkgSkill
     check rootSkill.contains("Three-Key Gate")
     check rootSkill.contains("The Worker is NOT the Auditor")
+    check rootSkill.contains("1:1 Worker Strand Allocation & Fresh Subagent Per Task")
 
   test "03: test_vine_guide_lifecycle":
     let tmpDir = testTmpDir / ("guide_life_" & nextTaskId("t"))
@@ -114,6 +115,12 @@ suite "Vine Comprehensive In-Process Verification Suite (39 Tests)":
     check content.contains("<!-- BEGIN VINE GUIDE [v1.8] -->")
     check content.contains("<!-- END VINE GUIDE -->")
     check content.contains("Vine Workspace & Strand Coordination Guide")
+    check content.contains("Fresh Subagent Per Task (1:1 Subagent & Strand Allocation)")
+    check content.contains("NEVER reuse a subagent across different tasks")
+    check content.contains("rhizo close <name>")
+    check content == "# AGENTS.md — Vine Workspace & Strand Guide\n\n" & CanonicalGuideContent & "\n"
+    let repoAgents = readFile(initialWorkingDir / "AGENTS.md").replace("\r\n", "\n")
+    check repoAgents.contains(CanonicalGuideContent)
 
     # 3. Check installed
     let r3 = runVineInProcess(["guide", "check", target])

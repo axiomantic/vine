@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Enforce Fresh Subagent Per Task (1:1 Subagent & Strand Allocation) (`src/guide.nim`, `AGENTS.md`, `skills/vine/SKILL.md`, `SKILL.md`, `tests/test_vine_comprehensive.nim`)**:
+  - Added the **Fresh Subagent Per Task (1:1 Subagent & Strand Allocation)** invariant to `CanonicalGuideContent` (`src/guide.nim`, keeping `GuideVersion = "v1.8"`) and synced `AGENTS.md`: in `subagents` mode, both the Vine strand and the subagent instance are strictly 1:1 with a single task or single Key 3 audit, forbidding cross-task/cross-audit reuse, restricting `send_message` strictly to same-strand follow-ups (e.g. Delta Re-Pump remediation), and closing completed subagent handles via `rhizo close <name>`.
+  - Updated the `1:1 Worker Strand Allocation & Fresh Subagent Per Task` invariant in `skills/vine/SKILL.md` and `SKILL.md` (byte-for-byte identical).
+  - Added guide lifecycle and verbatim sync assertions in `tests/test_vine_comprehensive.nim`.
+
 ## [0.2.24] - 2026-11-30
 
 ### Changed
