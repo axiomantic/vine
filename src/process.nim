@@ -17,19 +17,11 @@ type
 proc isWindowsShellName(nameLower: string): bool =
   nameLower in ["cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe"]
 
-proc isCmdExeSwitchSegment(segLower: string): bool =
-  if segLower in ["c", "k", "s", "q", "d", "a", "u", "x", "y", "r", "?",
-                  "e:on", "e:off", "f:on", "f:off", "v:on", "v:off"]:
-    return true
-  if segLower.len == 4 and segLower[0] == 't' and segLower[1] == ':' and
-     segLower[2] in HexDigits and segLower[3] in HexDigits:
-    return true
-  return false
-
 proc classifyLeadingWindowsShell(command: string): ShellExecKind =
-  ## Lexically parses the leading executable token per Windows CommandLineToArgvW
-  ## quoting rules (`\"` parity via backslash count) and path/switch delimiters
-  ## to classify whether `command` already invokes a Windows shell interpreter.
+  ## Lexically parses the leading whitespace-delimited executable token per
+  ## Win32 CreateProcessW / CommandLineToArgvW quoting rules (`\"` parity via
+  ## backslash count) and path separators to classify whether `command` already
+  ## invokes a Windows shell interpreter.
   var i = 0
   while i < command.len and command[i] in {' ', '\t', '\r', '\n'}:
     inc i
@@ -38,7 +30,6 @@ proc classifyLeadingWindowsShell(command: string): ShellExecKind =
 
   var segments: seq[string] = @[]
   var curSeg = ""
-  var unquotedSlashBoundaryIdx = -1
   var inQuotes = false
   var backslashCount = 0
 
@@ -62,11 +53,9 @@ proc classifyLeadingWindowsShell(command: string): ShellExecKind =
           segments.add(curSeg)
           curSeg = ""
       backslashCount = 0
-      if not inQuotes and c in {' ', '\t', '\r', '\n', '&', '|', '>', '<'}:
+      if not inQuotes and c in {' ', '\t', '\r', '\n'}:
         break
       if c == '/':
-        if not inQuotes and unquotedSlashBoundaryIdx == -1:
-          unquotedSlashBoundaryIdx = segments.len
         if curSeg.len > 0:
           segments.add(curSeg)
           curSeg = ""
@@ -84,24 +73,8 @@ proc classifyLeadingWindowsShell(command: string): ShellExecKind =
   if segments.len == 0:
     return sekOther
 
-  let baseLower = segments[^1].toLowerAscii()
-  if isWindowsShellName(baseLower):
+  if isWindowsShellName(segments[^1].toLowerAscii()):
     return sekWindowsShell
-
-  if unquotedSlashBoundaryIdx >= 0:
-    for idx in 0 ..< segments.len - 1:
-      let segLower = segments[idx].toLowerAscii()
-      if idx >= unquotedSlashBoundaryIdx:
-        if segLower in ["cmd.exe", "powershell.exe", "pwsh.exe"]:
-          return sekWindowsShell
-        if idx == 0 and segLower == "cmd":
-          var allSwitches = true
-          for swIdx in 1 ..< segments.len:
-            if not isCmdExeSwitchSegment(segments[swIdx].toLowerAscii()):
-              allSwitches = false
-              break
-          if allSwitches:
-            return sekWindowsShell
 
   return sekOther
 

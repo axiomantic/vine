@@ -355,12 +355,11 @@ suite "Vine Advanced Two-Key Gate & Timeout Rail Suite":
     # Plain command returned unchanged
     check wrapWindowsShellCommand("nim check src/vine.nim") == "nim check src/vine.nim"
 
-    # Already-prefixed Windows shell commands returned unchanged
+    # Already-prefixed Windows shell commands (whitespace-delimited executable per CreateProcessW) returned unchanged
     check wrapWindowsShellCommand("cmd /c echo ok && exit /b 0") == "cmd /c echo ok && exit /b 0"
     check wrapWindowsShellCommand("cmd.exe /d /s /c \"echo ok\"") == "cmd.exe /d /s /c \"echo ok\""
-    check wrapWindowsShellCommand("cmd/c echo ok && exit /b 0") == "cmd/c echo ok && exit /b 0"
-    check wrapWindowsShellCommand("cmd.exe/c echo ok && exit /b 0") == "cmd.exe/c echo ok && exit /b 0"
     check wrapWindowsShellCommand("\"C:\\Windows\\System32\\cmd.exe\" /c echo ok && exit /b 0") == "\"C:\\Windows\\System32\\cmd.exe\" /c echo ok && exit /b 0"
+    check wrapWindowsShellCommand("C:/Windows/System32/cmd.exe /c echo ok && exit /b 0") == "C:/Windows/System32/cmd.exe /c echo ok && exit /b 0"
     check wrapWindowsShellCommand("cmd\t/c echo ok && exit /b 0") == "cmd\t/c echo ok && exit /b 0"
     check wrapWindowsShellCommand("powershell -NoProfile -Command \"Get-Date | Write-Host\"") == "powershell -NoProfile -Command \"Get-Date | Write-Host\""
     check wrapWindowsShellCommand("pwsh.exe -Command \"a && b\"") == "pwsh.exe -Command \"a && b\""
@@ -377,13 +376,50 @@ suite "Vine Advanced Two-Key Gate & Timeout Rail Suite":
     check wrapWindowsShellCommand("echo first && echo second") == "cmd.exe /d /s /c \"echo first && echo second\""
     check wrapWindowsShellCommand("echo a & echo b") == "cmd.exe /d /s /c \"echo a & echo b\""
 
+    # Slash-delimited cmd forms (invalid executable paths under CreateProcessW) MUST wrap into cmd.exe /d /s /c
+    check wrapWindowsShellCommand("cmd/c echo ok && exit /b 0") == "cmd.exe /d /s /c \"cmd/c echo ok && exit /b 0\""
+    check wrapWindowsShellCommand("cmd.exe/c echo ok && exit /b 0") == "cmd.exe /d /s /c \"cmd.exe/c echo ok && exit /b 0\""
+    check wrapWindowsShellCommand("cmd.exe/mytool && echo ok") == "cmd.exe /d /s /c \"cmd.exe/mytool && echo ok\""
+    check wrapWindowsShellCommand("cmd/mytool && echo ok") == "cmd.exe /d /s /c \"cmd/mytool && echo ok\""
+    check wrapWindowsShellCommand("cmd>out.txt") == "cmd.exe /d /s /c \"cmd>out.txt\""
+
     # Structural negative controls: quoted literals, non-shell executables, empty/whitespace
     check wrapWindowsShellCommand("git commit -m \"fix: handle a > b && c | d\"") == "git commit -m \"fix: handle a > b && c | d\""
     check wrapWindowsShellCommand("git commit -m \"feat: handle \\\"a > b\\\"\"") == "git commit -m \"feat: handle \\\"a > b\\\"\""
-    check wrapWindowsShellCommand("cmd/mytool && echo ok") == "cmd.exe /d /s /c \"cmd/mytool && echo ok\""
+    check wrapWindowsShellCommand("python3 -m compileall -q -x \"(\\.venv|deps|nimbledeps|node_modules|\\.git)\" .") ==
+      "python3 -m compileall -q -x \"(\\.venv|deps|nimbledeps|node_modules|\\.git)\" ."
     check wrapWindowsShellCommand("cmdcheck src/vine.nim && echo ok") == "cmd.exe /d /s /c \"cmdcheck src/vine.nim && echo ok\""
     check wrapWindowsShellCommand("   ") == "   "
     check wrapWindowsShellCommand("") == ""
+
+  test "detectBuildCommand Python compileall uses double quotes compatible with wrapWindowsShellCommand and execCmdExWithTimeout":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+      let pyRepo = getTempDir() / ("vine_py_build_" & $getCurrentProcessId())
+      removeDir(pyRepo)
+      createDir(pyRepo / "src")
+      createDir(pyRepo / ".venv")
+      defer:
+        try: setCurrentDir(initialWorkingDir)
+        except CatchableError: discard
+        removeDir(pyRepo)
+      writeFile(pyRepo / "pyproject.toml", "[project]\nname = \"py-skel\"\n")
+      writeFile(pyRepo / "src" / "app.py", "def ok():\n    return 1\n")
+      writeFile(pyRepo / ".venv" / "broken.py", "def broken(:\n")
+
+      let pyExe = if findExe("python3").len > 0: "python3"
+                  elif findExe("python").len > 0: "python"
+                  else: ""
+      let builtCmd = detectBuildCommand(pyRepo)
+      if pyExe.len > 0:
+        let expectedCmd = pyExe & " -m compileall -q -x \"(\\.venv|deps|nimbledeps|node_modules|\\.git)\" ."
+        check builtCmd == expectedCmd
+        check wrapWindowsShellCommand(builtCmd) == expectedCmd
+        let pyRun = execCmdExWithTimeout(builtCmd, timeoutSec = 10.0, workingDir = pyRepo)
+        check pyRun.timedOut == false
+        check pyRun.exitCode == 0
+      else:
+        check builtCmd == ""
 
   test "execCmdExWithTimeout executes fast compound && commands and captures full trailing output":
     sandbox:

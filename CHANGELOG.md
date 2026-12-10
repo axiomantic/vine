@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.2.29] - 2026-12-10
 
 ### Fixed
-- **Windows Compound Shell Command Wrapping & Fast-Exit Pipe Drain (`src/process.nim`, `tests/test_gate_advanced.nim`)**: Added structural command-line lexer `wrapWindowsShellCommand*` and wired it into `execCmdExWithTimeout*` on Windows so unquoted shell chaining/redirection operators (`&`, `&&`, `||`, `|`, `>`, `<`) execute under `cmd.exe /d /s /c "..."` (matching POSIX `/bin/sh -c` parity for multi-file `detectBuildCommand` `--skeleton` checks) while leaving already-invoked `cmd`/`powershell`/`pwsh` shells and quoted literals untouched; updated Windows post-exit pipe draining to drain `p.outputStream` to EOF (`chunk.len == 0`) instead of gating on `p.hasData()`.
+- **Windows Compound Shell Command Wrapping, Python Build Command Quoting & Fast-Exit Pipe Drain (`src/process.nim`, `src/gate.nim`, `tests/test_gate_advanced.nim`)**: Added structural command-line lexer `wrapWindowsShellCommand*` and wired it into `execCmdExWithTimeout*` on Windows so unquoted shell chaining/redirection operators (`&`, `&&`, `||`, `|`, `>`, `<`) execute under `cmd.exe /d /s /c "..."` (matching POSIX `/bin/sh -c` parity for multi-file `detectBuildCommand` `--skeleton` checks) while leaving whitespace-delimited `cmd`/`powershell`/`pwsh` invocations and quoted literals untouched; updated Python `detectBuildCommand` `-m compileall -x` regex quoting in `src/gate.nim` to use double quotes across POSIX and Windows so Windows `cmd.exe`/`CreateProcessW` preserve the exclusion pattern; updated Windows post-exit pipe draining to drain `p.outputStream` to EOF (`chunk.len == 0`) instead of gating on `p.hasData()`.
 
 ## [0.2.28] - 2026-12-10
 

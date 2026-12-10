@@ -313,7 +313,7 @@ proc detectBuildCommand*(dir: string): string =
                 elif findExe("python").len > 0: "python"
                 else: ""
     if pyExe.len > 0:
-      return pyExe & " -m compileall -q -x '(\\.venv|deps|nimbledeps|node_modules|\\.git)' ."
+      return pyExe & " -m compileall -q -x \"(\\.venv|deps|nimbledeps|node_modules|\\.git)\" ."
 
   return ""
 
