@@ -234,21 +234,21 @@ stateDiagram-v2
 
 | Command | Description | Example |
 | :--- | :--- | :--- |
-| `vine new <task_id>` | Creates an isolated Rift strand outside canonical root. Supports `--parent <branch>`. | `vine new task-101 --branch feat/api --parent main` |
+| `vine new <task_id>` | Creates an isolated Rift strand outside canonical root. Supports `--parent <branch>` (auto-creates missing `epic/*` from `primary_branch`), `--own <paths>`, `--seal <paths>`, and `--build-command <cmd>` (rejects overlapping sibling write-sets on the same `--parent`). | `vine new task-101 --parent epic/auth --own "src/auth/*" --seal "src/contracts/*"` |
 | `vine new <task_id> --worktree` | Creates a strand using Git worktree fallback. | `vine new task-101 --worktree` |
-| `vine status [<task_id>] [--json]` | Inspects commits ahead/behind, metadata filtering, and lifecycle state. | `vine status --json` |
+| `vine status [<task_id>] [--json]` | Inspects commits ahead/behind, metadata filtering, `owned_paths`, `sealed_paths`, `build_command`, and lifecycle state. | `vine status --json` |
 | `vine collisions [--json]` | Forecasts file footprint overlaps across active strands before merge. | `vine collisions --json` |
-| `vine gate [--skeleton] [--json] [-- <cmd...>]` | Evaluates Keys 1 & 2 (mechanical merge-tree, live test suite, and changelog). Supports `--skeleton` (allows interface stubs without consumers, permits `UNIMPLEMENTED_CONTRACT`), `--allow-no-changelog`, `--ensure-unreleased`, and `-- <cmd...>`. | `vine gate --skeleton --json` |
-| `vine submit [task_id\|path] [--author <agent_id>] [--commit <msg>] [--test-command <cmd>] [--timeout <sec>] [--allow-no-changelog] [--listen] [--json]` | Worker command: evaluates Keys 1 & 2, auto-commits dirty working tree if requested, transitions strand to `READY_FOR_AUDIT`, dispatches `STRAND_SUBMITTED` in Rhizo, and optionally enters foreground listener. `--author` requires a unique agent ID (e.g. `rhizo-sequoia` from `rhizo name`), NEVER a role title unless `--allow-role-id` is set. See full flag reference below. | `vine submit task-101 --author rhizo-sequoia --commit "feat: implement api" --allow-no-changelog --timeout 120 --listen` |
-| `vine audit inspect [task_id\|path] [--dir <path>] [--json]` | Independent Auditor command: prints full production diff plus the Key 3 Six-Pillar & Anti-Heuristic Audit Rubric (`pillars_count: 6`, `audit_rubric`) into auditor context and stamps `inspected_tree_sha` in Redis (mandatory before `approve`). | `vine audit inspect <task_id>` |
+| `vine gate [--skeleton] [--json] [-- <cmd...>]` | Evaluates Keys 1 & 2 (mechanical merge-tree, live test suite, changelog, `--seal` tamper/stale checks, and `--own` disjointness). Supports `--skeleton` (**Two-Phase Red-Before-Green**: Phase 1 `--build-command` compile exit `0`, Phase 2 red tests with `UNIMPLEMENTED_CONTRACT` + 0 passing/skipped cases, auto-sealing contracts in Redis). | `vine gate --skeleton --build-command "nim c src/app.nim" --json` |
+| `vine submit [task_id\|path] [--author <agent_id>] [--commit <msg>] [--parent <ref>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--skeleton] [--test-command <cmd>] [--timeout <sec>] [--allow-no-changelog] [--listen] [--json]` | Worker command: evaluates Keys 1 & 2 (plus Two-Phase `--skeleton` / `--seal` / `--own` checks), auto-commits dirty working tree if requested, transitions strand to `READY_FOR_AUDIT`, dispatches `STRAND_SUBMITTED` in Rhizo, and optionally enters foreground listener. `--author` requires a unique agent ID (e.g. `rhizo-sequoia` from `rhizo name`), NEVER a role title unless `--allow-role-id` is set. See full flag reference below. | `vine submit task-101 --author rhizo-sequoia --commit "feat: implement api" --allow-no-changelog --timeout 120 --listen` |
+| `vine audit inspect [task_id\|path] [--parent <ref>] [--dir <path>] [--json]` | Independent Auditor command: prints full live diff (`<parentBranch>...HEAD`), `owned_paths`/`sealed_paths` telemetry, and the Key 3 Six-Pillar & Anti-Heuristic Audit Rubric (`pillars_count: 6`, `audit_rubric`) into auditor context and stamps `inspected_tree_sha` in Redis (mandatory before `approve`). | `vine audit inspect <task_id>` |
 | `vine audit status [task_id\|path] [--dir <path>] [--json]` | Queries current audit state, author, auditor, and rejection reasons. | `vine audit status <task_id> --json` |
 | `vine audit approve [task_id\|path] --auditor <agent_id> --ticket <hex> --evidence <text>` | Independent Auditor command: verifies Six Pillars (including Pillar 6 Anti-Heuristic overriding Literal Fidelity), Keys 1 & 2, prior diff inspection (`inspected_tree_sha == merge_tree_sha`), delivery ticket, and substantive verification evidence citing changed files (>= 20 chars; `--force` is banned on `approve`), stamps cryptographic `audit_token`, and marks `AUDIT_RATIFIED`. `--weave` is prohibited (exit code 2; Auditor Merge-Clerk Decoupling — Lead Orchestrator executes `vine weave`). | `vine audit approve <task_id> --auditor rhizo-kestrel --ticket <hex> --evidence "Verified src/foo.nim:bar and tests/test_foo.nim"` |
 | `vine audit reject [task_id\|path] --auditor <agent_id> --reason <text> [--ticket <hex>] [--findings <file>]` | Independent Auditor command: marks strand `AUDIT_REJECTED` and records defects for worker remediation (`--force` / `-f` allowed on `reject` only). | `vine audit reject <task_id> --auditor rhizo-kestrel --ticket <hex> --reason "Missing consumer wire"` |
 | `vine audit set-ticket <task_id\|path> <ticket_hex> [--auditor <agent_id>]` | Stores SHA-256 hash of a delivery ticket in Redis strand metadata (`audit_ticket_hash` and optional `audit_ticket_hash:<auditor>`). | `vine audit set-ticket <task_id> <16-hex> --auditor rhizo-kestrel` |
-| `vine weave [--allow-unaudited]` | Fast-forwards verified and ratified strand into trunk and prunes workspace. Blocks un-audited strands unless `--allow-unaudited` or `--force`. | `vine weave` |
+| `vine weave [--base <ref>] [--allow-unaudited]` | Fast-forwards ratified strand into `--base` (in-place `git fetch . <branch>:<base>` when `base` is an un-checked-out `epic/*`, leaving trunk on `main`) and prunes child workspace. Weaving `epic/*` into `main`/`master` enforces the **Epic-to-Main Integration Gate** (exit `13`). | `vine weave` |
 | `vine changelog [entry]` | Appends entry to changelog under `## [Unreleased]`. Supports `--ensure-unreleased`, `--section <sec>`, and `--check`. | `vine changelog "Add feature"` |
 | `vine list` | Displays active strands, branch mappings, and manifests. | `vine list` |
-| `vine sync` | Re-synchronizes diverged canonical trunk changes into active strand. | `vine sync` |
+| `vine sync [--parent <ref>] [--rebase]` | Re-synchronizes diverged parent/epic changes into active strand and calls `sync_base` in Redis to refresh `base_commit` / `intended_merge_base` (clearing `ExitGateStaleContract`). | `vine sync` |
 | `vine prune [--max-age <hours>]` | Garbage collects stale, merged, or abandoned strands. | `vine prune` |
 | `vine guide <install\|check\|uninstall>` | Manages the Vine Coordination Guide in `AGENTS.md`. | `vine guide install` |
 
@@ -258,17 +258,21 @@ stateDiagram-v2
   - `[task_id|path]`: Optional positional target strand ID or directory path (defaults to current strand directory).
   - `--dir <path>` (`-d`): Explicit path to strand directory.
   - `--task <id>` (aliases `--task-id`, `--strand`): Explicit target task/strand ID.
+  - `--parent <ref>` (`--base`): Explicit parent/base branch reference (defaults to worktree/Redis `parent_branch`).
   - `--author <agent_id>` (aliases `--agent`, `--worker`, `--agent-id`, `--id`): Unique agent ID (e.g. `rhizo-sequoia` from `rhizo name`; never a role title unless `--allow-role-id`).
   - `--commit <msg>` (`-m`, `--message`): Auto-commit dirty strand changes before evaluating Keys 1 & 2.
+  - `--own <paths>`: Segment-aware relative path/glob patterns (comma-separated or repeatable) declaring the strand's allowed write-set (rejects out-of-scope edits/renames/symlink escapes with exit `9`; `CHANGELOG.md` exempted).
+  - `--seal <paths>`: Immutable contract/test relative paths/globs (comma-separated or repeatable; rejects child edits with exit `8` and parent amendments since creation/`vine sync` with exit `10`).
+  - `--build-command <cmd>`: Explicit Phase 1 compile/typecheck command for `--skeleton` (must exit `0` before Phase 2 red test execution).
   - `--listen` (`-l`): Arm single-shot `rhizo listen` after successful submission.
   - `--timeout <sec>` (`-t`): Override semantic test execution timeout in seconds.
-  - `--test-command <cmd>` (or trailing `-- <cmd...>`): Override detected/`vine.toml` test runner command.
+  - `--test-command <cmd>` (or trailing `-- <cmd...>`): Override detected/`vine.toml` test runner command (records `custom_test_used` and sets `needs_full_gate` when weaving to `epic/*`).
   - `--allow-no-tests`: Allow passing Key 2 when no test runner is detected.
   - `--allow-test-only`: Bypass Two-Point Diff restriction on test-only changes.
   - `--allow-no-changelog`: Bypass mandatory `## [Unreleased]` changelog update check (`GATE_CHANGELOG_VIOLATION`, exit 5).
   - `--allow-defeat-devices`: Deprecated backwards-compatible no-op flag (heuristic enforcement moved to Key 3 Pillar 6).
   - `--allow-role-id`: Allow generic role titles as `--author`.
-  - `--skeleton`: Pre-plan contract skeleton mode (permits `UNIMPLEMENTED_CONTRACT` stubs and interface-only skeletons).
+  - `--skeleton`: Two-Phase Red-Before-Green contract skeleton mode (exempts interface stubs from Two-Point Diff, requires Phase 1 build `0`, Phase 2 red tests `!= 0` with `UNIMPLEMENTED_CONTRACT` and `0` passing/skipped cases, and auto-seals contract files in Redis).
   - `--no-notify`: Silence `STRAND_SUBMITTED` Redis/Rhizo notifications.
   - `--json`: Output submission result as JSON.
 
@@ -355,20 +359,31 @@ The independent **Adversarial Auditor** inspects the strand at `strand_path`:
    ```
    Requires authentic delivery ticket (cannot be bypassed with `--force`) and substantive verification evidence citing changed files and symbols (minimum 20 characters; cannot be bypassed with `--force`). Stamps cryptographic `audit_token` and transitions strand to `AUDIT_RATIFIED`. The Auditor only ratifies Key 3; the Lead Orchestrator executes `vine weave` (the Auditor is NEVER a merge clerk).
 
-### Step 5: Trunk Weaving & Post-Push CI Verification
-The Lead Orchestrator weaves the ratified strand:
+### Step 5: Epic & Trunk Weaving, Contract Gates & Post-Push CI Verification
+The Lead Orchestrator weaves ratified strands:
 ```bash
-vine weave
+# Weave a child strand into epic/<slug> in-place (keeps canonical trunk on main)
+vine weave <task_id> --base epic/<slug>
+
+# After all child strands are WOVEN, weave epic/<slug> into main (runs full Epic Integration Gate)
+vine weave epic/<slug> --base main
 ```
-Trunk is updated via fast-forward merge and the strand is automatically pruned.
+- **In-Place Epic Weaving**: When `--base` (e.g., `epic/<slug>`) is not checked out in canonical trunk, `vine weave` verifies ancestry and updates `refs/heads/<base>` via `git fetch . <branch>:<base>` without disrupting `main`. Weaving with a custom `--test-command` or into `epic/*` sets `needs_full_gate = "1"` on the epic.
+- **Epic-to-Main Integration Gate (`ExitGateEpicIntegration = 13`)**: Weaving `epic/*` into `main`/`master` requires all child strands on that epic to be `WOVEN`, forbids `UNIMPLEMENTED_CONTRACT`, ignores scoped `--test-command`/`--allow-no-tests` overrides, and runs the full repository test suite in isolation before fast-forwarding trunk and clearing `needs_full_gate`.
 - **Post-Push CI Verification Timer (Loose Guideline)**: After weaving and pushing (`git push`) to a remote repository where CI is triggered, if your coding harness supports timers/scheduling (e.g. `schedule`), set a periodic timer to check CI status (`gh run list --limit 3`) — defaulting to every **5 minutes** (`DurationSeconds=300` or `CronExpression="*/5 * * * *"`) for a maximum of **12 checks (1 hour total, `MaxIterations=12`)**, cancelling early once CI finishes (pass or fail).
 
 ---
 
-## 4. Configuration & Manifest Reference
+## 4. Configuration, Contract Gates & Exit Codes
 
 See [`docs/configuration.md`](docs/configuration.md) for full details on:
-- **Environment Variables**: `VINE_WORKSPACES_DIR` (base strand directory), `VINE_PROJECTS_DIR`, `VINE_CONFIG`, `VINE_PRIMARY_BRANCH`, `VINE_TEST_COMMAND`, and `VINE_VENV_POLICY`.
-- **`vine.toml`**: Customizing `primary_branch`, `venv_policy` (`prompt`, `auto_yes`, `auto_no`), `vendor_dirs`, and semantic `test_command`.
-- **Redis Strand Manifest & State Machine**: Runtime state machine tracking (`PROVISIONED`, `IN_PROGRESS`, `GATE_EVALUATING`, `CONFLICTED`, `GATE_FAILED`, `GATE_PASSED`, `WOVEN`) and intended merge-base SHAs in Redis.
+- **Environment Variables**: `VINE_WORKSPACES_DIR` (base strand directory), `VINE_PROJECTS_DIR`, `VINE_CONFIG`, `VINE_PRIMARY_BRANCH`, `VINE_TEST_COMMAND`, `VINE_BUILD_COMMAND`, and `VINE_VENV_POLICY`.
+- **`vine.toml`**: Customizing `primary_branch`, `venv_policy` (`prompt`, `auto_yes`, `auto_no`), `vendor_dirs`, semantic `test_command`, `[contracts]` (`build_command`, `contract_primitives`, `sealed_paths`), and `[ownership]` (`<strand-or-role> = ["path/pattern/*", ...]`).
+- **Contract & Epic Gate Exit Codes**:
+  - `8` (`ExitGateContractTampered`): Child strand edited/renamed/deleted a sealed file.
+  - `9` (`ExitGateOwnershipViolation`): Child strand modified/renamed/escaped a path outside its disjoint `--own` / `[ownership]` write-set (changelogs exempted).
+  - `10` (`ExitGateStaleContract`): Upstream parent epic contract seal changed since strand creation; run `vine sync` to refresh `intended_merge_base`.
+  - `12` (`ExitGateRedMirage`): Two-Phase `--skeleton` failed Phase 1 compile, compiled/passed vacuously (`exit 0`), omitted `UNIMPLEMENTED_CONTRACT`, or contained passing (`[OK]`/`PASSED`) or skipped (`SKIPPED`) cases.
+  - `13` (`ExitGateEpicIntegration`): Epic-to-Main integration gate failed (unwoven child strands, remaining `UNIMPLEMENTED_CONTRACT`, or full test suite failure).
+- **Redis Strand & Epic Manifest**: Tracks strand lifecycle (`PROVISIONED`, `IN_PROGRESS`, `GATE_EVALUATING`, `CONFLICTED`, `GATE_FAILED`, `GATE_PASSED`, `WOVEN`), `owned_paths`, `sealed_paths`, `build_command`, `custom_test_used`, `intended_merge_base`, and epic seals at `<prefix>epic:<project>:<epic>`.
 

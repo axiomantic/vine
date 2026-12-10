@@ -1,7 +1,7 @@
 # /Users/eek/Development/vine/src/gate.nim
 # The Two-Key Integration Gate for Braid (Zero Green Mirage).
 
-import std/[os, osproc, strutils, json, times]
+import std/[os, osproc, strutils, json, times, tables]
 import config, strand, crypto, process, notify, redis_client
 export notify
 
@@ -14,6 +14,11 @@ const
   ExitGateChangelogViolation* = 5
   ExitGateAuditViolation* = 6
   ExitGateDefeatDeviceViolation* = 7
+  ExitGateContractTampered* = 8
+  ExitGateOwnershipViolation* = 9
+  ExitGateStaleContract* = 10
+  ExitGateRedMirage* = 12
+  ExitGateEpicIntegration* = 13
 
 type BraidWeaveProc* = proc(
   branchParam: string = "",
@@ -216,6 +221,281 @@ proc detectTestCommand*(dir: string): string =
     return "ctest --test-dir build --output-on-failure"
   return ""
 
+proc collectNimCheckFiles(dir: string): seq[string] =
+  var allNim: seq[string] = @[]
+  for kind, p in walkDir(dir):
+    if kind == pcFile and p.endsWith(".nim"):
+      allNim.add(relativePath(p, dir).replace('\\', '/'))
+  for sub in ["src", "tests", "test", "lib", "app"]:
+    let subDir = dir / sub
+    if dirExists(subDir):
+      for p in walkDirRec(subDir):
+        let norm = relativePath(p, dir).replace('\\', '/')
+        if norm.endsWith(".nim"):
+          let parts = norm.split('/')
+          var skip = false
+          for part in parts:
+            if part in ["deps", "nimbledeps", "vendor", "node_modules", ".venv", ".git"]:
+              skip = true
+              break
+          if not skip and norm notin allNim:
+            allNim.add(norm)
+  if allNim.len == 0:
+    return @[]
+
+  var includedTargets: seq[string] = @[]
+  for rel in allNim:
+    let full = dir / rel
+    try:
+      for line in readFile(full).splitLines():
+        let t = line.strip()
+        if t.startsWith("include "):
+          let rest = t[8 .. ^1].strip()
+          for modPart in rest.split(','):
+            var modName = modPart.strip().unquote()
+            if modName.contains('#'):
+              modName = modName.split('#')[0].strip()
+            if modName.len > 0:
+              if not modName.endsWith(".nim"): modName.add(".nim")
+              let cand = normalizeRelPath((rel.parentDir() / modName))
+              if cand.len > 0 and cand notin includedTargets:
+                includedTargets.add(cand)
+              let candRoot = normalizeRelPath(modName)
+              if candRoot.len > 0 and candRoot notin includedTargets:
+                includedTargets.add(candRoot)
+    except CatchableError:
+      discard
+
+  for rel in allNim:
+    if rel notin includedTargets:
+      result.add(rel)
+
+proc detectBuildCommand*(dir: string): string =
+  if fileExists(dir / "Cargo.toml"):
+    return "cargo test --no-run"
+  if fileExists(dir / "go.mod"):
+    return "go test -run=^$ ./..."
+  if fileExists(dir / "tsconfig.json"):
+    if fileExists(dir / "node_modules" / ".bin" / "tsc"):
+      return "./node_modules/.bin/tsc --noEmit"
+    elif findExe("tsc").len > 0:
+      return "tsc --noEmit"
+
+  if findExe("nim").len > 0:
+    let nimFiles = collectNimCheckFiles(dir)
+    if nimFiles.len > 0:
+      var cmds: seq[string] = @[]
+      let addSrcPath = dirExists(dir / "src") and not fileExists(dir / "tests" / "config.nims")
+      for nf in nimFiles:
+        var c = "nim check --hints:off"
+        if addSrcPath and (nf.startsWith("tests/") or nf.startsWith("test/")):
+          c.add(" --path:src")
+        c.add(" " & quoteShell(nf))
+        cmds.add(c)
+      return cmds.join(" && ")
+
+  var hasPyFiles = fileExists(dir / "pyproject.toml")
+  if not hasPyFiles:
+    for kind, p in walkDir(dir):
+      if kind == pcFile and p.endsWith(".py"):
+        hasPyFiles = true
+        break
+    if not hasPyFiles:
+      for sub in ["src", "tests", "test", "lib", "app"]:
+        if dirExists(dir / sub):
+          for p in walkDirRec(dir / sub):
+            if p.endsWith(".py"):
+              hasPyFiles = true
+              break
+          if hasPyFiles: break
+  if hasPyFiles:
+    let pyExe = if findExe("python3").len > 0: "python3"
+                elif findExe("python").len > 0: "python"
+                else: ""
+    if pyExe.len > 0:
+      return pyExe & " -m compileall -q -x '(\\.venv|deps|nimbledeps|node_modules|\\.git)' ."
+
+  return ""
+
+proc stripAnsi*(s: string): string =
+  var i = 0
+  while i < s.len:
+    if s[i] == '\e' and i + 1 < s.len and s[i + 1] == '[':
+      i += 2
+      while i < s.len and (ord(s[i]) < 0x40 or ord(s[i]) > 0x7E):
+        inc i
+      if i < s.len: inc i
+    else:
+      result.add(s[i])
+      inc i
+
+proc cleanTokenPunct(tok: string): string =
+  var s = tok.strip()
+  while s.len > 0 and s[0] in ['[', '(', '"', '\'']:
+    s = s[1 .. ^1]
+  while s.len > 0 and s[^1] in [']', ')', ',', ';', ':', '.', '"', '\'']:
+    s = s[0 .. ^2]
+  return s
+
+proc evaluateSkeletonTestOutput*(rawOut: string, tCode: int): tuple[ok: bool, cleanOut: string, err: string] =
+  let cleanOut = stripAnsi(rawOut)
+  if tCode == 0:
+    return (false, cleanOut, "Red Mirage Violation: --skeleton test suite exited with code 0 (vacuous green). Contract skeletons MUST fail on UNIMPLEMENTED_CONTRACT (exit != 0).")
+  if not cleanOut.contains("UNIMPLEMENTED_CONTRACT"):
+    return (false, cleanOut, "Red Mirage Violation: --skeleton test suite exited non-zero (" & $tCode & "), but output is missing 'UNIMPLEMENTED_CONTRACT'. Skeleton tests must explicitly surface UNIMPLEMENTED_CONTRACT.")
+
+  for rawLine in cleanOut.splitLines():
+    let line = rawLine.strip()
+    if line.len == 0: continue
+    if line.startsWith("[OK]") or line.contains(" [OK] "):
+      return (false, cleanOut, "Red Mirage Violation: Passing test case '[OK]' detected in --skeleton run: " & line)
+    if line.startsWith("[SKIPPED]") or line.startsWith("[SKIP]") or line.contains(" [SKIPPED] ") or line.contains(" [SKIP] "):
+      return (false, cleanOut, "Red Mirage Violation: Skipped test case detected in --skeleton run: " & line)
+    if line.startsWith("--- PASS:") or line.startsWith("--- SKIP:"):
+      return (false, cleanOut, "Red Mirage Violation: Passing/skipped Go test case detected in --skeleton run: " & line)
+    if line.startsWith("test ") and (line.endsWith(" ... ok") or line.endsWith(" ... ignored")):
+      return (false, cleanOut, "Red Mirage Violation: Passing/ignored Cargo test case detected in --skeleton run: " & line)
+    if line.startsWith("✓ ") or line.startsWith("✔ ") or line.startsWith("PASS ") or line.startsWith("○ skipped"):
+      return (false, cleanOut, "Red Mirage Violation: Passing/skipped JS test case detected in --skeleton run: " & line)
+
+    let words = line.splitWhitespace()
+    for idx, w in words:
+      let tok = cleanTokenPunct(w)
+      if tok == "PASSED" or tok == "SKIPPED":
+        return (false, cleanOut, "Red Mirage Violation: Test case status '" & tok & "' detected in --skeleton run: " & line)
+      if idx + 1 < words.len:
+        let nextTok = cleanTokenPunct(words[idx + 1]).toLowerAscii
+        if nextTok in ["passed", "skipped", "ignored"]:
+          try:
+            let count = parseInt(tok)
+            if count > 0:
+              return (false, cleanOut, "Red Mirage Violation: Non-zero " & nextTok & " test count (" & $count & ") detected in --skeleton run: " & line)
+          except ValueError:
+            discard
+
+  return (true, cleanOut, "")
+
+proc resolveProjectName*(strandDir: string, manifest: JsonNode = nil): string =
+  if manifest != nil and manifest.hasKey("project") and manifest["project"].getStr("").len > 0:
+    return manifest["project"].getStr()
+  if manifest != nil and manifest.hasKey("canonical_repo") and manifest["canonical_repo"].getStr("").len > 0:
+    return manifest["canonical_repo"].getStr().splitPath.tail
+  let (cdOut, cdCode) = execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse --git-common-dir")
+  if cdCode == 0 and cdOut.strip().len > 0:
+    let rawCommon = cdOut.strip()
+    let absCommon = if isAbsolute(rawCommon): rawCommon.normalizedPath else: (strandDir / rawCommon).normalizedPath
+    if absCommon.splitPath.tail == ".git":
+      let parentTail = absCommon.parentDir().splitPath.tail
+      if parentTail.len > 0:
+        return parentTail
+  return strandDir.splitPath.tail
+
+proc isChangelogRelPath*(normPath: string): bool =
+  let low = normPath.toLowerAscii
+  for cl in ChangelogFilenames:
+    if low == cl.toLowerAscii:
+      return true
+  return false
+
+proc isEphemeralMetadataPath*(normPath: string): bool =
+  if normPath in [".envrc", ".rhizo", ".garden", ".git"]:
+    return true
+  if normPath.startsWith(".git/") or normPath.startsWith(".rhizo/") or normPath.startsWith(".garden/"):
+    return true
+  let topDir = if normPath.contains('/'): normPath.split('/')[0] else: normPath
+  if topDir in ["deps", "nimbledeps", "vendor", "node_modules", ".zig-cache", ".venv"]:
+    return true
+  let fn = extractFilename(normPath)
+  if fn == ".DS_Store" or fn.endsWith(".kicad_prl") or fn.endsWith("-bak") or
+     fn.endsWith(".lck") or fn.endsWith(".lock") or fn.endsWith(".tmp") or
+     fn.endsWith(".swp") or fn.endsWith("~"):
+    return true
+  return false
+
+type
+  DiffEntry* = object
+    status*: char
+    path*: string
+    oldPath*: string
+
+proc parseNameStatusZ(outp: string): seq[DiffEntry] =
+  var tokens = outp.split('\0')
+  while tokens.len > 0 and tokens[^1].len == 0:
+    discard tokens.pop()
+  var idx = 0
+  while idx < tokens.len:
+    let stTok = tokens[idx]
+    inc idx
+    if stTok.len == 0: continue
+    let sc = stTok[0]
+    if sc in ['R', 'C']:
+      if idx + 1 >= tokens.len: break
+      let oldP = normalizeRelPath(tokens[idx])
+      let newP = normalizeRelPath(tokens[idx + 1])
+      inc idx, 2
+      if newP.len > 0:
+        result.add(DiffEntry(status: sc, path: newP, oldPath: oldP))
+    else:
+      if idx >= tokens.len: break
+      let p = normalizeRelPath(tokens[idx])
+      inc idx
+      if p.len > 0:
+        result.add(DiffEntry(status: sc, path: p, oldPath: ""))
+
+proc collectStrandChanges*(
+  strandDir, diffBase, branch: string
+): tuple[
+  ok: bool,
+  err: string,
+  committedEntries: seq[DiffEntry],
+  allPaths: seq[string],
+  symlinkTargets: seq[tuple[linkPath, targetRel: string]]
+] =
+  var seenPaths: seq[string] = @[]
+  proc addUniquePath(p: string) =
+    if p.len > 0 and p notin seenPaths:
+      seenPaths.add(p)
+
+  let (cOut, cCode) = execCmdEx("git -C " & quoteShell(strandDir) & " diff --name-status -M -C -z " & quoteShell(diffBase) & "..." & quoteShell(branch))
+  if cCode == 0 and cOut.len > 0:
+    result.committedEntries = parseNameStatusZ(cOut)
+    for e in result.committedEntries:
+      addUniquePath(e.path)
+      if e.oldPath.len > 0:
+        addUniquePath(e.oldPath)
+
+  let (wOut, wCode) = execCmdEx("git -C " & quoteShell(strandDir) & " diff --name-status -M -C -z HEAD")
+  if wCode == 0 and wOut.len > 0:
+    for e in parseNameStatusZ(wOut):
+      addUniquePath(e.path)
+      if e.oldPath.len > 0:
+        addUniquePath(e.oldPath)
+
+  let (uOut, uCode) = execCmdEx("git -C " & quoteShell(strandDir) & " ls-files --others --exclude-standard -z")
+  if uCode == 0 and uOut.len > 0:
+    for tok in uOut.split('\0'):
+      let np = normalizeRelPath(tok)
+      if np.len > 0:
+        addUniquePath(np)
+
+  var validatedPaths: seq[string] = @[]
+  for p in seenPaths:
+    if isEphemeralMetadataPath(p) and not symlinkExists(strandDir / p):
+      continue
+    let chk = validatePathContainment(strandDir, p)
+    if not chk.ok:
+      result.ok = false
+      result.err = chk.err
+      return result
+    if p notin validatedPaths: validatedPaths.add(p)
+    if chk.realRel.len > 0 and chk.realRel notin validatedPaths:
+      validatedPaths.add(chk.realRel)
+    if chk.isSymlink:
+      result.symlinkTargets.add((p, chk.realRel))
+
+  result.ok = true
+  result.allPaths = validatedPaths
+
 const Key3AuditRubric* = """1. Pillar 1 (Closed-Circuit Two-Point Diff): Provider wired to a live production Consumer call-site.
 2. Pillar 2 (Holistic Integration & Zero Silent Mock Fallbacks): Real state/error handling; zero hollow mocks/stubs; missing dependencies must halt with BLOCKER: MISSING_DEPENDENCY.
 3. Pillar 3 (Literal Fidelity & Reference Parity — Subordinate to Pillar 6): Exact specification adherence, EXCEPT that Pillar 6 (Anti-Heuristic) strictly overrides Literal Fidelity if a task prompt/spec/addendum itself prescribed a heuristic hand-wave (CRIT-HEURISTIC-SPEC).
@@ -242,7 +522,10 @@ proc doBraidGate*(
   authorParam: string = "",
   allowDefeatDevices: bool = false,
   isSkeleton: bool = false,
-  allowRoleId: bool = false
+  allowRoleId: bool = false,
+  ownPathsParam: seq[string] = @[],
+  sealPathsParam: seq[string] = @[],
+  buildCmdParam: string = ""
 ): tuple[output: JsonNode, exitCode: int] =
   var strandDir = if strandDirParam.len > 0: strandDirParam.normalizedPath else: getCurrentDir()
   var manifest = findStrandManifest(if strandDirParam.len > 0: strandDirParam else: branchParam)
@@ -274,10 +557,14 @@ proc doBraidGate*(
 
   let baseRef = if baseRefParam.len > 0 and baseRefParam != "HEAD": baseRefParam
                 elif manifest != nil and manifest.hasKey("parent_branch") and manifest["parent_branch"].getStr().len > 0: manifest["parent_branch"].getStr()
-                elif manifest != nil and manifest.hasKey("base_branch"): manifest["base_branch"].getStr()
-                else: "HEAD"
+                elif manifest != nil and manifest.hasKey("base_branch") and manifest["base_branch"].getStr().len > 0: manifest["base_branch"].getStr()
+                else:
+                  let (pbOut, pbCode) = execCmdEx("git -C " & quoteShell(strandDir) & " config vine.parentBranch")
+                  if pbCode == 0 and pbOut.strip().len > 0: pbOut.strip() else: "HEAD"
 
   let cfg = loadVineConfig(startDir = strandDir)
+  let projectName = resolveProjectName(strandDir, manifest)
+  let effectiveEpic = if baseRef.len > 0 and baseRef != "HEAD": baseRef else: cfg.primaryBranch
 
   var effectiveTimeout = 180.0
   let envTimeout = getEnv("VINE_GATE_TIMEOUT", "")
@@ -334,15 +621,151 @@ proc doBraidGate*(
   res["key1_mechanical"] = %"PASS"
   res["merge_tree_sha"] = %treeSha
 
+  let diffBase = if baseRef.len > 0 and baseRef != "HEAD": baseRef
+                 elif manifest != nil and manifest.hasKey("parent_branch") and manifest["parent_branch"].getStr().len > 0: manifest["parent_branch"].getStr()
+                 elif manifest != nil and manifest.hasKey("base_branch") and manifest["base_branch"].getStr().len > 0: manifest["base_branch"].getStr()
+                 elif manifest != nil and manifest.hasKey("base_commit") and manifest["base_commit"].getStr().len > 0: manifest["base_commit"].getStr()
+                 else: cfg.primaryBranch
+
+  # --- LIVE DIFF COLLECTION, SYMLINK CONTAINMENT, SEALING & OWNERSHIP ENFORCEMENT ---
+  let changes = collectStrandChanges(strandDir, diffBase, branch)
+  if not changes.ok:
+    res["status"] = %"ownership_violation"
+    res["clean"] = %false
+    res["ownership_gate"] = %"FAIL"
+    res["ownership_error"] = %changes.err
+    if strandTaskId.len > 0:
+      recordGateFailure(strandTaskId, priorState, changes.err)
+    return (res, ExitGateOwnershipViolation)
+
+  # Normalize effective owned_paths and sealed_paths
+  let manifestOwned = parseJsonStringList(manifest, "owned_paths")
+  let rawOwnedInputs = if ownPathsParam.len > 0: ownPathsParam
+                       elif manifestOwned.len > 0: manifestOwned
+                       elif strandTaskId.len > 0 and cfg.ownership.hasKey(strandTaskId.toLowerAscii): cfg.ownership[strandTaskId.toLowerAscii]
+                       else: @[]
+  let ownParsed = parsePatternList(strandDir, rawOwnedInputs)
+  if not ownParsed.ok:
+    res["status"] = %"ownership_violation"
+    res["clean"] = %false
+    res["ownership_gate"] = %"FAIL"
+    res["ownership_error"] = %("Invalid ownership pattern: " & ownParsed.err)
+    if strandTaskId.len > 0:
+      recordGateFailure(strandTaskId, priorState, res["ownership_error"].getStr())
+    return (res, ExitGateOwnershipViolation)
+  let effectiveOwnedPaths = ownParsed.patterns
+
+  let manifestSealed = parseJsonStringList(manifest, "sealed_paths")
+  let explicitSealParsed = parsePatternList(strandDir, sealPathsParam & manifestSealed & cfg.sealedPaths)
+  if not explicitSealParsed.ok:
+    res["status"] = %"error"
+    res["clean"] = %false
+    res["error"] = %("Invalid sealed pattern: " & explicitSealParsed.err)
+    return (res, ExitGateFailure)
+  var effectiveSealedPaths = explicitSealParsed.patterns
+
+  if not isSkeleton:
+    var epicHashes = initTable[string, string]()
+    let epicSealResp = getEpicSealRedis(projectName, effectiveEpic)
+    if epicSealResp != nil and epicSealResp.kind == JObject:
+      if epicSealResp.hasKey("error"):
+        if effectiveSealedPaths.len > 0 or effectiveEpic.startsWith("epic/"):
+          res["status"] = %"error"
+          res["clean"] = %false
+          res["error"] = %("Failed to query epic contract seal from Redis: " & epicSealResp["error"].getStr())
+          return (res, ExitGateFailure)
+      elif epicSealResp.getOrDefault("status").getStr("") == "OK":
+        let epicPaths = parseJsonStringList(epicSealResp, "sealed_paths")
+        for ep in epicPaths:
+          let normEp = normalizeRelPath(ep)
+          if normEp.len > 0 and normEp notin effectiveSealedPaths:
+            effectiveSealedPaths.add(normEp)
+        if epicSealResp.hasKey("sealed_hashes") and epicSealResp["sealed_hashes"].kind == JObject:
+          for k, v in epicSealResp["sealed_hashes"]:
+            let nk = normalizeRelPath(k)
+            if nk.len > 0:
+              epicHashes[nk] = v.getStr("")
+              if nk notin effectiveSealedPaths:
+                effectiveSealedPaths.add(nk)
+
+    # Check 1: Contract Tampering (ExitGateContractTampered = 8)
+    for p in changes.allPaths:
+      if isEphemeralMetadataPath(p): continue
+      let explicitlySealed = epicHashes.hasKey(p) or (block:
+        var matched = false
+        for sp in effectiveSealedPaths:
+          if matchPathPattern(sp, p):
+            matched = true
+            break
+        matched)
+      if explicitlySealed:
+        res["status"] = %"contract_tampered"
+        res["clean"] = %false
+        res["contract_gate"] = %"FAIL"
+        res["contract_error"] = %("Contract Tampering Violation: Sealed contract file '" & p & "' cannot be modified, renamed, deleted, or symlinked in a non-skeleton strand.")
+        if strandTaskId.len > 0:
+          recordGateFailure(strandTaskId, priorState, res["contract_error"].getStr())
+        return (res, ExitGateContractTampered)
+
+    # Check 2: Stale Contract (ExitGateStaleContract = 10)
+    for sealedRel, expectedHash in epicHashes:
+      if expectedHash.len == 0: continue
+      let containment = validatePathContainment(strandDir, sealedRel)
+      if not containment.ok or containment.isSymlink:
+        res["status"] = %"stale_contract"
+        res["clean"] = %false
+        res["contract_gate"] = %"FAIL"
+        res["stale_contract_error"] = %("Stale Contract Violation: Sealed contract '" & sealedRel & "' failed containment check. Run 'vine sync' inside the strand.")
+        if strandTaskId.len > 0:
+          recordGateFailure(strandTaskId, priorState, res["stale_contract_error"].getStr())
+        return (res, ExitGateStaleContract)
+      let fullSealed = strandDir / sealedRel
+      if not fileExists(fullSealed):
+        res["status"] = %"stale_contract"
+        res["clean"] = %false
+        res["contract_gate"] = %"FAIL"
+        res["stale_contract_error"] = %("Stale Contract Violation: Sealed contract '" & sealedRel & "' is missing from strand working tree vs epic seal on '" & effectiveEpic & "'. Run 'vine sync' inside the strand.")
+        if strandTaskId.len > 0:
+          recordGateFailure(strandTaskId, priorState, res["stale_contract_error"].getStr())
+        return (res, ExitGateStaleContract)
+      let liveHash = sha256(readFile(fullSealed))
+      if liveHash != expectedHash:
+        res["status"] = %"stale_contract"
+        res["clean"] = %false
+        res["contract_gate"] = %"FAIL"
+        res["stale_contract_error"] = %("Stale Contract Violation: Sealed contract '" & sealedRel & "' hash (" & liveHash & ") differs from live Redis epic seal (" & expectedHash & ") on '" & effectiveEpic & "'. Run 'vine sync' inside the strand.")
+        if strandTaskId.len > 0:
+          recordGateFailure(strandTaskId, priorState, res["stale_contract_error"].getStr())
+        return (res, ExitGateStaleContract)
+
+  # Check 3: Disjoint Write-Set Ownership (ExitGateOwnershipViolation = 9)
+  if effectiveOwnedPaths.len > 0:
+    res["owned_paths"] = %effectiveOwnedPaths
+    var outOfScope: seq[string] = @[]
+    for p in changes.allPaths:
+      if isEphemeralMetadataPath(p): continue
+      if isChangelogRelPath(p): continue
+      var allowed = false
+      for op in effectiveOwnedPaths:
+        if matchPathPattern(op, p):
+          allowed = true
+          break
+      if not allowed and p notin outOfScope:
+        outOfScope.add(p)
+    if outOfScope.len > 0:
+      res["status"] = %"ownership_violation"
+      res["clean"] = %false
+      res["ownership_gate"] = %"FAIL"
+      res["out_of_scope_files"] = %outOfScope
+      res["ownership_error"] = %("Ownership Violation: File(s) outside strand owned_paths [" & effectiveOwnedPaths.join(", ") & "]: " & outOfScope.join(", "))
+      if strandTaskId.len > 0:
+        recordGateFailure(strandTaskId, priorState, res["ownership_error"].getStr())
+      return (res, ExitGateOwnershipViolation)
+    res["ownership_gate"] = %"PASS"
+
   # --- TWO-POINT DIFF & CONSUMER CALL-SITE VERIFICATION ---
   if not allowTestOnly:
-    let diffBase = if baseRef.len > 0 and baseRef != "HEAD": baseRef
-                   elif manifest != nil and manifest.hasKey("base_branch"): manifest["base_branch"].getStr()
-                   elif manifest != nil and manifest.hasKey("base_commit"): manifest["base_commit"].getStr()
-                   else: "main"
-    let diffCmd = "git -C " & quoteShell(strandDir) & " diff --name-status " & quoteShell(diffBase) & "..." & quoteShell(branch)
-    let (dOut, dCode) = execCmdEx(diffCmd)
-    if dCode == 0 and dOut.strip().len > 0:
+    if changes.committedEntries.len > 0:
       var diffFiles: seq[string] = @[]
       var rawDiffFiles: seq[string] = @[]
       var diffStatuses: seq[tuple[status: char, path: string]] = @[]
@@ -350,17 +773,14 @@ proc doBraidGate*(
       var testFilesChanged = 0
       var newCapabilities: seq[string] = @[]
 
-      for line in dOut.splitLines():
-        let trimmed = line.strip()
-        if trimmed.len < 2: continue
-        let parts = trimmed.split('\t')
-        if parts.len < 2: continue
-        let statusCode = parts[0][0]
-        let filePath = parts[1].strip()
-        let normPath = filePath.replace('\\', '/')
+      for entry in changes.committedEntries:
+        let statusCode = entry.status
+        let normPath = entry.path
         rawDiffFiles.add(normPath)
+        if entry.oldPath.len > 0:
+          rawDiffFiles.add(entry.oldPath)
 
-        # Ignore coordination metadata & root non-source files
+        # Ignore coordination metadata & root non-source files for Two-Point Diff classification
         if normPath in [".envrc", ".gitignore", "vine.toml", "README.md", "LICENSE"] or
            normPath.startsWith(".git") or normPath.startsWith(".rhizo"):
           continue
@@ -376,20 +796,20 @@ proc doBraidGate*(
           if statusCode == 'A':
             newCapabilities.add(normPath)
 
-      # Invariant 1: Reject strands where 100% of changes are in tests/
-      if diffFiles.len > 0 and testFilesChanged == diffFiles.len:
-        res["status"] = %"two_point_diff_failed"
-        res["clean"] = %false
-        res["two_point_diff"] = %"FAIL"
-        res["two_point_diff_error"] = %"Two-Point Diff Violation: 100% of changes are in tests/. Deliverable must include production capability in application source files (src/, bin/, etc.)."
-        if strandTaskId.len > 0:
-          recordGateFailure(strandTaskId, priorState, res["two_point_diff_error"].getStr())
-        return (res, 3)
-
-      # Invariant 2: Newly introduced capabilities must have a consumer call-site in application source files
       if isSkeleton:
-        res["two_point_diff"] = %"PASS (skeleton: contract stubs allowed without consumer call-site)"
+        res["two_point_diff"] = %"PASS (skeleton: contract stubs and test skeletons exempted)"
       else:
+        # Invariant 1: Reject strands where 100% of changes are in tests/
+        if diffFiles.len > 0 and testFilesChanged == diffFiles.len:
+          res["status"] = %"two_point_diff_failed"
+          res["clean"] = %false
+          res["two_point_diff"] = %"FAIL"
+          res["two_point_diff_error"] = %"Two-Point Diff Violation: 100% of changes are in tests/. Deliverable must include production capability in application source files (src/, bin/, etc.)."
+          if strandTaskId.len > 0:
+            recordGateFailure(strandTaskId, priorState, res["two_point_diff_error"].getStr())
+          return (res, 3)
+
+        # Invariant 2: Newly introduced capabilities must have a consumer call-site in application source files
         for newCap in newCapabilities:
           let capName = newCap.splitPath.tail.changeFileExt("") # e.g. "auth" from "src/auth.nim"
           if capName.len < 2: continue
@@ -492,12 +912,163 @@ proc doBraidGate*(
 
   # --- KEY 2: Live Compiler & Test Suite Gate (Anti-Green Mirage) ---
   var testOutput = ""
-  if not skipTests:
-    let manifestTestCmd = if manifest != nil and manifest.hasKey("test_command"): manifest["test_command"].getStr() else: ""
-    let testCmd = if testCmdParam.len > 0: testCmdParam
-                  elif manifestTestCmd.len > 0: manifestTestCmd
-                  elif cfg.testCommand.len > 0: cfg.testCommand
-                  else: detectTestCommand(strandDir)
+  let manifestBuildCmd = if manifest != nil and manifest.hasKey("build_command"): manifest["build_command"].getStr() else: ""
+  let effectiveBuildCmd = if buildCmdParam.len > 0: buildCmdParam
+                          elif manifestBuildCmd.len > 0: manifestBuildCmd
+                          elif cfg.buildCommand.len > 0: cfg.buildCommand
+                          elif isSkeleton: detectBuildCommand(strandDir)
+                          else: ""
+  let manifestTestCmd = if manifest != nil and manifest.hasKey("test_command"): manifest["test_command"].getStr() else: ""
+  let testCmd = if testCmdParam.len > 0: testCmdParam
+                elif manifestTestCmd.len > 0: manifestTestCmd
+                elif cfg.testCommand.len > 0: cfg.testCommand
+                else: detectTestCommand(strandDir)
+
+  if isSkeleton:
+    # --- TWO-PHASE RED-BEFORE-GREEN (Phase 1 Build/Compile + Phase 2 Red Stub Verification) ---
+    if effectiveBuildCmd.len > 0:
+      res["build_command"] = %effectiveBuildCmd
+      let (bOut, bCode, bTimedOut, bElapsedSec) = try:
+        execCmdExWithTimeout(effectiveBuildCmd, timeoutSec = effectiveTimeout, workingDir = strandDir)
+      except CatchableError as e:
+        (e.msg, 1, false, 0.0)
+      res["build_duration_ms"] = %(bElapsedSec * 1000.0)
+      if bTimedOut or bCode != 0:
+        let errDetail = if bTimedOut:
+                          "Red Mirage Violation: Phase 1 build/compile command timed out (" & effectiveBuildCmd & "):\n" & bOut.strip()
+                        else:
+                          "Red Mirage Violation: Phase 1 build/compile failed (exit " & $bCode & ") for '" & effectiveBuildCmd & "'. Broken builds cannot pass --skeleton:\n" & bOut.strip()
+        res["status"] = %"red_mirage"
+        res["clean"] = %false
+        res["skeleton_phase1"] = %"FAIL"
+        res["key2_semantic"] = %"FAIL (Phase 1 build/compile error)"
+        res["compiler_output"] = %errDetail
+        res["red_mirage_error"] = %errDetail
+        if strandTaskId.len > 0:
+          recordGateFailure(strandTaskId, priorState, errDetail)
+        return (res, ExitGateRedMirage)
+      res["skeleton_phase1"] = %"PASS"
+    else:
+      res["skeleton_phase1"] = %"SKIPPED (no build command detected)"
+
+    if skipTests or testCmd.len == 0:
+      let errDetail = "Red Mirage Violation: --skeleton requires an executable test command to prove Red-Before-Green (UNIMPLEMENTED_CONTRACT)."
+      res["status"] = %"red_mirage"
+      res["clean"] = %false
+      res["skeleton_phase2"] = %"FAIL"
+      res["key2_semantic"] = %"FAIL (no test command for skeleton)"
+      res["compiler_output"] = %errDetail
+      res["red_mirage_error"] = %errDetail
+      if strandTaskId.len > 0:
+        recordGateFailure(strandTaskId, priorState, errDetail)
+      return (res, ExitGateRedMirage)
+
+    res["test_command"] = %testCmd
+    let (tOut, tCode, timedOut, elapsedSec) = try:
+      execCmdExWithTimeout(
+        testCmd,
+        timeoutSec = effectiveTimeout,
+        workingDir = strandDir,
+        envOverrides = @[("NIMTEST_NO_COLOR", "1"), ("NIMTEST_OUTPUT_LVL", "PRINT_ALL")],
+        envUnset = @["NIMTEST_ABORT_ON_ERROR"]
+      )
+    except CatchableError as e:
+      (e.msg, 1, false, 0.0)
+    res["test_duration_ms"] = %(elapsedSec * 1000.0)
+
+    if timedOut:
+      let forensicEnvelope =
+        "================================================================================\n" &
+        "🚨 [GATE TIMEOUT] Semantic Test Suite Frozen\n" &
+        "================================================================================\n" &
+        "Command      : " & testCmd & "\n" &
+        "Elapsed Time : " & formatFloat(elapsedSec, ffDecimal, 2) & "s (timeout threshold: " & formatFloat(effectiveTimeout, ffDecimal, 1) & "s)\n" &
+        "--------------------------------------------------------------------------------\n" &
+        "CAPTURED OUTPUT UP TO FREEZE POINT:\n" &
+        (if tOut.strip().len > 0: tOut.strip() else: "(no output captured before freeze)") & "\n" &
+        "--------------------------------------------------------------------------------\n" &
+        "[GATE TIMEOUT] Semantic test suite frozen. Do NOT bypass or skip tests. Investigate deadlocks, port collisions, unhandled socket hangs, or infinite loops.\n" &
+        "================================================================================"
+      res["status"] = %"gate_timeout"
+      res["clean"] = %false
+      res["skeleton_phase2"] = %"TIMEOUT"
+      res["key2_semantic"] = %"TIMEOUT"
+      res["timeout_sec"] = %effectiveTimeout
+      res["elapsed_sec"] = %elapsedSec
+      res["compiler_output"] = %forensicEnvelope
+      res["forensic_envelope"] = %forensicEnvelope
+      if strandTaskId.len > 0:
+        var extraObj = newJObject()
+        extraObj["timed_out_command"] = %testCmd
+        extraObj["timeout_elapsed_sec"] = %elapsedSec
+        discard updateGateRedis(strandTaskId, "GATE_TIMEOUT", extraJson = $extraObj)
+      return (res, EXIT_GATE_TIMEOUT)
+
+    let skelEval = evaluateSkeletonTestOutput(tOut, tCode)
+    testOutput = skelEval.cleanOut
+    if not skelEval.ok:
+      let errMsg = skelEval.err & (if skelEval.cleanOut.strip().len > 0: "\n--- Test Output ---\n" & skelEval.cleanOut.strip() else: "")
+      res["status"] = %"red_mirage"
+      res["clean"] = %false
+      res["skeleton_phase2"] = %"FAIL"
+      res["key2_semantic"] = %"FAIL (Red Mirage)"
+      res["compiler_output"] = %errMsg
+      res["red_mirage_error"] = %skelEval.err
+      if strandTaskId.len > 0:
+        recordGateFailure(strandTaskId, priorState, errMsg)
+      return (res, ExitGateRedMirage)
+
+    res["skeleton_phase2"] = %"PASS (RED_VERIFIED)"
+    res["key2_semantic"] = %"PASS (skeleton: Phase 1 compile green + Phase 2 UNIMPLEMENTED_CONTRACT red)"
+
+    # Automatically compute SHA-256 of sealed paths & added/modified skeleton contract/test files and save to Redis epic seal
+    var sealedFileTargets: seq[string] = @[]
+    var allRepoFiles: seq[string] = @[]
+    let (lsOut, lsCode) = execCmdEx("git -C " & quoteShell(strandDir) & " ls-files -z")
+    if lsCode == 0 and lsOut.len > 0:
+      for tok in lsOut.split('\0'):
+        let np = normalizeRelPath(tok)
+        if np.len > 0 and not isEphemeralMetadataPath(np):
+          allRepoFiles.add(np)
+    for p in changes.allPaths:
+      if not isEphemeralMetadataPath(p) and p notin allRepoFiles:
+        allRepoFiles.add(p)
+
+    for pat in effectiveSealedPaths:
+      for candidate in allRepoFiles:
+        if matchPathPattern(pat, candidate) and candidate notin sealedFileTargets:
+          sealedFileTargets.add(candidate)
+
+    for entry in changes.committedEntries:
+      if entry.status != 'D' and not isChangelogRelPath(entry.path) and not isEphemeralMetadataPath(entry.path):
+        if entry.path notin sealedFileTargets:
+          sealedFileTargets.add(entry.path)
+
+    var hashesObj = newJObject()
+    var finalSealedPaths = effectiveSealedPaths
+    for sf in sealedFileTargets:
+      let chk = validatePathContainment(strandDir, sf)
+      if not chk.ok or chk.isSymlink:
+        res["status"] = %"error"
+        res["clean"] = %false
+        res["error"] = %("Invalid sealed contract target '" & sf & "': " & (if chk.err.len > 0: chk.err else: "symlinks cannot be sealed"))
+        return (res, ExitGateFailure)
+      let fullSf = strandDir / sf
+      if fileExists(fullSf):
+        hashesObj[sf] = %sha256(readFile(fullSf))
+        if sf notin finalSealedPaths:
+          finalSealedPaths.add(sf)
+
+    let sealRes = sealEpicRedis(projectName, effectiveEpic, $hashesObj, $(%finalSealedPaths), strandTaskId)
+    if sealRes != nil and sealRes.kind == JObject and sealRes.hasKey("error"):
+      res["status"] = %"error"
+      res["clean"] = %false
+      res["error"] = %("Failed to record epic contract seal in Redis: " & sealRes["error"].getStr())
+      return (res, ExitGateFailure)
+    res["epic"] = %effectiveEpic
+    res["sealed_paths"] = %finalSealedPaths
+    res["sealed_hashes"] = hashesObj
+  elif not skipTests:
     if testCmd.len > 0:
       res["test_command"] = %testCmd
       let (tOut, tCode, timedOut, elapsedSec) = try:
@@ -539,18 +1110,15 @@ proc doBraidGate*(
         return (res, EXIT_GATE_TIMEOUT)
 
       if tCode != 0:
-        if isSkeleton and tOut.contains("UNIMPLEMENTED_CONTRACT"):
-          res["key2_semantic"] = %"PASS (skeleton: UNIMPLEMENTED_CONTRACT allowed)"
-        else:
-          res["status"] = %"semantic_failure"
-          res["clean"] = %false
-          res["key2_semantic"] = %"FAIL"
-          res["compiler_output"] = %tOut.strip()
+        res["status"] = %"semantic_failure"
+        res["clean"] = %false
+        res["key2_semantic"] = %"FAIL"
+        res["compiler_output"] = %tOut.strip()
 
-          if strandTaskId.len > 0:
-            recordGateFailure(strandTaskId, priorState, res["compiler_output"].getStr())
+        if strandTaskId.len > 0:
+          recordGateFailure(strandTaskId, priorState, res["compiler_output"].getStr())
 
-          return (res, 2)
+        return (res, 2)
       else:
         res["key2_semantic"] = %"PASS"
     elif allowNoTests:
@@ -593,10 +1161,19 @@ proc doBraidGate*(
   res["gate_token"] = %gateToken
 
   # Update strand state in Redis (Zero On-Disk JSON)
+  let customTestUsed = (testCmdParam.len > 0)
   if strandTaskId.len > 0:
     var extraObj = newJObject()
     if isSkeleton:
       extraObj["is_skeleton"] = %"true"
+    if customTestUsed:
+      extraObj["custom_test_used"] = %"true"
+    if effectiveBuildCmd.len > 0:
+      extraObj["build_command"] = %effectiveBuildCmd
+    if effectiveOwnedPaths.len > 0:
+      extraObj["owned_paths"] = %($(%effectiveOwnedPaths))
+    if effectiveSealedPaths.len > 0:
+      extraObj["sealed_paths"] = %($(%effectiveSealedPaths))
     if testCmdParam.len > 0:
       extraObj["test_command"] = %testCmdParam
     elif res.hasKey("test_command") and res["test_command"].getStr().len > 0:
@@ -614,7 +1191,12 @@ proc doBraidGate*(
         errObj["status"] = %"error"
         errObj["error"] = %vErr
         return (errObj, 1)
-      discard submitStrandRedis(strandTaskId, gateToken, effAuthor, effAuthor, treeSha, isSkeleton = isSkeleton)
+      let subResp = submitStrandRedis(strandTaskId, gateToken, effAuthor, effAuthor, treeSha, isSkeleton = isSkeleton, customTestUsed = customTestUsed, buildCommand = effectiveBuildCmd)
+      if subResp != nil and subResp.kind == JObject and subResp.hasKey("error"):
+        var errObj = newJObject()
+        errObj["status"] = %"error"
+        errObj["error"] = subResp["error"]
+        return (errObj, 1)
       if extraObj.len > 0:
         discard updateGateRedis(strandTaskId, "SUBMITTED", gateToken, treeSha, testOutputHash, extraJson = $extraObj)
       res["status"] = %"ready_for_audit"
@@ -678,7 +1260,11 @@ proc doStrandSubmit*(
   commitMsg: string = "",
   listen: bool = false,
   isSkeleton: bool = false,
-  allowRoleId: bool = false
+  allowRoleId: bool = false,
+  baseRefParam: string = "",
+  ownPathsParam: seq[string] = @[],
+  sealPathsParam: seq[string] = @[],
+  buildCmdParam: string = ""
 ): tuple[output: JsonNode, exitCode: int] =
   var strandDir = if strandDirParam.len > 0: strandDirParam.normalizedPath else: getCurrentDir()
   var manifest = findStrandManifest(if strandDirParam.len > 0: strandDirParam else: strandDir)
@@ -711,7 +1297,12 @@ proc doStrandSubmit*(
       autoCommitted = true
       autoCommitSha = sha
 
-  let effectiveBase = if manifest != nil and manifest.hasKey("base_branch"): manifest["base_branch"].getStr() else: "main"
+  let effectiveBase = if baseRefParam.len > 0: baseRefParam
+                      elif manifest != nil and manifest.hasKey("parent_branch") and manifest["parent_branch"].getStr().len > 0: manifest["parent_branch"].getStr()
+                      elif manifest != nil and manifest.hasKey("base_branch") and manifest["base_branch"].getStr().len > 0: manifest["base_branch"].getStr()
+                      else:
+                        let (pbOut, pbCode) = execCmdEx("git -C " & quoteShell(strandDir) & " config vine.parentBranch")
+                        if pbCode == 0 and pbOut.strip().len > 0: pbOut.strip() else: "main"
   let effectiveBranch = if manifest != nil and manifest.hasKey("branch"): manifest["branch"].getStr() else: "HEAD"
 
   var effAuthor = resolveStrandAuthor(authorParam, strandDir, manifest)
@@ -741,7 +1332,10 @@ proc doStrandSubmit*(
     authorParam = effAuthor,
     allowDefeatDevices = allowDefeatDevices,
     isSkeleton = isSkeleton,
-    allowRoleId = allowRoleId
+    allowRoleId = allowRoleId,
+    ownPathsParam = ownPathsParam,
+    sealPathsParam = sealPathsParam,
+    buildCmdParam = buildCmdParam
   )
 
   if gateCode != 0:
@@ -753,10 +1347,7 @@ proc doStrandSubmit*(
     if updated != nil and updated.kind == JObject:
       manifest = updated
 
-  let effProject = if manifest != nil and manifest.hasKey("project") and manifest["project"].getStr.len > 0:
-                     manifest["project"].getStr
-                   else:
-                     "vine"
+  let effProject = resolveProjectName(strandDir, manifest)
 
   var res = newJObject()
   res["status"] = %"ready_for_audit"
@@ -768,6 +1359,12 @@ proc doStrandSubmit*(
   res["gate_token"] = gateRes.getOrDefault("gate_token")
   if isSkeleton or (manifest != nil and manifest.getOrDefault("is_skeleton").getBool(false)):
     res["is_skeleton"] = %true
+  if gateRes.hasKey("sealed_paths"):
+    res["sealed_paths"] = gateRes["sealed_paths"]
+  if gateRes.hasKey("sealed_hashes"):
+    res["sealed_hashes"] = gateRes["sealed_hashes"]
+  if gateRes.hasKey("owned_paths"):
+    res["owned_paths"] = gateRes["owned_paths"]
   res["message"] = %"Strand passed Keys 1 & 2 and is submitted for independent Key 3 Adversarial Audit."
   if autoCommitted:
     res["auto_committed"] = %true
@@ -787,7 +1384,8 @@ proc doStrandSubmit*(
 
 proc doStrandAuditInspect*(
   strandDirParam: string = "",
-  taskIdParam: string = ""
+  taskIdParam: string = "",
+  baseRefParam: string = ""
 ): tuple[output: JsonNode, exitCode: int] =
   var strandDir = if strandDirParam.len > 0: strandDirParam.normalizedPath else: getCurrentDir()
   var manifest = findStrandManifest(if taskIdParam.len > 0: taskIdParam elif strandDirParam.len > 0: strandDirParam else: strandDir)
@@ -816,10 +1414,14 @@ proc doStrandAuditInspect*(
   if manifest.hasKey("strand_path") and dirExists(manifest["strand_path"].getStr):
     strandDir = manifest["strand_path"].getStr.normalizedPath
 
-  let baseBranch = manifest.getOrDefault("base_branch").getStr("main")
-  let baseCommit = manifest.getOrDefault("base_commit").getStr("")
-  let diffBase = if baseCommit.len > 0: baseCommit else: baseBranch
-  let mergeTreeSha = getMergeTreeSha(strandDir, baseBranch)
+  let parentBranch = if baseRefParam.len > 0: baseRefParam
+                     elif manifest.hasKey("parent_branch") and manifest["parent_branch"].getStr().len > 0: manifest["parent_branch"].getStr()
+                     elif manifest.hasKey("base_branch") and manifest["base_branch"].getStr().len > 0: manifest["base_branch"].getStr()
+                     else:
+                       let (pbOut, pbCode) = execCmdEx("git -C " & quoteShell(strandDir) & " config vine.parentBranch")
+                       if pbCode == 0 and pbOut.strip().len > 0: pbOut.strip() else: "main"
+  let diffBase = parentBranch
+  let mergeTreeSha = getMergeTreeSha(strandDir, parentBranch)
   let effectiveTreeSha = if mergeTreeSha.len > 0: mergeTreeSha else: manifest.getOrDefault("merge_tree_sha").getStr("")
 
   let diffCmd = "git -C " & quoteShell(strandDir) & " diff " & quoteShell(diffBase) & "...HEAD -- . ':(exclude)*.lock' ':(exclude)*-lock.json' ':(exclude)*.log' ':(exclude).rhizo/*' ':(exclude).garden/*'"
@@ -829,12 +1431,36 @@ proc doStrandAuditInspect*(
   if tid.len > 0 and effectiveTreeSha.len > 0:
     discard inspectStrandRedis(tid, effectiveTreeSha)
 
+  let ownedPaths = parseJsonStringList(manifest, "owned_paths")
+  var sealedPaths = parseJsonStringList(manifest, "sealed_paths")
+  let projName = resolveProjectName(strandDir, manifest)
+  let epicSeal = getEpicSealRedis(projName, parentBranch)
+  if epicSeal != nil and epicSeal.kind == JObject and epicSeal.getOrDefault("status").getStr("") == "OK":
+    for sp in parseJsonStringList(epicSeal, "sealed_paths"):
+      if sp notin sealedPaths:
+        sealedPaths.add(sp)
+    if epicSeal.hasKey("sealed_hashes") and epicSeal["sealed_hashes"].kind == JObject:
+      for k, _ in epicSeal["sealed_hashes"]:
+        if k notin sealedPaths:
+          sealedPaths.add(k)
+
   var res = newJObject()
   res["status"] = %"OK"
   res["task_id"] = %tid
   res["strand_path"] = %strandDir
   res["inspected_tree_sha"] = %effectiveTreeSha
   res["base_ref"] = %diffBase
+  res["parent_branch"] = %parentBranch
+  res["owned_paths"] = %ownedPaths
+  res["sealed_paths"] = %sealedPaths
+  if manifest.hasKey("is_skeleton"):
+    let isSk = manifest["is_skeleton"]
+    res["is_skeleton"] = %(isSk.kind == JBool and isSk.getBool or isSk.kind == JString and isSk.getStr == "true")
+  if manifest.hasKey("build_command") and manifest["build_command"].getStr("").len > 0:
+    res["build_command"] = manifest["build_command"]
+  if manifest.hasKey("custom_test_used"):
+    let ctu = manifest["custom_test_used"]
+    res["custom_test_used"] = %(ctu.kind == JBool and ctu.getBool or ctu.kind == JString and ctu.getStr == "true")
   res["pillars_count"] = %6
   res["audit_rubric"] = %Key3AuditRubric
   res["diff"] = %diffOut
@@ -869,7 +1495,8 @@ proc doStrandAudit*(
   forceParam: bool = false,
   weaveParam: bool = false,
   listenParam: bool = false,
-  allowRoleId: bool = false
+  allowRoleId: bool = false,
+  baseRefParam: string = ""
 ): tuple[output: JsonNode, exitCode: int] =
   let normAction = action.toLowerAscii
 
@@ -908,7 +1535,7 @@ proc doStrandAudit*(
 
   case normAction
   of "inspect":
-    return doStrandAuditInspect(strandDir, tid)
+    return doStrandAuditInspect(strandDir, tid, baseRefParam)
 
   of "status":
     var res = newJObject()
@@ -1114,7 +1741,9 @@ proc doStrandAudit*(
       errObj["error"] = %"Audit evidence required: 'vine audit approve' requires substantive verification evidence (--evidence <text> >= 20 chars). Generic rubber-stamps (e.g. 'LGTM') are rejected. Cite the specific file(s), symbols, and test assertions verified under the Six Pillars."
       return (errObj, ExitGateAuditViolation)
 
-    let baseBranchForDiff = manifest.getOrDefault("base_branch").getStr("main")
+    let baseBranchForDiff = if baseRefParam.len > 0: baseRefParam
+                            elif manifest.hasKey("parent_branch") and manifest["parent_branch"].getStr().len > 0: manifest["parent_branch"].getStr()
+                            else: manifest.getOrDefault("base_branch").getStr("main")
     let (diffFilesOut, dfCode) = execCmdEx("git -C " & quoteShell(strandDir) & " diff --name-only " & quoteShell(baseBranchForDiff) & "...HEAD")
     var changedBasenames: seq[string] = @[]
     if dfCode == 0 and diffFilesOut.strip().len > 0:
@@ -1178,7 +1807,9 @@ proc doStrandAudit*(
       return (errObj, ExitGateAuditViolation)
 
     # Verify merge tree sha matches current git tree
-    let baseBranch = manifest.getOrDefault("base_branch").getStr("main")
+    let baseBranch = if baseRefParam.len > 0: baseRefParam
+                     elif manifest.hasKey("parent_branch") and manifest["parent_branch"].getStr().len > 0: manifest["parent_branch"].getStr()
+                     else: manifest.getOrDefault("base_branch").getStr("main")
     let currentTreeSha = getMergeTreeSha(strandDir, baseBranch)
     if currentTreeSha.len > 0 and currentTreeSha != recordedTreeSha:
       var errObj = newJObject()

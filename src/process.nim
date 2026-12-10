@@ -3,7 +3,7 @@
 # Ensures that hung tests or frozen subprocesses are terminated with SIGKILL
 # across their entire process tree, leaving zero zombie processes or held ports.
 
-import std/[os, osproc, times, strutils, streams]
+import std/[os, osproc, times, strutils, strtabs]
 when defined(posix):
   import std/posix
 
@@ -40,15 +40,32 @@ proc killProcessTree*(pid: int) =
   else:
     discard
 
+proc buildChildEnv(envOverrides: openArray[(string, string)], envUnset: openArray[string]): StringTableRef =
+  if envOverrides.len == 0 and envUnset.len == 0:
+    return nil
+  let mode = when defined(windows): modeCaseInsensitive else: modeCaseSensitive
+  result = newStringTable(mode)
+  for k, v in envPairs():
+    result[k] = v
+  for k in envUnset:
+    if result.hasKey(k):
+      result.del(k)
+  for (k, v) in envOverrides:
+    result[k] = v
+
 proc execCmdExWithTimeout*(
   command: string,
   timeoutSec: float = 180.0,
-  workingDir: string = ""
+  workingDir: string = "",
+  envOverrides: openArray[(string, string)] = @[],
+  envUnset: openArray[string] = @[]
 ): tuple[output: string, exitCode: int, timedOut: bool, elapsedSec: float] =
   let t0 = getTime().toUnixFloat()
+  let childEnv = buildChildEnv(envOverrides, envUnset)
   let p = startProcess(
     command,
     workingDir = workingDir,
+    env = childEnv,
     options = {poStdErrToStdOut, poUsePath, poEvalCommand}
   )
   let pid = p.processID.int

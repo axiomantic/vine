@@ -6,7 +6,10 @@
 # 3. Transparently supports compound reverse-path keys (machine_id:path -> task_id).
 # 4. Provides hermetic offline fallback for test environments without live Redis.
 
-import std/[net, nativesockets, os, strutils, json, times, tables, uri, options]
+import std/[net, nativesockets, os, strutils, json, tables, uri, options]
+when defined(inProcessTest):
+  import std/times
+  import config
 
 const strandLuaScript* = staticRead("../scripts/strand.lua")
 
@@ -22,6 +25,7 @@ type
 var gRedisAvailable*: Option[bool] = none(bool)
 var gFallbackStrands*: Table[string, JsonNode] = initTable[string, JsonNode]()
 var gFallbackByPath*: Table[string, string] = initTable[string, string]()
+var gFallbackEpicSeals*: Table[string, JsonNode] = initTable[string, JsonNode]()
 
 proc getMachineId*(): string =
   let v = getEnv("VINE_MACHINE_ID", "").strip()
@@ -183,6 +187,10 @@ proc isRedisAvailable*(): bool =
   gRedisAvailable = some(avail)
   return avail
 
+proc isInactiveFallbackState(st: string): bool =
+  let u = st.toUpperAscii
+  u in ["WOVEN", "MERGED", "WEAVED", "CLOSED", "ABANDONED"]
+
 proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
   if isRedisAvailable():
     let cfg = loadRedisConfig()
@@ -190,178 +198,194 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
     for a in args:
       cmdArgs.add(a)
     let resp = executeRawRedis(cmdArgs)
-    if resp != nil:
-      if resp.kind == JObject and resp.hasKey("error"):
-        return resp
-      elif resp.kind == JString:
-        try: return parseJson(resp.getStr())
-        except CatchableError: return resp
-      return resp
-
-  # --- HERMETIC OFFLINE FALLBACK ---
-  let nowEpoch = getTime().toUnix()
-  case action.toLowerAscii
-  of "create":
-    let strandId = if args.len > 0: args[0].toLowerAscii else: ""
-    let project = if args.len > 1: args[1] else: ""
-    let strandPath = if args.len > 2: args[2] else: ""
-    let branch = if args.len > 3: args[3] else: ""
-    let baseBranch = if args.len > 4: args[4] else: "main"
-    let baseCommit = if args.len > 5: args[5] else: ""
-    let author = if args.len > 6: args[6] else: ""
-    let authorPubkey = if args.len > 7: args[7] else: author
-    let orchestrator = if args.len > 8: args[8] else: ""
-    let canonicalRepo = if args.len > 9: args[9] else: ""
-    let machineId = if args.len > 10: args[10] else: getMachineId()
-    let tool = if args.len > 11: args[11] else: "git-worktree"
-    let parentBranch = if args.len > 12: args[12] else: baseBranch
-    let intendedMergeBase = if args.len > 13: args[13] else: baseCommit
-    let createdBy = if args.len > 14: args[14] else: orchestrator
-
-    var s = %*{
-      "id": strandId,
-      "task_id": strandId,
-      "project": project,
-      "strand_path": strandPath,
-      "branch": branch,
-      "base_branch": baseBranch,
-      "parent_branch": parentBranch,
-      "base_commit": baseCommit,
-      "intended_merge_base": intendedMergeBase,
-      "author": author,
-      "author_pubkey": authorPubkey,
-      "worker": author,
-      "orchestrator": orchestrator,
-      "created_by": createdBy,
-      "canonical_repo": canonicalRepo,
-      "machine_id": machineId,
-      "tool": tool,
-      "state": "PROVISIONED",
-      "status": "PROVISIONED",
-      "lifecycle_state": "PROVISIONED",
-      "created_at": nowEpoch,
-      "submitted_at": 0,
-      "ratified_at": 0,
-      "rejected_at": 0,
-      "woven_at": 0,
-      "gate_token": "",
-      "audit_token": "",
-      "auditor": "",
-      "auditor_pubkey": "",
-      "rejection_reason": "",
-      "notes": ""
-    }
-    gFallbackStrands[strandId] = s
-    if strandPath.len > 0:
-      if machineId.len > 0:
-        gFallbackByPath[machineId & ":" & strandPath] = strandId
-      gFallbackByPath[strandPath] = strandId
-    var res = copy(s)
-    res["status"] = %"OK"
-    return res
-
-  of "submit":
-    let strandId = if args.len > 0: args[0].toLowerAscii else: ""
-    let gateToken = if args.len > 1: args[1] else: ""
-    let author = if args.len > 2: args[2] else: ""
-    let authorPubkey = if args.len > 3: args[3] else: ""
-    let mergeTreeSha = if args.len > 4: args[4] else: ""
-    let headCommit = if args.len > 5: args[5] else: mergeTreeSha
-
-    if not gFallbackStrands.hasKey(strandId):
-      var err = newJObject(); err["error"] = %("Strand '" & strandId & "' does not exist"); return err
-    var s = gFallbackStrands[strandId]
-    s["gate_token"] = %gateToken
-    s["state"] = %"SUBMITTED"
-    s["status"] = %"READY_FOR_AUDIT"
-    s["lifecycle_state"] = %"SUBMITTED"
-    s["submitted_at"] = %(nowEpoch)
-    s["audit_ticket_hash"] = %""
-    if author.len > 0: s["author"] = %author
-    if authorPubkey.len > 0: s["author_pubkey"] = %authorPubkey
-    if mergeTreeSha.len > 0: s["merge_tree_sha"] = %mergeTreeSha
-    if headCommit.len > 0: s["head_commit"] = %headCommit
-    s.delete("last_gate_error")
-    s["inspected_tree_sha"] = %""
-    let isSkeleton = if args.len > 6: (args[6] == "1" or args[6].toLowerAscii == "true") else: false
-    if isSkeleton:
-      s["is_skeleton"] = %"true"
-    gFallbackStrands[strandId] = s
-    var res = newJObject()
-    res["status"] = %"OK"
-    res["id"] = %strandId
-    res["state"] = %"SUBMITTED"
-    res["gate_token"] = %gateToken
-    res["author"] = s["author"]
-    return res
-
-  of "ratify":
-    let strandId = if args.len > 0: args[0].toLowerAscii else: ""
-    let auditorPubkey = if args.len > 1: args[1] else: ""
-    let auditorName = if args.len > 2: args[2] else: auditorPubkey
-    let auditToken = if args.len > 3: args[3] else: ""
-    let notes = if args.len > 4: args[4] else: ""
-    let ticketHash = if args.len > 6: args[6] else: ""
-    let force = if args.len > 7: (args[7] == "1" or args[7].toLowerAscii == "true") else: false
-
-    if not gFallbackStrands.hasKey(strandId):
-      var err = newJObject(); err["error"] = %("Strand '" & strandId & "' does not exist"); return err
-    var s = gFallbackStrands[strandId]
-    let perAuditorHash = s.getOrDefault("audit_ticket_hash:" & auditorName.toLowerAscii).getStr("")
-    let recordedTicketHash = s.getOrDefault("audit_ticket_hash").getStr("")
-    if perAuditorHash.len > 0 or recordedTicketHash.len > 0:
-      let matchPer = perAuditorHash.len > 0 and ticketHash.len > 0 and ticketHash.toLowerAscii == perAuditorHash.toLowerAscii
-      let matchRec = recordedTicketHash.len > 0 and ticketHash.len > 0 and ticketHash.toLowerAscii == recordedTicketHash.toLowerAscii
-      if ticketHash.len == 0 or not (matchPer or matchRec):
-        var err = newJObject(); err["error"] = %"Audit ticket violation: Missing or invalid --ticket <hex> from rhizo listen delivery."; return err
-    elif ticketHash.len > 0:
-      var err = newJObject(); err["error"] = %"Audit ticket violation: Missing or invalid --ticket <hex> from rhizo listen delivery."; return err
-
-    let recordedTreeSha = s.getOrDefault("merge_tree_sha").getStr("")
-    let inspectedTreeSha = s.getOrDefault("inspected_tree_sha").getStr("")
-    if recordedTreeSha.len > 0 and (inspectedTreeSha.len == 0 or inspectedTreeSha.toLowerAscii != recordedTreeSha.toLowerAscii):
+    if resp == nil:
       var err = newJObject()
-      err["error"] = %("Audit inspection required: Strand has not been inspected at current merge_tree_sha (" & recordedTreeSha & "). Run 'vine audit inspect " & strandId & "' before approving.")
+      err["error"] = %"ERR: Redis EVAL failed (nil response)"
       return err
+    if resp.kind == JObject and resp.hasKey("error"):
+      return resp
+    elif resp.kind == JString:
+      try: return parseJson(resp.getStr())
+      except CatchableError: return resp
+    return resp
 
-    let author = s.getOrDefault("author").getStr("")
-    let authorPub = s.getOrDefault("author_pubkey").getStr("")
-    if (author.len > 0 and author.toLowerAscii == auditorName.toLowerAscii) or
-       (authorPub.len > 0 and authorPub.toLowerAscii == auditorPubkey.toLowerAscii):
-      var err = newJObject(); err["error"] = %"Independent auditor required: self-ratification prohibited"; return err
-    s["state"] = %"RATIFIED"
-    s["status"] = %"AUDIT_RATIFIED"
-    s["lifecycle_state"] = %"RATIFIED"
-    s["ratified_at"] = %(nowEpoch)
-    s["auditor"] = %auditorName
-    s["auditor_pubkey"] = %auditorPubkey
-    s["audit_token"] = %auditToken
-    s["audit_ticket_hash"] = %""
-    s["notes"] = %notes
-    gFallbackStrands[strandId] = s
-    var res = newJObject()
-    res["status"] = %"OK"
-    res["id"] = %strandId
-    res["state"] = %"RATIFIED"
-    res["auditor"] = %auditorName
-    res["audit_token"] = %auditToken
-    return res
+  when not defined(inProcessTest):
+    var err = newJObject()
+    err["error"] = %"ERR: Redis is unavailable; strand coordination fails closed."
+    return err
+  else:
+    # --- HERMETIC OFFLINE FALLBACK (inProcessTest only) ---
+    let nowEpoch = getTime().toUnix()
+    case action.toLowerAscii
+    of "create":
+      let strandId = if args.len > 0: args[0].toLowerAscii else: ""
+      if strandId.len == 0:
+        var err = newJObject(); err["error"] = %"ERR: Missing strand_id"; return err
+      if gFallbackStrands.hasKey(strandId):
+        let curSt = gFallbackStrands[strandId].getOrDefault("state").getStr("")
+        if curSt.len > 0 and curSt != "WOVEN":
+          var err = newJObject(); err["error"] = %("ERR: Strand '" & strandId & "' already exists in state '" & curSt & "'"); return err
 
-  of "reject":
-    let strandId = if args.len > 0: args[0].toLowerAscii else: ""
-    let auditorPubkey = if args.len > 1: args[1] else: ""
-    let auditorName = if args.len > 2: args[2] else: auditorPubkey
-    let reason = if args.len > 3: args[3] else: ""
-    let notes = if args.len > 4: args[4] else: ""
-    let ticketHash = if args.len > 5: args[5] else: ""
-    let force = if args.len > 6: (args[6] == "1" or args[6].toLowerAscii == "true") else: false
+      let project = if args.len > 1: args[1].toLowerAscii else: ""
+      let strandPath = if args.len > 2: args[2] else: ""
+      let branch = if args.len > 3: args[3] else: ""
+      let baseBranch = if args.len > 4 and args[4].len > 0: args[4] else: "main"
+      let baseCommit = if args.len > 5: args[5] else: ""
+      let author = if args.len > 6: args[6] else: ""
+      let authorPubkey = if args.len > 7 and args[7].len > 0: args[7] else: author
+      let orchestrator = if args.len > 8: args[8] else: ""
+      let canonicalRepo = if args.len > 9: args[9] else: ""
+      let machineId = if args.len > 10: args[10] else: getMachineId()
+      let tool = if args.len > 11 and args[11].len > 0: args[11] else: "git-worktree"
+      let parentBranch = if args.len > 12 and args[12].len > 0: args[12] else: baseBranch
+      let intendedMergeBase = if args.len > 13 and args[13].len > 0: args[13] else: baseCommit
+      let createdBy = if args.len > 14 and args[14].len > 0: args[14] else: orchestrator
+      let ownedRaw = if args.len > 15: args[15] else: ""
+      let sealedRaw = if args.len > 16: args[16] else: ""
+      let buildCommand = if args.len > 17: args[17] else: ""
 
-    if not gFallbackStrands.hasKey(strandId):
-      var err = newJObject(); err["error"] = %("Strand '" & strandId & "' does not exist"); return err
-    var s = gFallbackStrands[strandId]
-    let perAuditorHash = s.getOrDefault("audit_ticket_hash:" & auditorName.toLowerAscii).getStr("")
-    let recordedTicketHash = s.getOrDefault("audit_ticket_hash").getStr("")
-    if not force:
+      let ownedParsed = if ownedRaw.len > 0: parseJsonStringList(%*{"p": ownedRaw}, "p") else: @[]
+      let sealedParsed = if sealedRaw.len > 0: parseJsonStringList(%*{"p": sealedRaw}, "p") else: @[]
+      var normOwned: seq[string] = @[]
+      for p in ownedParsed:
+        let np = normalizeRelPath(p)
+        if np.len == 0:
+          var err = newJObject(); err["error"] = %("ERR: Invalid ownership pattern: " & p); return err
+        if np notin normOwned: normOwned.add(np)
+      var normSealed: seq[string] = @[]
+      for p in sealedParsed:
+        let np = normalizeRelPath(p)
+        if np.len == 0:
+          var err = newJObject(); err["error"] = %("ERR: Invalid sealed pattern: " & p); return err
+        if np notin normSealed: normSealed.add(np)
+
+      if normOwned.len > 0:
+        for sid, sib in gFallbackStrands:
+          if sid.toLowerAscii == strandId: continue
+          let sst = sib.getOrDefault("state").getStr("")
+          if isInactiveFallbackState(sst): continue
+          let sibParent = sib.getOrDefault("parent_branch").getStr(sib.getOrDefault("base_branch").getStr("main"))
+          let sibProj = sib.getOrDefault("project").getStr("").toLowerAscii
+          let sibCanon = sib.getOrDefault("canonical_repo").getStr("")
+          let sameRepo = if canonicalRepo.len > 0 and sibCanon.len > 0: sibCanon == canonicalRepo else: sibProj == project
+          if sameRepo and sibParent == parentBranch:
+            let sibOwned = parseJsonStringList(sib, "owned_paths")
+            for p1 in normOwned:
+              for p2 in sibOwned:
+                if patternsOverlap(p1, p2):
+                  var err = newJObject()
+                  err["error"] = %("ERR: Ownership overlap on parent_branch '" & parentBranch & "' with active strand '" & sid & "': '" & p1 & "' overlaps '" & p2 & "'")
+                  return err
+
+      let ownedJsonStr = $(%normOwned)
+      let sealedJsonStr = $(%normSealed)
+
+      var s = %*{
+        "id": strandId,
+        "task_id": strandId,
+        "project": project,
+        "strand_path": strandPath,
+        "branch": branch,
+        "base_branch": baseBranch,
+        "parent_branch": parentBranch,
+        "base_commit": baseCommit,
+        "intended_merge_base": intendedMergeBase,
+        "author": author,
+        "author_pubkey": authorPubkey,
+        "worker": author,
+        "orchestrator": orchestrator,
+        "created_by": createdBy,
+        "canonical_repo": canonicalRepo,
+        "machine_id": machineId,
+        "tool": tool,
+        "owned_paths": ownedJsonStr,
+        "sealed_paths": sealedJsonStr,
+        "build_command": buildCommand,
+        "custom_test_used": "false",
+        "state": "PROVISIONED",
+        "status": "PROVISIONED",
+        "lifecycle_state": "PROVISIONED",
+        "created_at": nowEpoch,
+        "submitted_at": 0,
+        "ratified_at": 0,
+        "rejected_at": 0,
+        "woven_at": 0,
+        "gate_token": "",
+        "audit_token": "",
+        "auditor": "",
+        "auditor_pubkey": "",
+        "rejection_reason": "",
+        "notes": "",
+        "audit_ticket_hash": ""
+      }
+      gFallbackStrands[strandId] = s
+      if strandPath.len > 0:
+        if machineId.len > 0:
+          gFallbackByPath[machineId & ":" & strandPath] = strandId
+        gFallbackByPath[strandPath] = strandId
+      var res = copy(s)
+      res["status"] = %"OK"
+      return res
+
+    of "submit":
+      let strandId = if args.len > 0: args[0].toLowerAscii else: ""
+      let gateToken = if args.len > 1: args[1] else: ""
+      let author = if args.len > 2: args[2] else: ""
+      let authorPubkey = if args.len > 3: args[3] else: ""
+      let mergeTreeSha = if args.len > 4: args[4] else: ""
+      let headCommit = if args.len > 5 and args[5].len > 0: args[5] else: mergeTreeSha
+
+      if not gFallbackStrands.hasKey(strandId):
+        var err = newJObject(); err["error"] = %("Strand '" & strandId & "' does not exist"); return err
+      var s = gFallbackStrands[strandId]
+      s["gate_token"] = %gateToken
+      s["state"] = %"SUBMITTED"
+      s["status"] = %"READY_FOR_AUDIT"
+      s["lifecycle_state"] = %"SUBMITTED"
+      s["submitted_at"] = %(nowEpoch)
+      s["audit_ticket_hash"] = %""
+      if author.len > 0: s["author"] = %author
+      if authorPubkey.len > 0: s["author_pubkey"] = %authorPubkey
+      if mergeTreeSha.len > 0: s["merge_tree_sha"] = %mergeTreeSha
+      if headCommit.len > 0: s["head_commit"] = %headCommit
+      s.delete("last_gate_error")
+      s["inspected_tree_sha"] = %""
+      if args.len > 6 and args[6].len > 0:
+        if args[6] == "1" or args[6].toLowerAscii == "true":
+          s["is_skeleton"] = %"true"
+        elif args[6] == "0" or args[6].toLowerAscii == "false":
+          s["is_skeleton"] = %"false"
+      if args.len > 7 and args[7].len > 0:
+        if args[7] == "1" or args[7].toLowerAscii == "true":
+          s["custom_test_used"] = %"true"
+        elif args[7] == "0" or args[7].toLowerAscii == "false":
+          s["custom_test_used"] = %"false"
+      if args.len > 8 and args[8].len > 0:
+        s["build_command"] = %args[8]
+      gFallbackStrands[strandId] = s
+      var res = newJObject()
+      res["status"] = %"OK"
+      res["id"] = %strandId
+      res["state"] = %"SUBMITTED"
+      res["gate_token"] = %gateToken
+      res["author"] = s["author"]
+      return res
+
+    of "ratify":
+      let strandId = if args.len > 0: args[0].toLowerAscii else: ""
+      let auditorPubkey = if args.len > 1: args[1] else: ""
+      let auditorName = if args.len > 2: args[2] else: auditorPubkey
+      let auditToken = if args.len > 3: args[3] else: ""
+      let notes = if args.len > 4: args[4] else: ""
+      let ticketHash = if args.len > 6: args[6] else: ""
+      let force = if args.len > 7: (args[7] == "1" or args[7].toLowerAscii == "true") else: false
+      discard force
+
+      if not gFallbackStrands.hasKey(strandId):
+        var err = newJObject(); err["error"] = %("Strand '" & strandId & "' does not exist"); return err
+      var s = gFallbackStrands[strandId]
+      let perAuditorHash = s.getOrDefault("audit_ticket_hash:" & auditorName.toLowerAscii).getStr("")
+      let recordedTicketHash = s.getOrDefault("audit_ticket_hash").getStr("")
       if perAuditorHash.len > 0 or recordedTicketHash.len > 0:
         let matchPer = perAuditorHash.len > 0 and ticketHash.len > 0 and ticketHash.toLowerAscii == perAuditorHash.toLowerAscii
         let matchRec = recordedTicketHash.len > 0 and ticketHash.len > 0 and ticketHash.toLowerAscii == recordedTicketHash.toLowerAscii
@@ -370,195 +394,344 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
       elif ticketHash.len > 0:
         var err = newJObject(); err["error"] = %"Audit ticket violation: Missing or invalid --ticket <hex> from rhizo listen delivery."; return err
 
-    s["state"] = %"REJECTED"
-    s["status"] = %"AUDIT_REJECTED"
-    s["lifecycle_state"] = %"REJECTED"
-    s["rejected_at"] = %(nowEpoch)
-    s["auditor"] = %auditorName
-    s["auditor_pubkey"] = %auditorPubkey
-    s["rejection_reason"] = %reason
-    s["audit_ticket_hash"] = %""
-    s["notes"] = %notes
-    gFallbackStrands[strandId] = s
-    var res = newJObject()
-    res["status"] = %"OK"
-    res["id"] = %strandId
-    res["state"] = %"REJECTED"
-    res["rejection_reason"] = %reason
-    return res
+      let recordedTreeSha = s.getOrDefault("merge_tree_sha").getStr("")
+      let inspectedTreeSha = s.getOrDefault("inspected_tree_sha").getStr("")
+      if recordedTreeSha.len > 0 and (inspectedTreeSha.len == 0 or inspectedTreeSha.toLowerAscii != recordedTreeSha.toLowerAscii):
+        var err = newJObject()
+        err["error"] = %("Audit inspection required: Strand has not been inspected at current merge_tree_sha (" & recordedTreeSha & "). Run 'vine audit inspect " & strandId & "' before approving.")
+        return err
 
-  of "weave":
-    let strandId = if args.len > 0: args[0].toLowerAscii else: ""
-    let mergeCommit = if args.len > 1: args[1] else: ""
-    let byAgent = if args.len > 2: args[2] else: ""
-    let allowUnaudited = if args.len > 3: (args[3] == "1" or args[3].toLowerAscii == "true") else: false
+      let author = s.getOrDefault("author").getStr("")
+      let authorPub = s.getOrDefault("author_pubkey").getStr("")
+      if (author.len > 0 and author.toLowerAscii == auditorName.toLowerAscii) or
+         (authorPub.len > 0 and authorPub.toLowerAscii == auditorPubkey.toLowerAscii):
+        var err = newJObject(); err["error"] = %"Independent auditor required: self-ratification prohibited"; return err
+      s["state"] = %"RATIFIED"
+      s["status"] = %"AUDIT_RATIFIED"
+      s["lifecycle_state"] = %"RATIFIED"
+      s["ratified_at"] = %(nowEpoch)
+      s["auditor"] = %auditorName
+      s["auditor_pubkey"] = %auditorPubkey
+      s["audit_token"] = %auditToken
+      s["audit_ticket_hash"] = %""
+      s["notes"] = %notes
+      gFallbackStrands[strandId] = s
+      var res = newJObject()
+      res["status"] = %"OK"
+      res["id"] = %strandId
+      res["state"] = %"RATIFIED"
+      res["auditor"] = %auditorName
+      res["audit_token"] = %auditToken
+      return res
 
-    if not gFallbackStrands.hasKey(strandId):
-      var err = newJObject(); err["error"] = %("Strand '" & strandId & "' does not exist"); return err
-    var s = gFallbackStrands[strandId]
-    let st = s.getOrDefault("state").getStr("")
-    if st != "RATIFIED" and not (allowUnaudited and (st == "GATE_PASSED" or st == "SUBMITTED")):
-      var err = newJObject(); err["error"] = %("Cannot weave unratified strand '" & strandId & "'"); return err
-    s["state"] = %"WOVEN"
-    s["status"] = %"WOVEN"
-    s["lifecycle_state"] = %"WOVEN"
-    s["woven_at"] = %(nowEpoch)
-    s["merge_commit"] = %mergeCommit
-    s["woven_by"] = %byAgent
-    gFallbackStrands[strandId] = s
-    let p = s.getOrDefault("strand_path").getStr("")
-    let m = s.getOrDefault("machine_id").getStr("")
-    if p.len > 0:
-      if m.len > 0: gFallbackByPath.del(m & ":" & p)
-      gFallbackByPath.del(p)
-    var res = newJObject()
-    res["status"] = %"OK"
-    res["id"] = %strandId
-    res["state"] = %"WOVEN"
-    res["merge_commit"] = %mergeCommit
-    return res
+    of "reject":
+      let strandId = if args.len > 0: args[0].toLowerAscii else: ""
+      let auditorPubkey = if args.len > 1: args[1] else: ""
+      let auditorName = if args.len > 2: args[2] else: auditorPubkey
+      let reason = if args.len > 3: args[3] else: ""
+      let notes = if args.len > 4: args[4] else: ""
+      let ticketHash = if args.len > 5: args[5] else: ""
+      let force = if args.len > 6: (args[6] == "1" or args[6].toLowerAscii == "true") else: false
 
-  of "update_gate":
-    let strandId = if args.len > 0: args[0].toLowerAscii else: ""
-    let newState = if args.len > 1: args[1] else: "GATE_PASSED"
-    let gateToken = if args.len > 2: args[2] else: ""
-    let mergeTreeSha = if args.len > 3: args[3] else: ""
-    let testOutputHash = if args.len > 4: args[4] else: ""
+      if not gFallbackStrands.hasKey(strandId):
+        var err = newJObject(); err["error"] = %("Strand '" & strandId & "' does not exist"); return err
+      var s = gFallbackStrands[strandId]
+      let perAuditorHash = s.getOrDefault("audit_ticket_hash:" & auditorName.toLowerAscii).getStr("")
+      let recordedTicketHash = s.getOrDefault("audit_ticket_hash").getStr("")
+      if not force:
+        if perAuditorHash.len > 0 or recordedTicketHash.len > 0:
+          let matchPer = perAuditorHash.len > 0 and ticketHash.len > 0 and ticketHash.toLowerAscii == perAuditorHash.toLowerAscii
+          let matchRec = recordedTicketHash.len > 0 and ticketHash.len > 0 and ticketHash.toLowerAscii == recordedTicketHash.toLowerAscii
+          if ticketHash.len == 0 or not (matchPer or matchRec):
+            var err = newJObject(); err["error"] = %"Audit ticket violation: Missing or invalid --ticket <hex> from rhizo listen delivery."; return err
+        elif ticketHash.len > 0:
+          var err = newJObject(); err["error"] = %"Audit ticket violation: Missing or invalid --ticket <hex> from rhizo listen delivery."; return err
 
-    if not gFallbackStrands.hasKey(strandId):
-      var err = newJObject(); err["error"] = %("Strand '" & strandId & "' does not exist"); return err
-    var s = gFallbackStrands[strandId]
-    let statusVal = if newState == "GATE_PASSED": "READY_FOR_WEAVE"
-                    elif newState == "SUBMITTED": "READY_FOR_AUDIT"
-                    elif newState == "RATIFIED": "AUDIT_RATIFIED"
-                    else: newState
-    s["state"] = %newState
-    s["status"] = %statusVal
-    s["lifecycle_state"] = %newState
-    if gateToken.len > 0: s["gate_token"] = %gateToken
-    if mergeTreeSha.len > 0: s["merge_tree_sha"] = %mergeTreeSha
-    if testOutputHash.len > 0: s["test_output_hash"] = %testOutputHash
-    s["verified_at"] = %(nowEpoch)
-    if newState == "GATE_PASSED" or newState == "RATIFIED":
-      s.delete("last_gate_error")
+      s["state"] = %"REJECTED"
+      s["status"] = %"AUDIT_REJECTED"
+      s["lifecycle_state"] = %"REJECTED"
+      s["rejected_at"] = %(nowEpoch)
+      s["auditor"] = %auditorName
+      s["auditor_pubkey"] = %auditorPubkey
+      s["rejection_reason"] = %reason
+      s["audit_ticket_hash"] = %""
+      s["notes"] = %notes
+      gFallbackStrands[strandId] = s
+      var res = newJObject()
+      res["status"] = %"OK"
+      res["id"] = %strandId
+      res["state"] = %"REJECTED"
+      res["rejection_reason"] = %reason
+      return res
 
-    let extraJson = if args.len > 5: args[5] else: ""
-    if extraJson.len > 0:
-      try:
-        let ej = parseJson(extraJson)
-        if ej.kind == JObject:
-          for k, v in ej:
-            s[k] = v
-      except CatchableError: discard
+    of "weave":
+      let strandId = if args.len > 0: args[0].toLowerAscii else: ""
+      let mergeCommit = if args.len > 1: args[1] else: ""
+      let byAgent = if args.len > 2: args[2] else: ""
+      let allowUnaudited = if args.len > 3: (args[3] == "1" or args[3].toLowerAscii == "true") else: false
 
-    gFallbackStrands[strandId] = s
-    var res = newJObject()
-    res["status"] = %"OK"
-    res["id"] = %strandId
-    res["state"] = %newState
-    res["gate_token"] = %gateToken
-    res["merge_tree_sha"] = %mergeTreeSha
-    return res
-
-  of "get":
-    let query = if args.len > 0: args[0].toLowerAscii else: ""
-    var targetId = query
-    if not gFallbackStrands.hasKey(targetId) and gFallbackByPath.hasKey(args[0]):
-      targetId = gFallbackByPath[args[0]].toLowerAscii
-    if not gFallbackStrands.hasKey(targetId):
-      var err = newJObject(); err["error"] = %("Strand '" & query & "' does not exist"); return err
-    var res = newJObject()
-    res["status"] = %"OK"
-    res["strand"] = gFallbackStrands[targetId]
-    return res
-
-  of "resolve_path":
-    let p = if args.len > 0: args[0] else: ""
-    let m = if args.len > 1: args[1] else: ""
-    var targetId = ""
-    if m.len > 0 and gFallbackByPath.hasKey(m & ":" & p):
-      targetId = gFallbackByPath[m & ":" & p]
-    elif gFallbackByPath.hasKey(p):
-      targetId = gFallbackByPath[p]
-    if targetId.len == 0 or not gFallbackStrands.hasKey(targetId):
-      var res = newJObject(); res["status"] = %"NOT_FOUND"; return res
-    var res = newJObject()
-    res["status"] = %"OK"
-    res["id"] = %targetId
-    res["strand"] = gFallbackStrands[targetId]
-    return res
-
-  of "list":
-    let stateFilter = if args.len > 0: args[0].toLowerAscii else: ""
-    let projectFilter = if args.len > 1: args[1].toLowerAscii else: ""
-    var arr = newJArray()
-    for sid, s in gFallbackStrands:
-      let st = s.getOrDefault("state").getStr("").toLowerAscii
-      let pr = s.getOrDefault("project").getStr("").toLowerAscii
-      if (stateFilter.len == 0 or stateFilter == "*" or st == stateFilter) and
-         (projectFilter.len == 0 or projectFilter == "*" or pr == projectFilter):
-        arr.add(s)
-    var res = newJObject()
-    res["status"] = %"OK"
-    res["count"] = %(arr.len)
-    res["strands"] = arr
-    return res
-
-  of "prune", "delete":
-    let strandId = if args.len > 0: args[0].toLowerAscii else: ""
-    if gFallbackStrands.hasKey(strandId):
-      let s = gFallbackStrands[strandId]
+      if not gFallbackStrands.hasKey(strandId):
+        var err = newJObject(); err["error"] = %("Strand '" & strandId & "' does not exist"); return err
+      var s = gFallbackStrands[strandId]
+      let st = s.getOrDefault("state").getStr("")
+      if st != "RATIFIED" and not (allowUnaudited and (st == "GATE_PASSED" or st == "SUBMITTED")):
+        var err = newJObject(); err["error"] = %("Cannot weave unratified strand '" & strandId & "'"); return err
+      s["state"] = %"WOVEN"
+      s["status"] = %"WOVEN"
+      s["lifecycle_state"] = %"WOVEN"
+      s["woven_at"] = %(nowEpoch)
+      s["merge_commit"] = %mergeCommit
+      s["woven_by"] = %byAgent
+      gFallbackStrands[strandId] = s
       let p = s.getOrDefault("strand_path").getStr("")
       let m = s.getOrDefault("machine_id").getStr("")
       if p.len > 0:
         if m.len > 0: gFallbackByPath.del(m & ":" & p)
         gFallbackByPath.del(p)
-      gFallbackStrands.del(strandId)
-    var res = newJObject()
-    res["status"] = %"OK"
-    res["action"] = %"pruned"
-    res["id"] = %strandId
-    return res
+      var res = newJObject()
+      res["status"] = %"OK"
+      res["id"] = %strandId
+      res["state"] = %"WOVEN"
+      res["merge_commit"] = %mergeCommit
+      return res
 
-  of "set_audit_ticket":
-    let strandId = if args.len > 0: args[0].toLowerAscii else: ""
-    let ticketHash = if args.len > 1: args[1] else: ""
-    let auditorName = if args.len > 2: args[2] else: ""
-    if not gFallbackStrands.hasKey(strandId):
-      var err = newJObject(); err["error"] = %("Strand '" & strandId & "' does not exist"); return err
-    var s = gFallbackStrands[strandId]
-    s["audit_ticket_hash"] = %ticketHash
-    if auditorName.len > 0:
-      s["audit_ticket_hash:" & auditorName.toLowerAscii] = %ticketHash
-    gFallbackStrands[strandId] = s
-    var res = newJObject()
-    res["status"] = %"OK"
-    res["id"] = %strandId
-    res["audit_ticket_hash"] = %ticketHash
-    return res
+    of "update_gate":
+      let strandId = if args.len > 0: args[0].toLowerAscii else: ""
+      let newState = if args.len > 1: args[1] else: "GATE_PASSED"
+      let gateToken = if args.len > 2: args[2] else: ""
+      let mergeTreeSha = if args.len > 3: args[3] else: ""
+      let testOutputHash = if args.len > 4: args[4] else: ""
 
-  of "inspect":
-    let strandId = if args.len > 0: args[0].toLowerAscii else: ""
-    var inspectedTreeSha = if args.len > 1: args[1] else: ""
-    if not gFallbackStrands.hasKey(strandId):
-      var err = newJObject(); err["error"] = %("Strand '" & strandId & "' does not exist"); return err
-    var s = gFallbackStrands[strandId]
-    if inspectedTreeSha.len == 0:
-      inspectedTreeSha = s.getOrDefault("merge_tree_sha").getStr("")
-    s["inspected_tree_sha"] = %inspectedTreeSha
-    s["inspected_at"] = %(nowEpoch)
-    gFallbackStrands[strandId] = s
-    var res = newJObject()
-    res["status"] = %"OK"
-    res["id"] = %strandId
-    res["inspected_tree_sha"] = %inspectedTreeSha
-    res["inspected_at"] = %(nowEpoch)
-    return res
+      if not gFallbackStrands.hasKey(strandId):
+        var err = newJObject(); err["error"] = %("Strand '" & strandId & "' does not exist"); return err
+      var s = gFallbackStrands[strandId]
+      let statusVal = if newState == "GATE_PASSED": "READY_FOR_WEAVE"
+                      elif newState == "SUBMITTED": "READY_FOR_AUDIT"
+                      elif newState == "RATIFIED": "AUDIT_RATIFIED"
+                      else: newState
+      s["state"] = %newState
+      s["status"] = %statusVal
+      s["lifecycle_state"] = %newState
+      if gateToken.len > 0: s["gate_token"] = %gateToken
+      if mergeTreeSha.len > 0: s["merge_tree_sha"] = %mergeTreeSha
+      if testOutputHash.len > 0: s["test_output_hash"] = %testOutputHash
+      s["verified_at"] = %(nowEpoch)
+      if newState == "GATE_PASSED" or newState == "RATIFIED":
+        s.delete("last_gate_error")
 
-  else:
-    var err = newJObject()
-    err["error"] = %("Unknown action: " & action)
-    return err
+      let extraJson = if args.len > 5: args[5] else: ""
+      if extraJson.len > 0:
+        try:
+          let ej = parseJson(extraJson)
+          if ej.kind == JObject:
+            for k, v in ej:
+              s[k] = v
+        except CatchableError: discard
+
+      gFallbackStrands[strandId] = s
+      var res = newJObject()
+      res["status"] = %"OK"
+      res["id"] = %strandId
+      res["state"] = %newState
+      res["gate_token"] = %gateToken
+      res["merge_tree_sha"] = %mergeTreeSha
+      return res
+
+    of "get":
+      let query = if args.len > 0: args[0].toLowerAscii else: ""
+      var targetId = query
+      if not gFallbackStrands.hasKey(targetId) and gFallbackByPath.hasKey(args[0]):
+        targetId = gFallbackByPath[args[0]].toLowerAscii
+      if not gFallbackStrands.hasKey(targetId):
+        var err = newJObject(); err["error"] = %("Strand '" & query & "' does not exist"); return err
+      var res = newJObject()
+      res["status"] = %"OK"
+      res["strand"] = gFallbackStrands[targetId]
+      return res
+
+    of "resolve_path":
+      let p = if args.len > 0: args[0] else: ""
+      let m = if args.len > 1: args[1] else: ""
+      var targetId = ""
+      if m.len > 0 and gFallbackByPath.hasKey(m & ":" & p):
+        targetId = gFallbackByPath[m & ":" & p]
+      elif gFallbackByPath.hasKey(p):
+        targetId = gFallbackByPath[p]
+      if targetId.len == 0 or not gFallbackStrands.hasKey(targetId):
+        var res = newJObject(); res["status"] = %"NOT_FOUND"; return res
+      var res = newJObject()
+      res["status"] = %"OK"
+      res["id"] = %targetId
+      res["strand"] = gFallbackStrands[targetId]
+      return res
+
+    of "list":
+      let stateFilter = if args.len > 0: args[0].toLowerAscii else: ""
+      let projectFilter = if args.len > 1: args[1].toLowerAscii else: ""
+      var arr = newJArray()
+      for sid, s in gFallbackStrands:
+        let st = s.getOrDefault("state").getStr("").toLowerAscii
+        let pr = s.getOrDefault("project").getStr("").toLowerAscii
+        if (stateFilter.len == 0 or stateFilter == "*" or st == stateFilter) and
+           (projectFilter.len == 0 or projectFilter == "*" or pr == projectFilter):
+          arr.add(s)
+      var res = newJObject()
+      res["status"] = %"OK"
+      res["count"] = %(arr.len)
+      res["strands"] = arr
+      return res
+
+    of "prune", "delete":
+      let strandId = if args.len > 0: args[0].toLowerAscii else: ""
+      if gFallbackStrands.hasKey(strandId):
+        let s = gFallbackStrands[strandId]
+        let p = s.getOrDefault("strand_path").getStr("")
+        let m = s.getOrDefault("machine_id").getStr("")
+        if p.len > 0:
+          if m.len > 0: gFallbackByPath.del(m & ":" & p)
+          gFallbackByPath.del(p)
+        gFallbackStrands.del(strandId)
+      var res = newJObject()
+      res["status"] = %"OK"
+      res["action"] = %"pruned"
+      res["id"] = %strandId
+      return res
+
+    of "set_audit_ticket":
+      let strandId = if args.len > 0: args[0].toLowerAscii else: ""
+      let ticketHash = if args.len > 1: args[1] else: ""
+      let auditorName = if args.len > 2: args[2] else: ""
+      if not gFallbackStrands.hasKey(strandId):
+        var err = newJObject(); err["error"] = %("Strand '" & strandId & "' does not exist"); return err
+      var s = gFallbackStrands[strandId]
+      s["audit_ticket_hash"] = %ticketHash
+      if auditorName.len > 0:
+        s["audit_ticket_hash:" & auditorName.toLowerAscii] = %ticketHash
+      gFallbackStrands[strandId] = s
+      var res = newJObject()
+      res["status"] = %"OK"
+      res["id"] = %strandId
+      res["audit_ticket_hash"] = %ticketHash
+      return res
+
+    of "inspect":
+      let strandId = if args.len > 0: args[0].toLowerAscii else: ""
+      var inspectedTreeSha = if args.len > 1: args[1] else: ""
+      if not gFallbackStrands.hasKey(strandId):
+        var err = newJObject(); err["error"] = %("Strand '" & strandId & "' does not exist"); return err
+      var s = gFallbackStrands[strandId]
+      if inspectedTreeSha.len == 0:
+        inspectedTreeSha = s.getOrDefault("merge_tree_sha").getStr("")
+      s["inspected_tree_sha"] = %inspectedTreeSha
+      s["inspected_at"] = %(nowEpoch)
+      gFallbackStrands[strandId] = s
+      var res = newJObject()
+      res["status"] = %"OK"
+      res["id"] = %strandId
+      res["inspected_tree_sha"] = %inspectedTreeSha
+      res["inspected_at"] = %(nowEpoch)
+      return res
+
+    of "seal_epic":
+      let project = if args.len > 0: args[0].toLowerAscii else: ""
+      let epic = if args.len > 1: args[1] else: ""
+      if project.len == 0 or epic.len == 0:
+        var err = newJObject(); err["error"] = %"ERR: Missing project or epic for seal_epic"; return err
+      let hashesRaw = if args.len > 2 and args[2].len > 0: args[2] else: "{}"
+      let pathsRaw = if args.len > 3 and args[3].len > 0: args[3] else: "[]"
+      let strandId = if args.len > 4: args[4].toLowerAscii else: ""
+      let nfg = if args.len > 5: args[5] else: ""
+      let replace = if args.len > 6: (args[6] == "1" or args[6].toLowerAscii == "true") else: false
+
+      let newHashes = try: parseJson(hashesRaw) except CatchableError: newJObject()
+      let newPaths = try: parseJson(pathsRaw) except CatchableError: newJArray()
+      let key = project & ":" & epic
+      var mergedHashes = newJObject()
+      var mergedPaths = newJArray()
+      var seen: seq[string] = @[]
+      var existingNfg = "0"
+
+      if not replace and gFallbackEpicSeals.hasKey(key):
+        let ex = gFallbackEpicSeals[key]
+        existingNfg = ex.getOrDefault("needs_full_gate").getStr("0")
+        if ex.hasKey("sealed_hashes") and ex["sealed_hashes"].kind == JObject:
+          for k, v in ex["sealed_hashes"]:
+            mergedHashes[k] = v
+        if ex.hasKey("sealed_paths") and ex["sealed_paths"].kind == JArray:
+          for item in ex["sealed_paths"]:
+            let ps = item.getStr("")
+            if ps.len > 0 and ps notin seen:
+              seen.add(ps)
+              mergedPaths.add(%ps)
+      if newHashes.kind == JObject:
+        for k, v in newHashes:
+          mergedHashes[k] = v
+      if newPaths.kind == JArray:
+        for item in newPaths:
+          let ps = item.getStr("")
+          if ps.len > 0 and ps notin seen:
+            seen.add(ps)
+            mergedPaths.add(%ps)
+      let effNfg = if nfg.len > 0: nfg else: existingNfg
+      let rec = %*{
+        "status": "OK",
+        "project": project,
+        "epic": epic,
+        "sealed_hashes": mergedHashes,
+        "sealed_paths": mergedPaths,
+        "needs_full_gate": effNfg,
+        "sealed_by_strand": strandId,
+        "sealed_at": nowEpoch
+      }
+      gFallbackEpicSeals[key] = rec
+      return copy(rec)
+
+    of "get_epic_seal":
+      let project = if args.len > 0: args[0].toLowerAscii else: ""
+      let epic = if args.len > 1: args[1] else: ""
+      let key = project & ":" & epic
+      if not gFallbackEpicSeals.hasKey(key):
+        return %*{"status": "NOT_FOUND", "project": project, "epic": epic}
+      return copy(gFallbackEpicSeals[key])
+
+    of "mark_epic_pending":
+      let project = if args.len > 0: args[0].toLowerAscii else: ""
+      let epic = if args.len > 1: args[1] else: ""
+      if project.len == 0 or epic.len == 0:
+        var err = newJObject(); err["error"] = %"ERR: Missing project or epic for mark_epic_pending"; return err
+      let pending = if args.len > 2 and args[2].len > 0: args[2] else: "1"
+      let reason = if args.len > 3: args[3] else: ""
+      let key = project & ":" & epic
+      var rec = if gFallbackEpicSeals.hasKey(key): copy(gFallbackEpicSeals[key])
+                else: %*{"status": "OK", "project": project, "epic": epic, "sealed_hashes": {}, "sealed_paths": []}
+      rec["needs_full_gate"] = %pending
+      rec["pending_reason"] = %reason
+      rec["updated_at"] = %nowEpoch
+      gFallbackEpicSeals[key] = rec
+      return %*{"status": "OK", "project": project, "epic": epic, "needs_full_gate": pending, "reason": reason, "updated_at": nowEpoch}
+
+    of "sync_base":
+      let strandId = if args.len > 0: args[0].toLowerAscii else: ""
+      let baseCommit = if args.len > 1: args[1] else: ""
+      let intendedMergeBase = if args.len > 2 and args[2].len > 0: args[2] else: baseCommit
+      let newState = if args.len > 3: args[3] else: ""
+      if not gFallbackStrands.hasKey(strandId):
+        var err = newJObject(); err["error"] = %("Strand '" & strandId & "' does not exist"); return err
+      var s = gFallbackStrands[strandId]
+      s["base_commit"] = %baseCommit
+      s["intended_merge_base"] = %intendedMergeBase
+      s["synced_at"] = %nowEpoch
+      if newState.len > 0 and s.getOrDefault("state").getStr("") != "WOVEN":
+        s["state"] = %newState
+        s["status"] = %newState
+        s["lifecycle_state"] = %newState
+      gFallbackStrands[strandId] = s
+      return %*{"status": "OK", "id": strandId, "base_commit": baseCommit, "intended_merge_base": intendedMergeBase, "synced_at": nowEpoch}
+
+    else:
+      var err = newJObject()
+      err["error"] = %("Unknown action: " & action)
+      return err
 
 # --- PUBLIC HIGH-LEVEL HELPERS ---
 
@@ -577,16 +750,22 @@ proc createStrandRedis*(
   tool: string = "git-worktree",
   parentBranch: string = "",
   intendedMergeBase: string = "",
-  createdBy: string = ""
+  createdBy: string = "",
+  ownedPaths: seq[string] = @[],
+  sealedPaths: seq[string] = @[],
+  buildCommand: string = ""
 ): JsonNode =
   let effMachine = if machineId.len > 0: machineId else: getMachineId()
   let effParent = if parentBranch.len > 0: parentBranch else: baseBranch
   let effMergeBase = if intendedMergeBase.len > 0: intendedMergeBase else: baseCommit
   let effCreatedBy = if createdBy.len > 0: createdBy else: orchestrator
+  let ownedJson = $(%ownedPaths)
+  let sealedJson = $(%sealedPaths)
   return evalStrandLua("create", [
     strandId, project, strandPath, branch, baseBranch, baseCommit,
     author, authorPubkey, orchestrator, canonicalRepo,
-    effMachine, tool, effParent, effMergeBase, effCreatedBy
+    effMachine, tool, effParent, effMergeBase, effCreatedBy,
+    ownedJson, sealedJson, buildCommand
   ])
 
 proc submitStrandRedis*(
@@ -596,10 +775,51 @@ proc submitStrandRedis*(
   authorPubkey: string = "",
   mergeTreeSha: string = "",
   headCommit: string = "",
-  isSkeleton: bool = false
+  isSkeleton: bool = false,
+  customTestUsed: bool = false,
+  buildCommand: string = ""
 ): JsonNode =
   let effHead = if headCommit.len > 0: headCommit else: mergeTreeSha
-  return evalStrandLua("submit", [strandId, gateToken, author, authorPubkey, mergeTreeSha, effHead, if isSkeleton: "1" else: "0"])
+  return evalStrandLua("submit", [
+    strandId, gateToken, author, authorPubkey, mergeTreeSha, effHead,
+    if isSkeleton: "1" else: "0",
+    if customTestUsed: "1" else: "0",
+    buildCommand
+  ])
+
+proc sealEpicRedis*(
+  project: string,
+  epic: string,
+  hashesJson: string,
+  sealedPathsJson: string,
+  strandId: string = "",
+  needsFullGate: string = "",
+  replace: bool = false
+): JsonNode =
+  return evalStrandLua("seal_epic", [
+    project, epic, hashesJson, sealedPathsJson, strandId, needsFullGate,
+    if replace: "1" else: "0"
+  ])
+
+proc getEpicSealRedis*(project: string, epic: string): JsonNode =
+  return evalStrandLua("get_epic_seal", [project, epic])
+
+proc markEpicPendingRedis*(
+  project: string,
+  epic: string,
+  pending: string = "1",
+  reason: string = ""
+): JsonNode =
+  return evalStrandLua("mark_epic_pending", [project, epic, pending, reason])
+
+proc syncBaseRedis*(
+  strandId: string,
+  baseCommit: string,
+  intendedMergeBase: string = "",
+  newState: string = ""
+): JsonNode =
+  let effMergeBase = if intendedMergeBase.len > 0: intendedMergeBase else: baseCommit
+  return evalStrandLua("sync_base", [strandId, baseCommit, effMergeBase, newState])
 
 proc inspectStrandRedis*(strandId: string, inspectedTreeSha: string = ""): JsonNode =
   return evalStrandLua("inspect", [strandId, inspectedTreeSha])

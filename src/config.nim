@@ -1,6 +1,6 @@
-# Configuration reader for vine.toml.
+# Configuration reader for vine.toml and canonical path/pattern utilities.
 
-import std/[os, strutils, tables]
+import std/[os, strutils, tables, json]
 
 when defined(inProcessTest):
   type CliExitError* = object of Defect
@@ -16,6 +16,10 @@ type
     venvPolicy*: string
     vendorDirs*: seq[string]
     testCommand*: string
+    buildCommand*: string
+    contractPrimitives*: seq[string]
+    sealedPaths*: seq[string]
+    ownership*: Table[string, seq[string]]
     activeConfigFile*: string
     gateTimeout*: float
     allowNoChangelog*: bool
@@ -49,24 +53,93 @@ proc parseStringList*(val: string): seq[string] =
     if clean.len > 0:
       result.add(clean)
 
+proc parseJsonStringList*(node: JsonNode, key: string): seq[string] =
+  if node == nil or node.kind != JObject or not node.hasKey(key):
+    return @[]
+  let val = node[key]
+  if val.kind == JArray:
+    for item in val:
+      if item.kind == JString:
+        let s = item.getStr().strip()
+        if s.len > 0: result.add(s)
+  elif val.kind == JString:
+    let raw = val.getStr().strip()
+    if raw.len == 0: return @[]
+    if raw.startsWith("[") and raw.endsWith("]"):
+      try:
+        let parsed = parseJson(raw)
+        if parsed.kind == JArray:
+          for item in parsed:
+            if item.kind == JString:
+              let s = item.getStr().strip()
+              if s.len > 0: result.add(s)
+          return result
+      except CatchableError:
+        discard
+    return parseStringList(raw)
+
+proc stripTomlComment(rawLine: string): string =
+  var quoteChar = '\0'
+  var escaped = false
+  for c in rawLine:
+    if escaped:
+      result.add(c)
+      escaped = false
+      continue
+    if quoteChar == '"' and c == '\\':
+      result.add(c)
+      escaped = true
+      continue
+    if quoteChar == '\0':
+      if c == '"' or c == '\'':
+        quoteChar = c
+      elif c == '#':
+        break
+    elif c == quoteChar:
+      quoteChar = '\0'
+    result.add(c)
+  result = result.strip()
+
+proc hasUnclosedBracket(s: string): bool =
+  var quoteChar = '\0'
+  var escaped = false
+  var depth = 0
+  for c in s:
+    if escaped:
+      escaped = false
+      continue
+    if quoteChar == '"' and c == '\\':
+      escaped = true
+      continue
+    if quoteChar == '\0':
+      if c == '"' or c == '\'': quoteChar = c
+      elif c == '[': inc depth
+      elif c == ']': dec depth
+    elif c == quoteChar:
+      quoteChar = '\0'
+  return depth > 0
+
 proc parseSimpleToml*(content: string): Table[string, Table[string, string]] =
   result = initTable[string, Table[string, string]]()
   result[""] = initTable[string, string]()
   var curSection = ""
+  var pendingKey = ""
+  var pendingVal = ""
 
   for rawLine in content.splitLines():
-    var line = rawLine.strip()
-    if line.len == 0 or line.startsWith("#") or line.startsWith(";"):
-      continue
-
-    var inQuotes = false
-    var cleanLine = ""
-    for c in line:
-      if c == '"' or c == '\'': inQuotes = not inQuotes
-      elif c == '#' and not inQuotes: break
-      cleanLine.add(c)
-    cleanLine = cleanLine.strip()
+    let cleanLine = stripTomlComment(rawLine)
     if cleanLine.len == 0: continue
+
+    if pendingKey.len > 0:
+      if pendingVal.len > 0: pendingVal.add(" ")
+      pendingVal.add(cleanLine)
+      if not hasUnclosedBracket(pendingVal):
+        if not result.hasKey(curSection):
+          result[curSection] = initTable[string, string]()
+        result[curSection][pendingKey] = pendingVal.strip().unquote()
+        pendingKey = ""
+        pendingVal = ""
+      continue
 
     if cleanLine.startsWith("[") and cleanLine.endsWith("]"):
       curSection = cleanLine[1 .. ^2].strip().toLowerAscii
@@ -76,11 +149,273 @@ proc parseSimpleToml*(content: string): Table[string, Table[string, string]] =
 
     let eqIdx = cleanLine.find('=')
     if eqIdx > 0:
-      let key = cleanLine[0 ..< eqIdx].strip().toLowerAscii
-      let val = cleanLine[eqIdx + 1 .. ^1].strip().unquote()
-      if not result.hasKey(curSection):
-        result[curSection] = initTable[string, string]()
-      result[curSection][key] = val
+      let key = cleanLine[0 ..< eqIdx].strip().unquote().toLowerAscii
+      let rawVal = cleanLine[eqIdx + 1 .. ^1].strip()
+      if rawVal.startsWith("[") and hasUnclosedBracket(rawVal):
+        pendingKey = key
+        pendingVal = rawVal
+      else:
+        if not result.hasKey(curSection):
+          result[curSection] = initTable[string, string]()
+        result[curSection][key] = rawVal.unquote()
+
+proc normalizeRelPath*(rawPath: string): string =
+  ## Normalizes a repository-relative path using '/' separators.
+  ## Returns "" if the path is empty, absolute, or contains '..' traversal.
+  var s = rawPath.strip().replace('\\', '/')
+  if s.len == 0 or s.startsWith("/"):
+    return ""
+  when defined(windows):
+    if s.len >= 2 and s[1] == ':':
+      return ""
+  while s.contains("//"):
+    s = s.replace("//", "/")
+  while s.startsWith("./"):
+    s = s[2 .. ^1]
+  if s == "." or s.len == 0:
+    return ""
+  let isDir = s.endsWith("/")
+  if isDir:
+    s = s[0 .. ^2]
+    if s.len == 0: return ""
+  let parts = s.split('/')
+  var cleanParts: seq[string] = @[]
+  for p in parts:
+    if p.len == 0 or p == ".":
+      continue
+    if p == "..":
+      return ""
+    cleanParts.add(p)
+  if cleanParts.len == 0:
+    return ""
+  result = cleanParts.join("/")
+  if isDir:
+    result.add("/")
+
+proc normalizeRepoPattern*(repoDir, rawPat: string): tuple[ok: bool, pattern: string, err: string] =
+  var s = rawPat.strip().replace('\\', '/')
+  if s.len == 0:
+    return (false, "", "Empty path pattern")
+  if s.startsWith("/") or (when defined(windows): (s.len >= 2 and s[1] == ':') else: false):
+    let canonRepo = canonicalizePath(repoDir).replace('\\', '/')
+    let canonPat = canonicalizePath(s).replace('\\', '/')
+    if canonRepo.len > 0 and (canonPat == canonRepo or canonPat.startsWith(canonRepo & "/")):
+      if canonPat == canonRepo:
+        return (false, "", "Ownership pattern cannot be repository root itself without glob")
+      s = canonPat[(canonRepo.len + 1) .. ^1]
+    else:
+      return (false, "", "Path pattern '" & rawPat & "' is absolute or outside repository root")
+  let norm = normalizeRelPath(s)
+  if norm.len == 0:
+    return (false, "", "Invalid or escaping path pattern: '" & rawPat & "'")
+  if not norm.endsWith("/") and ('*' notin norm) and ('?' notin norm):
+    if repoDir.len > 0 and dirExists(repoDir / norm) and not symlinkExists(repoDir / norm):
+      return (true, norm & "/", "")
+  return (true, norm, "")
+
+proc parsePatternList*(repoDir: string, items: seq[string]): tuple[ok: bool, patterns: seq[string], err: string] =
+  var res: seq[string] = @[]
+  for rawItem in items:
+    for part in rawItem.split(','):
+      let clean = part.strip().unquote()
+      if clean.len == 0: continue
+      let nr = normalizeRepoPattern(repoDir, clean)
+      if not nr.ok:
+        return (false, @[], nr.err)
+      if nr.pattern notin res:
+        res.add(nr.pattern)
+  return (true, res, "")
+
+proc tokenizePattern*(rawPat: string): tuple[ok: bool, segs: seq[string]] =
+  let norm = normalizeRelPath(rawPat)
+  if norm.len == 0:
+    return (false, @[])
+  let isDir = norm.endsWith("/")
+  let body = if isDir: norm[0 .. ^2] else: norm
+  let rawSegs = body.split('/')
+  var segs: seq[string] = @[]
+  for seg in rawSegs:
+    if seg == "**" and segs.len > 0 and segs[^1] == "**":
+      continue
+    segs.add(seg)
+  if isDir:
+    if segs.len > 0 and segs[^1] == "**":
+      discard segs.pop()
+    segs.add("*")
+    segs.add("**")
+  elif segs.len == 1 and segs[0] == "**":
+    segs = @["*", "**"]
+  elif segs.len >= 2 and segs[^1] == "**":
+    # Trailing 'dir/**' requires at least one segment under 'dir'
+    segs[^1] = "*"
+    segs.add("**")
+  return (true, segs)
+
+proc segMatch(patSeg, textSeg: string): bool =
+  let m = patSeg.len
+  let n = textSeg.len
+  var dp = newSeq[bool](n + 1)
+  dp[0] = true
+  for i in 1 .. m:
+    var nextDp = newSeq[bool](n + 1)
+    if patSeg[i - 1] == '*':
+      nextDp[0] = dp[0]
+      for j in 1 .. n:
+        nextDp[j] = dp[j] or nextDp[j - 1]
+    elif patSeg[i - 1] == '?':
+      for j in 1 .. n:
+        nextDp[j] = dp[j - 1]
+    else:
+      for j in 1 .. n:
+        nextDp[j] = dp[j - 1] and (patSeg[i - 1] == textSeg[j - 1])
+    dp = nextDp
+  return dp[n]
+
+proc segIntersect(segA, segB: string): bool =
+  let m = segA.len
+  let n = segB.len
+  let stride = n + 1
+  var memo = newSeq[int8]((m + 1) * stride)
+  for k in 0 ..< memo.len: memo[k] = -1
+
+  proc solve(i, j: int): bool =
+    let idx = i * stride + j
+    if memo[idx] != -1:
+      return memo[idx] == 1
+    var ans = false
+    if i == m and j == n:
+      ans = true
+    elif i < m and segA[i] == '*':
+      ans = solve(i + 1, j) or (j < n and solve(i, j + 1))
+    elif j < n and segB[j] == '*':
+      ans = solve(i, j + 1) or (i < m and solve(i + 1, j))
+    elif i < m and j < n:
+      if segA[i] == '?' or segB[j] == '?' or segA[i] == segB[j]:
+        ans = solve(i + 1, j + 1)
+    memo[idx] = if ans: 1'i8 else: 0'i8
+    return ans
+
+  return solve(0, 0)
+
+proc matchPathPattern*(pattern, relPath: string): bool =
+  let tok = tokenizePattern(pattern)
+  if not tok.ok: return false
+  let normPath = normalizeRelPath(relPath)
+  if normPath.len == 0 or normPath.endsWith("/"):
+    return false
+  let pathSegs = normPath.split('/')
+  let pSegs = tok.segs
+  let m = pSegs.len
+  let n = pathSegs.len
+  let stride = n + 1
+  var memo = newSeq[int8]((m + 1) * stride)
+  for k in 0 ..< memo.len: memo[k] = -1
+
+  proc solve(i, j: int): bool =
+    let idx = i * stride + j
+    if memo[idx] != -1:
+      return memo[idx] == 1
+    var ans = false
+    if i == m and j == n:
+      ans = true
+    elif i < m and pSegs[i] == "**":
+      ans = solve(i + 1, j) or (j < n and solve(i, j + 1))
+    elif i < m and j < n and segMatch(pSegs[i], pathSegs[j]):
+      ans = solve(i + 1, j + 1)
+    memo[idx] = if ans: 1'i8 else: 0'i8
+    return ans
+
+  return solve(0, 0)
+
+proc patternsOverlap*(patA, patB: string): bool =
+  let tA = tokenizePattern(patA)
+  let tB = tokenizePattern(patB)
+  if not tA.ok or not tB.ok:
+    return false
+  let segsA = tA.segs
+  let segsB = tB.segs
+  let m = segsA.len
+  let n = segsB.len
+  let stride = n + 1
+  var memo = newSeq[int8]((m + 1) * stride)
+  for k in 0 ..< memo.len: memo[k] = -1
+
+  proc solve(i, j: int): bool =
+    let idx = i * stride + j
+    if memo[idx] != -1:
+      return memo[idx] == 1
+    var ans = false
+    if i == m and j == n:
+      ans = true
+    elif i < m and segsA[i] == "**":
+      ans = solve(i + 1, j) or (j < n and solve(i, j + 1))
+    elif j < n and segsB[j] == "**":
+      ans = solve(i, j + 1) or (i < m and solve(i + 1, j))
+    elif i < m and j < n and segIntersect(segsA[i], segsB[j]):
+      ans = solve(i + 1, j + 1)
+    memo[idx] = if ans: 1'i8 else: 0'i8
+    return ans
+
+  return solve(0, 0)
+
+proc isPathInsideRoot(canonRepo, candidateAbs: string): bool =
+  let cRepo = canonRepo.replace('\\', '/')
+  let cCand = candidateAbs.replace('\\', '/')
+  return cCand == cRepo or cCand.startsWith(cRepo & "/")
+
+proc validatePathContainment*(repoDir, relPath: string): tuple[ok: bool, realRel: string, isSymlink: bool, err: string] =
+  let normRel = normalizeRelPath(relPath)
+  if normRel.len == 0 or normRel.endsWith("/"):
+    return (false, "", false, "Invalid repository-relative path: '" & relPath & "'")
+
+  let canonRepo = canonicalizePath(repoDir).replace('\\', '/')
+  if canonRepo.len == 0 or not dirExists(canonRepo):
+    return (false, "", false, "Repository root does not exist: " & repoDir)
+
+  let fullPath = repoDir / normRel
+
+  # Check every ancestor directory for symlink escape
+  var curCheck = repoDir
+  let segs = normRel.split('/')
+  for i in 0 ..< segs.len - 1:
+    curCheck = curCheck / segs[i]
+    if symlinkExists(curCheck):
+      try:
+        let dirReal = expandFilename(curCheck).normalizedPath.replace('\\', '/')
+        if not isPathInsideRoot(canonRepo, dirReal):
+          return (false, "", true, "Directory symlink '" & segs[0..i].join("/") & "' escapes repository root ('" & dirReal & "')")
+      except CatchableError:
+        return (false, "", true, "Dangling directory symlink '" & segs[0..i].join("/") & "'")
+
+  if symlinkExists(fullPath):
+    try:
+      let targetReal = expandFilename(fullPath).normalizedPath.replace('\\', '/')
+      if not isPathInsideRoot(canonRepo, targetReal):
+        return (false, "", true, "Symlink '" & normRel & "' escapes repository root ('" & targetReal & "')")
+      if targetReal == canonRepo:
+        return (false, "", true, "Symlink '" & normRel & "' points to repository root directory")
+      let realRel = normalizeRelPath(relativePath(targetReal, canonRepo))
+      if realRel.len == 0:
+        return (false, "", true, "Symlink '" & normRel & "' resolves outside valid relative path")
+      return (true, realRel, true, "")
+    except CatchableError:
+      let rawTarget = try: expandSymlink(fullPath) except CatchableError: ""
+      return (false, "", true, "Dangling or unresolvable symlink '" & normRel & "'" & (if rawTarget.len > 0: " -> '" & rawTarget & "'" else: ""))
+
+  if fileExists(fullPath) or dirExists(fullPath):
+    try:
+      let parentReal = expandFilename(fullPath.parentDir()).normalizedPath.replace('\\', '/')
+      if not isPathInsideRoot(canonRepo, parentReal):
+        return (false, "", true, "Path '" & normRel & "' resolves outside repository root")
+      let realAbs = (parentReal & "/" & extractFilename(fullPath)).normalizedPath.replace('\\', '/')
+      let realRel = normalizeRelPath(relativePath(realAbs, canonRepo))
+      if realRel.len == 0:
+        return (false, "", true, "Path '" & normRel & "' resolves outside valid relative path")
+      return (true, realRel, realRel != normRel, "")
+    except CatchableError as e:
+      return (false, "", false, "Failed to resolve path '" & normRel & "': " & e.msg)
+
+  return (true, normRel, false, "")
 
 proc findVineConfigPath*(startDir: string = getCurrentDir()): string =
   var cur = startDir
@@ -118,6 +453,10 @@ proc loadVineConfig*(configPath: string = "", startDir: string = ""): VineConfig
     venvPolicy: "prompt",
     vendorDirs: @["deps", "nimbledeps", "vendor", "node_modules", ".zig-cache"],
     testCommand: "",
+    buildCommand: "",
+    contractPrimitives: @[],
+    sealedPaths: @[],
+    ownership: initTable[string, seq[string]](),
     activeConfigFile: "",
     gateTimeout: 180.0,
     allowNoChangelog: false,
@@ -142,6 +481,26 @@ proc loadVineConfig*(configPath: string = "", startDir: string = ""): VineConfig
     let toml = parseSimpleToml(readFile(path))
 
     for secName, dict in toml:
+      if secName == "ownership":
+        for k, v in dict:
+          let pats = parseStringList(v)
+          if pats.len > 0:
+            result.ownership[k.toLowerAscii] = pats
+        continue
+      elif secName == "contracts":
+        for k, v in dict:
+          let low = k.toLowerAscii.replace("-", "_")
+          case low
+          of "build_command", "buildcommand":
+            if v.len > 0: result.buildCommand = v
+          of "primitives", "contract_primitives", "contractprimitives", "markers":
+            if v.len > 0: result.contractPrimitives = parseStringList(v)
+          of "sealed_paths", "sealedpaths", "sealed":
+            if v.len > 0: result.sealedPaths = parseStringList(v)
+          else:
+            discard
+        continue
+
       for k, v in dict:
         let low = k.toLowerAscii.replace("-", "_")
         case low
@@ -151,8 +510,10 @@ proc loadVineConfig*(configPath: string = "", startDir: string = ""): VineConfig
           if v.len > 0: result.venvPolicy = v.toLowerAscii
         of "vendor_dirs", "vendordirs":
           if v.len > 0: result.vendorDirs = parseStringList(v)
-        of "test_command", "testcommand", "build_command":
+        of "test_command", "testcommand":
           if v.len > 0: result.testCommand = v
+        of "build_command", "buildcommand":
+          if v.len > 0: result.buildCommand = v
         of "gate_timeout", "gatetimeout", "timeout", "test_timeout", "testtimeout":
           if v.len > 0:
             try: result.gateTimeout = parseFloat(v)
@@ -170,6 +531,9 @@ proc loadVineConfig*(configPath: string = "", startDir: string = ""): VineConfig
 
   let envTest = getEnv("VINE_TEST_COMMAND", "")
   if envTest.len > 0: result.testCommand = envTest
+
+  let envBuild = getEnv("VINE_BUILD_COMMAND", "")
+  if envBuild.len > 0: result.buildCommand = envBuild
 
   let envVenv = getEnv("VINE_VENV_POLICY", "")
   if envVenv.len > 0: result.venvPolicy = envVenv.toLowerAscii

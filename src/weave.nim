@@ -3,7 +3,7 @@
 
 import std/[os, osproc, strutils, json, times]
 import gate, crypto
-import config, strand, notify, redis_client
+import config, strand, notify, redis_client, process
 
 proc doBraidWeave*(
   branchParam: string = "",
@@ -23,7 +23,10 @@ proc doBraidWeave*(
   if manifest != nil and manifest.hasKey("strand_path") and dirExists(manifest["strand_path"].getStr):
     strandDir = manifest["strand_path"].getStr.normalizedPath
 
-  if manifest == nil:
+  let branchParamIsValidNonTrunk = branchParam.len > 0 and branchParam notin ["main", "master", "HEAD"] and
+    execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse --verify --quiet " & quoteShell(branchParam)).exitCode == 0
+
+  if manifest == nil and not branchParamIsValidNonTrunk:
     let (bOut, bCode) = execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse --abbrev-ref HEAD")
     let curBranch = if bCode == 0: bOut.strip() else: ""
     let (cfgOut, cfgCode) = execCmdEx("git -C " & quoteShell(strandDir) & " config vine.taskId")
@@ -36,91 +39,6 @@ proc doBraidWeave*(
 
   let tid = if manifest != nil: manifest.getOrDefault("id").getStr(manifest.getOrDefault("task_id").getStr("")) else: ""
 
-  let effectiveBase = if baseRefParam.len > 0: baseRefParam
-                      elif manifest != nil and manifest.hasKey("base_branch"): manifest["base_branch"].getStr()
-                      else: "main"
-
-  # Step 1: Run Gate check if not already verified green
-  let currentTreeSha = getMergeTreeSha(strandDir, effectiveBase)
-  let recTreeSha = if manifest != nil: manifest.getOrDefault("merge_tree_sha").getStr("") else: ""
-  let recTreeMatches = recTreeSha.len > 0 and recTreeSha == currentTreeSha
-  let isAlreadyRatified = manifest != nil and (
-    manifest.getOrDefault("status").getStr("") in ["AUDIT_RATIFIED", "RATIFIED"] or
-    manifest.getOrDefault("lifecycle_state").getStr("") in ["AUDIT_RATIFIED", "RATIFIED"] or
-    manifest.getOrDefault("state").getStr("") in ["AUDIT_RATIFIED", "RATIFIED"]
-  ) and recTreeMatches
-
-  let isAlreadyPassedGate = manifest != nil and allowUnaudited and (
-    manifest.getOrDefault("state").getStr("") in ["GATE_PASSED", "SUBMITTED", "RATIFIED"] or
-    manifest.getOrDefault("status").getStr("") in ["READY_FOR_WEAVE", "GATE_PASSED", "READY_FOR_AUDIT", "SUBMITTED", "AUDIT_RATIFIED", "RATIFIED"] or
-    manifest.getOrDefault("lifecycle_state").getStr("") in ["GATE_PASSED", "SUBMITTED", "RATIFIED"]
-  ) and recTreeMatches
-
-  if not force and not isAlreadyRatified and not isAlreadyPassedGate:
-    let (gateRes, gateCode) = doBraidGate(
-      branchParam, effectiveBase, strandDir,
-      allowNoTests = allowNoTests,
-      allowNoChangelog = allowNoChangelog,
-      testCmdParam = testCmdParam
-    )
-    if gateCode != 0:
-      var errObj = newJObject()
-      errObj["status"] = %"weave_rejected"
-      errObj["message"] = %"Strand did not pass Key 1 or Key 2 of the Three-Key Gate. Resolve conflicts or compiler failures first."
-      errObj["gate_results"] = gateRes
-      return (errObj, gateCode)
-
-  # Reload manifest from Redis in case doBraidGate updated it
-  if tid.len > 0:
-    let updated = getStrandRedis(tid)
-    if updated != nil and updated.kind == JObject:
-      manifest = updated
-
-  # Step 2: Enforce Key 3 (Pre-Weave Adversarial Audit)
-  if not force and not allowUnaudited:
-    if manifest == nil:
-      var errObj = newJObject()
-      errObj["status"] = %"audit_violation"
-      errObj["message"] = %"Key 3 Audit Violation: No strand metadata found. Strand must be audited and ratified by an independent auditor. Pass --allow-unaudited to bypass."
-      return (errObj, ExitGateAuditViolation)
-
-    let st = manifest.getOrDefault("status").getStr("")
-    let ls = manifest.getOrDefault("lifecycle_state").getStr("")
-    let state = manifest.getOrDefault("state").getStr("")
-    if st notin ["AUDIT_RATIFIED", "RATIFIED"] and ls notin ["AUDIT_RATIFIED", "RATIFIED"] and state notin ["AUDIT_RATIFIED", "RATIFIED"]:
-      var errObj = newJObject()
-      errObj["status"] = %"audit_violation"
-      errObj["message"] = %("Key 3 Audit Violation: Strand status is '" & st & "', but requires 'AUDIT_RATIFIED' before trunk weaving. Pass --allow-unaudited to bypass.")
-      return (errObj, ExitGateAuditViolation)
-
-    let author = if manifest.hasKey("author"): manifest["author"].getStr()
-                 elif manifest.hasKey("worker_name"): manifest["worker_name"].getStr()
-                 else: ""
-    let auditor = manifest.getOrDefault("auditor").getStr("")
-    if auditor.len == 0:
-      var errObj = newJObject()
-      errObj["status"] = %"audit_violation"
-      errObj["message"] = %"Key 3 Audit Violation: Manifest indicates AUDIT_RATIFIED but missing auditor identifier."
-      return (errObj, ExitGateAuditViolation)
-
-    if author.len > 0 and auditor.toLowerAscii == author.toLowerAscii:
-      var errObj = newJObject()
-      errObj["status"] = %"audit_violation"
-      errObj["message"] = %("Key 3 Audit Violation: Self-audit detected. Worker '" & author & "' cannot audit their own strand. Key 3 requires an independent Adversarial Auditor created by the Orchestrator.")
-      return (errObj, ExitGateAuditViolation)
-
-    let recordedTreeSha = manifest.getOrDefault("merge_tree_sha").getStr("")
-    let gateToken = manifest.getOrDefault("gate_token").getStr("")
-    let recordedAuditToken = manifest.getOrDefault("audit_token").getStr("")
-    let expectedAuditToken = computeAuditToken(gateToken, recordedTreeSha, auditor)
-    let liveTreeSha = getMergeTreeSha(strandDir, effectiveBase)
-
-    if recordedTreeSha.len == 0 or recordedTreeSha != liveTreeSha or recordedAuditToken.len == 0 or recordedAuditToken != expectedAuditToken:
-      var errObj = newJObject()
-      errObj["status"] = %"audit_violation"
-      errObj["message"] = %"Key 3 Audit Violation: Audit token mismatch or tampering detected. Re-audit the strand."
-      return (errObj, ExitGateAuditViolation)
-
   let branch = if branchParam.len > 0 and execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse --verify " & quoteShell(branchParam)).exitCode == 0:
                  branchParam
                elif manifest != nil and manifest.hasKey("branch"):
@@ -131,17 +49,28 @@ proc doBraidWeave*(
                  let (outp, code) = execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse --abbrev-ref HEAD")
                  if code == 0: outp.strip() else: "HEAD"
 
-  let baseBranch = if baseRefParam.len > 0: baseRefParam
-                   elif manifest != nil and manifest.hasKey("base_branch"): manifest["base_branch"].getStr()
-                   else: "main"
+  let effectiveBase = if baseRefParam.len > 0: baseRefParam
+                      elif manifest != nil and manifest.hasKey("parent_branch") and manifest["parent_branch"].getStr().len > 0: manifest["parent_branch"].getStr()
+                      elif manifest != nil and manifest.hasKey("base_branch") and manifest["base_branch"].getStr().len > 0: manifest["base_branch"].getStr()
+                      else:
+                        let (pbOut, pbCode) = execCmdEx("git -C " & quoteShell(strandDir) & " config vine.parentBranch")
+                        if pbCode == 0 and pbOut.strip().len > 0: pbOut.strip() else: "main"
 
-  let projectName = if manifest != nil and manifest.hasKey("project"): manifest["project"].getStr()
-                    else: strandDir.splitPath.tail
+  let baseBranch = effectiveBase
+  let projectName = resolveProjectName(strandDir, manifest)
+  let cfg = loadVineConfig(startDir = strandDir)
 
-  let home = getHomeDir()
   let devBase = getProjectsBaseDir()
   let canonicalRepo = if manifest != nil and manifest.hasKey("canonical_repo") and dirExists(manifest["canonical_repo"].getStr()):
                         manifest["canonical_repo"].getStr()
+                      elif dirExists(strandDir / ".git") or fileExists(strandDir / ".git"):
+                        let (cdOut, cdCode) = execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse --git-common-dir")
+                        if cdCode == 0 and cdOut.strip().len > 0:
+                          let rawC = cdOut.strip()
+                          let absC = if isAbsolute(rawC): rawC.normalizedPath else: (strandDir / rawC).normalizedPath
+                          if absC.splitPath.tail == ".git": absC.parentDir() else: strandDir
+                        else:
+                          strandDir
                       elif dirExists(devBase / projectName):
                         devBase / projectName
                       elif dirExists(getCurrentDir() / ".git"):
@@ -154,6 +83,205 @@ proc doBraidWeave*(
     errObj["status"] = %"error"
     errObj["message"] = %("Canonical repository not found for project: " & projectName)
     return (errObj, 1)
+
+  let isEpicToMain = (baseBranch in ["main", "master"] and branch.startsWith("epic/"))
+  let isSkelManifest = manifest != nil and (
+    manifest.getOrDefault("is_skeleton").getStr("") == "true" or
+    manifest.getOrDefault("is_skeleton").getBool(false)
+  )
+
+  if isEpicToMain:
+    # --- EPIC-TO-MAIN INTEGRATION GATE (ExitGateEpicIntegration = 13) ---
+    # 1. Require all child strands on this epic/* branch to be WOVEN (or none active)
+    let redisList = listStrandsRedis("", projectName)
+    if redisList != nil and redisList.kind == JObject:
+      if redisList.hasKey("error"):
+        var errObj = newJObject()
+        errObj["status"] = %"epic_integration_failed"
+        errObj["message"] = %("Epic Integration Gate failed: cannot query child strands in Redis: " & redisList["error"].getStr())
+        return (errObj, ExitGateEpicIntegration)
+      var unwovenChildren: seq[string] = @[]
+      if redisList.hasKey("strands") and redisList["strands"].kind == JArray:
+        for s in redisList["strands"]:
+          let sid = s.getOrDefault("id").getStr(s.getOrDefault("task_id").getStr(""))
+          let sst = s.getOrDefault("state").getStr(s.getOrDefault("status").getStr("")).toUpperAscii
+          if sst in ["WOVEN", "MERGED", "WEAVED", "CLOSED", "ABANDONED"]: continue
+          let sParent = s.getOrDefault("parent_branch").getStr(s.getOrDefault("base_branch").getStr(""))
+          let sCanon = s.getOrDefault("canonical_repo").getStr("")
+          let sameRepo = if sCanon.len > 0: canonicalizePath(sCanon) == canonicalizePath(canonicalRepo)
+                         else: s.getOrDefault("project").getStr("").toLowerAscii == projectName.toLowerAscii
+          if sameRepo and sParent == branch:
+            unwovenChildren.add(sid & " (" & sst & ")")
+      if unwovenChildren.len > 0 and not force:
+        var errObj = newJObject()
+        errObj["status"] = %"epic_integration_failed"
+        errObj["message"] = %("Epic Integration Gate failed: epic '" & branch & "' still has active unwoven child strand(s): " & unwovenChildren.join(", "))
+        errObj["unwoven_children"] = %unwovenChildren
+        return (errObj, ExitGateEpicIntegration)
+
+    # 2. Key 1 merge-tree check against main/master
+    let (mtOut, mtCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " merge-tree --write-tree " & quoteShell(baseBranch) & " " & quoteShell(branch))
+    if mtCode != 0:
+      var errObj = newJObject()
+      errObj["status"] = %"weave_rejected"
+      errObj["message"] = %("Epic merge conflict detected between '" & baseBranch & "' and '" & branch & "': " & mtOut.strip())
+      return (errObj, ExitGateConflict)
+    let epicTreeSha = mtOut.strip().splitLines()[0]
+
+    if not force:
+      # 3. Forbid UNIMPLEMENTED_CONTRACT in net diff against trunk (excluding markdown docs)
+      let (edOut, edCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " diff -U0 " & quoteShell(baseBranch) & "..." & quoteShell(branch) & " -- . ':(exclude)*.md'")
+      if edCode == 0:
+        for line in edOut.splitLines():
+          if line.startsWith("+") and not line.startsWith("+++") and line.contains("UNIMPLEMENTED_CONTRACT"):
+            var errObj = newJObject()
+            errObj["status"] = %"epic_integration_failed"
+            errObj["message"] = %("Epic Integration Gate failed: UNIMPLEMENTED_CONTRACT stub remains in epic '" & branch & "' diff against '" & baseBranch & "'.")
+            return (errObj, ExitGateEpicIntegration)
+
+      # 4. Run full repository detectTestCommand in an isolated temporary worktree (ignoring scoped overrides)
+      let evalParent = getTempDir() / ("vine_epic_eval_" & $getCurrentProcessId() & "_" & $getTime().toUnix())
+      let evalDir = evalParent / projectName
+      createDir(evalParent)
+      defer:
+        discard execCmdEx("git -C " & quoteShell(canonicalRepo) & " worktree remove --force " & quoteShell(evalDir))
+        discard execCmdEx("git -C " & quoteShell(canonicalRepo) & " worktree prune")
+        try: removeDir(evalParent)
+        except CatchableError: discard
+
+      let (ctOut, ctCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " commit-tree " & quoteShell(epicTreeSha) & " -p " & quoteShell(branch) & " -m " & quoteShell("vine epic integration eval"))
+      if ctCode != 0 or ctOut.strip().len == 0:
+        var errObj = newJObject()
+        errObj["status"] = %"epic_integration_failed"
+        errObj["message"] = %("Epic Integration Gate failed: could not materialize merge tree for evaluation: " & ctOut.strip())
+        return (errObj, ExitGateEpicIntegration)
+
+      let evalCommit = ctOut.strip()
+      let (wtOut, wtCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " worktree add --detach " & quoteShell(evalDir) & " " & quoteShell(evalCommit))
+      if wtCode != 0:
+        var errObj = newJObject()
+        errObj["status"] = %"epic_integration_failed"
+        errObj["message"] = %("Epic Integration Gate failed: could not create evaluation worktree: " & wtOut.strip())
+        return (errObj, ExitGateEpicIntegration)
+
+      for vdir in cfg.vendorDirs:
+        let srcV = canonicalRepo / vdir
+        let dstV = evalDir / vdir
+        if dirExists(srcV) and not dirExists(dstV):
+          try:
+            when defined(macosx):
+              discard execCmdEx("cp -c -R " & quoteShell(srcV) & " " & quoteShell(dstV))
+            else:
+              discard execCmdEx("cp -a --reflink=auto " & quoteShell(srcV) & " " & quoteShell(dstV))
+          except CatchableError: discard
+          if not dirExists(dstV):
+            try: copyDir(srcV, dstV)
+            except CatchableError: discard
+
+      let detectedCmd = detectTestCommand(evalDir)
+      let fullTestCmd = if detectedCmd.len > 0: detectedCmd else: cfg.testCommand
+      if fullTestCmd.len == 0:
+        var errObj = newJObject()
+        errObj["status"] = %"epic_integration_failed"
+        errObj["message"] = %("Epic Integration Gate failed: no full repository test runner detected for '" & branch & "' (scoped --allow-no-tests / --test-command overrides are ignored when weaving epic -> " & baseBranch & ").")
+        return (errObj, ExitGateEpicIntegration)
+
+      let evalTimeout = if cfg.gateTimeout > 0.0: cfg.gateTimeout else: 180.0
+      let (tOut, tCode, timedOut, _) = try:
+        execCmdExWithTimeout(fullTestCmd, timeoutSec = evalTimeout, workingDir = evalDir)
+      except CatchableError as e:
+        (e.msg, 1, false, 0.0)
+      if timedOut or tCode != 0 or tOut.contains("UNIMPLEMENTED_CONTRACT"):
+        var errObj = newJObject()
+        errObj["status"] = %"epic_integration_failed"
+        errObj["test_command"] = %fullTestCmd
+        errObj["compiler_output"] = %tOut.strip()
+        errObj["message"] = %("Epic Integration Gate failed (exit " & $tCode & (if timedOut: ", timeout" else: "") & ") running full repository test suite '" & fullTestCmd & "':\n" & tOut.strip())
+        return (errObj, ExitGateEpicIntegration)
+  else:
+    # Step 1: Run Gate check if not already verified green
+    let currentTreeSha = getMergeTreeSha(strandDir, effectiveBase)
+    let recTreeSha = if manifest != nil: manifest.getOrDefault("merge_tree_sha").getStr("") else: ""
+    let recTreeMatches = recTreeSha.len > 0 and recTreeSha == currentTreeSha
+    let isAlreadyRatified = manifest != nil and (
+      manifest.getOrDefault("status").getStr("") in ["AUDIT_RATIFIED", "RATIFIED"] or
+      manifest.getOrDefault("lifecycle_state").getStr("") in ["AUDIT_RATIFIED", "RATIFIED"] or
+      manifest.getOrDefault("state").getStr("") in ["AUDIT_RATIFIED", "RATIFIED"]
+    ) and recTreeMatches
+
+    let isAlreadyPassedGate = manifest != nil and allowUnaudited and (
+      manifest.getOrDefault("state").getStr("") in ["GATE_PASSED", "SUBMITTED", "RATIFIED"] or
+      manifest.getOrDefault("status").getStr("") in ["READY_FOR_WEAVE", "GATE_PASSED", "READY_FOR_AUDIT", "SUBMITTED", "AUDIT_RATIFIED", "RATIFIED"] or
+      manifest.getOrDefault("lifecycle_state").getStr("") in ["GATE_PASSED", "SUBMITTED", "RATIFIED"]
+    ) and recTreeMatches
+
+    if not force and not isAlreadyRatified and not isAlreadyPassedGate:
+      let (gateRes, gateCode) = doBraidGate(
+        branchParam, effectiveBase, strandDir,
+        allowNoTests = allowNoTests,
+        allowNoChangelog = allowNoChangelog,
+        testCmdParam = testCmdParam,
+        isSkeleton = isSkelManifest
+      )
+      if gateCode != 0:
+        var errObj = newJObject()
+        errObj["status"] = %"weave_rejected"
+        errObj["message"] = %"Strand did not pass Key 1 or Key 2 of the Three-Key Gate. Resolve conflicts or compiler failures first."
+        errObj["gate_results"] = gateRes
+        return (errObj, gateCode)
+
+    # Reload manifest from Redis in case doBraidGate updated it
+    if tid.len > 0:
+      let updated = getStrandRedis(tid)
+      if updated != nil and updated.kind == JObject:
+        manifest = updated
+
+    # Step 2: Enforce Key 3 (Pre-Weave Adversarial Audit)
+    if not force and not allowUnaudited:
+      if manifest == nil:
+        var errObj = newJObject()
+        errObj["status"] = %"audit_violation"
+        errObj["message"] = %"Key 3 Audit Violation: No strand metadata found. Strand must be audited and ratified by an independent auditor. Pass --allow-unaudited to bypass."
+        return (errObj, ExitGateAuditViolation)
+
+      let st = manifest.getOrDefault("status").getStr("")
+      let ls = manifest.getOrDefault("lifecycle_state").getStr("")
+      let state = manifest.getOrDefault("state").getStr("")
+      if st notin ["AUDIT_RATIFIED", "RATIFIED"] and ls notin ["AUDIT_RATIFIED", "RATIFIED"] and state notin ["AUDIT_RATIFIED", "RATIFIED"]:
+        var errObj = newJObject()
+        errObj["status"] = %"audit_violation"
+        errObj["message"] = %("Key 3 Audit Violation: Strand status is '" & st & "', but requires 'AUDIT_RATIFIED' before trunk weaving. Pass --allow-unaudited to bypass.")
+        return (errObj, ExitGateAuditViolation)
+
+      let author = if manifest.hasKey("author"): manifest["author"].getStr()
+                   elif manifest.hasKey("worker_name"): manifest["worker_name"].getStr()
+                   else: ""
+      let auditor = manifest.getOrDefault("auditor").getStr("")
+      if auditor.len == 0:
+        var errObj = newJObject()
+        errObj["status"] = %"audit_violation"
+        errObj["message"] = %"Key 3 Audit Violation: Manifest indicates AUDIT_RATIFIED but missing auditor identifier."
+        return (errObj, ExitGateAuditViolation)
+
+      if author.len > 0 and auditor.toLowerAscii == author.toLowerAscii:
+        var errObj = newJObject()
+        errObj["status"] = %"audit_violation"
+        errObj["message"] = %("Key 3 Audit Violation: Self-audit detected. Worker '" & author & "' cannot audit their own strand. Key 3 requires an independent Adversarial Auditor created by the Orchestrator.")
+        return (errObj, ExitGateAuditViolation)
+
+      let recordedTreeSha = manifest.getOrDefault("merge_tree_sha").getStr("")
+      let gateToken = manifest.getOrDefault("gate_token").getStr("")
+      let recordedAuditToken = manifest.getOrDefault("audit_token").getStr("")
+      let expectedAuditToken = computeAuditToken(gateToken, recordedTreeSha, auditor)
+      let liveTreeSha = getMergeTreeSha(strandDir, effectiveBase)
+
+      if recordedTreeSha.len == 0 or recordedTreeSha != liveTreeSha or recordedAuditToken.len == 0 or recordedAuditToken != expectedAuditToken:
+        var errObj = newJObject()
+        errObj["status"] = %"audit_violation"
+        errObj["message"] = %"Key 3 Audit Violation: Audit token mismatch or tampering detected. Re-audit the strand."
+        return (errObj, ExitGateAuditViolation)
+
+  let home = getHomeDir()
 
   # Dual-Mode Transport: Co-located vs Remote Strand
   let strandMachineId = if manifest != nil and manifest.hasKey("machine_id"): manifest["machine_id"].getStr("") else: ""
@@ -170,7 +298,7 @@ proc doBraidWeave*(
       errObj["status"] = %"fetch_failed"
       errObj["message"] = %("git fetch origin from remote strand failed: " & frOut)
       return (errObj, frCode)
-  else:
+  elif not isEpicToMain and canonicalizePath(strandDir) != canonicalizePath(canonicalRepo):
     # Co-located strand: fetch branch directly if it's an isolated clone (rift)
     let isWorktree = (manifest != nil and manifest.hasKey("tool") and manifest["tool"].getStr() == "git-worktree") or
                      (execCmdEx("git -C " & quoteShell(canonicalRepo) & " worktree list").output.replace('\\', '/').contains(strandDir.replace('\\', '/')))
@@ -183,19 +311,38 @@ proc doBraidWeave*(
         errObj["message"] = %("git fetch from strand failed: " & fOut)
         return (errObj, fCode)
 
-  # Step 3: Fast-forward merge into base branch in canonical repo
-  let checkoutCmd = "git -C " & quoteShell(canonicalRepo) & " checkout " & quoteShell(baseBranch)
-  discard execCmdEx(checkoutCmd)
+  # Step 3: Fast-forward merge into base branch (in-place when baseBranch is not checked out in canonicalRepo)
+  let (curCanonOut, curCanonCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " rev-parse --abbrev-ref HEAD")
+  let curCanonBranch = if curCanonCode == 0: curCanonOut.strip() else: ""
+  if curCanonBranch == baseBranch:
+    let mergeCmd = "git -C " & quoteShell(canonicalRepo) & " merge --ff-only " & quoteShell(branch)
+    let (mOut, mCode) = execCmdEx(mergeCmd)
+    if mCode != 0:
+      var errObj = newJObject()
+      errObj["status"] = %"fast_forward_failed"
+      errObj["message"] = %("git merge --ff-only failed: " & mOut.strip() & ". Canonical trunk has diverged. Run 'vine sync' inside the strand first.")
+      return (errObj, mCode)
+  else:
+    let (_, vbCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " rev-parse --verify --quiet " & quoteShell("refs/heads/" & baseBranch))
+    if vbCode != 0:
+      var errObj = newJObject()
+      errObj["status"] = %"fast_forward_failed"
+      errObj["message"] = %("Target base branch '" & baseBranch & "' does not exist in canonical repository.")
+      return (errObj, 1)
+    let (_, ancCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " merge-base --is-ancestor " & quoteShell("refs/heads/" & baseBranch) & " " & quoteShell("refs/heads/" & branch))
+    if ancCode != 0:
+      var errObj = newJObject()
+      errObj["status"] = %"fast_forward_failed"
+      errObj["message"] = %("fast_forward_failed: Canonical branch '" & baseBranch & "' has diverged from '" & branch & "'. Run 'vine sync' inside the strand first.")
+      return (errObj, 1)
+    let (ffOut, ffCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " fetch . " & quoteShell("refs/heads/" & branch & ":refs/heads/" & baseBranch))
+    if ffCode != 0:
+      var errObj = newJObject()
+      errObj["status"] = %"fast_forward_failed"
+      errObj["message"] = %("In-place fast-forward failed for '" & baseBranch & "': " & ffOut.strip())
+      return (errObj, ffCode)
 
-  let mergeCmd = "git -C " & quoteShell(canonicalRepo) & " merge --ff-only " & quoteShell(branch)
-  let (mOut, mCode) = execCmdEx(mergeCmd)
-  if mCode != 0:
-    var errObj = newJObject()
-    errObj["status"] = %"fast_forward_failed"
-    errObj["message"] = %("git merge --ff-only failed: " & mOut.strip() & ". Canonical trunk has diverged. Run 'vine sync' inside the strand first.")
-    return (errObj, mCode)
-
-  # Step 4: Prune strand directory (only if co-located)
+  # Step 4: Prune strand directory (only if co-located and not canonicalRepo itself)
   let prevCwd = try: getCurrentDir() except CatchableError: ""
   defer:
     if prevCwd.len > 0 and dirExists(prevCwd):
@@ -204,7 +351,7 @@ proc doBraidWeave*(
   try: setCurrentDir(canonicalRepo)
   except CatchableError: discard
 
-  if isColocated:
+  if isColocated and not isEpicToMain and canonicalizePath(strandDir) != canonicalizePath(canonicalRepo):
     let isWorktree = (manifest != nil and manifest.hasKey("tool") and manifest["tool"].getStr() == "git-worktree") or
                      (execCmdEx("git -C " & quoteShell(canonicalRepo) & " worktree list").output.replace('\\', '/').contains(strandDir.replace('\\', '/')))
     if isWorktree:
@@ -222,8 +369,8 @@ proc doBraidWeave*(
         removeDir(parent)
     except CatchableError: discard
 
-  # Step 5: Update Redis Strand State to WOVEN (Atomically updates state and removes strands:by_path)
-  let (headShaOut, _) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " rev-parse HEAD")
+  # Step 5: Update Redis Strand & Epic State
+  let (headShaOut, _) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " rev-parse " & quoteShell("refs/heads/" & baseBranch))
   let headSha = headShaOut.strip()
   let byAgent = if getEnv("RHIZO_AGENT_NAME").len > 0: getEnv("RHIZO_AGENT_NAME")
                 elif resolveSessionAgent().len > 0: resolveSessionAgent()
@@ -233,6 +380,20 @@ proc doBraidWeave*(
     if findExe("rhizo").len > 0:
       let gateToken = if manifest != nil: manifest.getOrDefault("gate_token").getStr("") else: ""
       discard execCmdEx("rhizo task complete " & quoteShell(tid) & " --worker orchestrator --gate-token " & quoteShell(gateToken))
+
+  let customTestUsedOnManifest = manifest != nil and (
+    manifest.getOrDefault("custom_test_used").getStr("") == "true" or
+    manifest.getOrDefault("custom_test_used").getBool(false)
+  )
+  if isEpicToMain:
+    discard markEpicPendingRedis(projectName, branch, "0", "epic_woven")
+  elif baseBranch.startsWith("epic/"):
+    let pendingReason = if customTestUsedOnManifest or testCmdParam.len > 0: "custom_test_used" else: "child_woven"
+    discard markEpicPendingRedis(projectName, baseBranch, "1", pendingReason)
+  elif customTestUsedOnManifest or testCmdParam.len > 0:
+    let sealCheck = getEpicSealRedis(projectName, baseBranch)
+    if sealCheck != nil and sealCheck.kind == JObject and sealCheck.getOrDefault("status").getStr("") == "OK":
+      discard markEpicPendingRedis(projectName, baseBranch, "1", "custom_test_used")
 
   # Step 5: Auto-harvest matching Garden task seed if .garden exists in canonicalRepo
   let gSeeds = canonicalRepo / ".garden" / "seeds"

@@ -1,7 +1,12 @@
 # braid/tests/config.nims
-let siblingTripwire = thisDir() & "/../../tripwire/src"
-if dirExists(siblingTripwire):
-  switch("path", siblingTripwire)
+for candidate in [
+  thisDir() & "/../../tripwire/src",
+  thisDir() & "/../../../../tripwire/src",
+  getEnv("HOME", "") & "/Development/tripwire/src"
+]:
+  if candidate.len > 0 and dirExists(candidate):
+    switch("path", candidate)
+    break
 switch("path", "../src")
 switch("import", "tripwire/auto")
 switch("define", "tripwireActive")

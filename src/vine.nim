@@ -1,7 +1,7 @@
 # /Users/eek/Development/vine/src/vine.nim
 # Vine — Sub-Second Rift Workspaces & Zero-Mirage Git Weaving Engine.
 
-import std/[os, strutils, json, sequtils]
+import std/[os, strutils, json, sequtils, tables]
 import strand, gate, weave, guide, config, update, notify, crypto, redis_client
 
 when defined(inProcessTest):
@@ -9,19 +9,25 @@ when defined(inProcessTest):
 
 const Version* = "0.2.25"
 
+proc appendCsvOption(dest: var seq[string], raw: string) =
+  for part in raw.split(','):
+    let s = part.strip()
+    if s.len > 0:
+      dest.add(s)
+
 proc printHelp*() =
   echo "Vine v" & Version & " — Sub-Second Rift Workspaces & Zero-Mirage Git Weaving"
   echo ""
   echo "Usage:"
-  echo "  vine new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--rift] [--worktree]"
+  echo "  vine new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--rift] [--worktree]"
   echo "  vine list [--repo <path>] [--all]"
   echo "  vine status [task_id|path] [--dir <path>] [--json]"
   echo "  vine collisions [--repo <path>] [--json]"
-  echo "  vine gate [branch] [--base <ref>] [--dir <path>] [--submit] [--author <name>] [--timeout <sec>] [--skip-tests] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--ensure-unreleased] [--test-command <cmd>] [--json] [-- <command...>]"
-  echo "  vine submit [task_id|path] [--dir <path>] [--author <name>] [--commit <msg>] [--listen] [--timeout <sec>] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--test-command <cmd>] [--no-notify] [--json]"
-  echo "  vine audit <approve|reject|status|set-ticket> [task_id|path] [--auditor <name>] [--ticket <hex>] [--force] [--listen] [--weave] [--reason <text>] [--notes <text>] [--findings <file>] [--dir <path>] [--no-notify] [--json]"
-  echo "  vine sync [--dir <path>] [--base <ref>] [--rebase]"
-  echo "  vine weave [branch] [--base <ref>] [--dir <path>] [--force] [--allow-no-tests] [--allow-no-changelog] [--allow-unaudited] [--test-command <cmd>] [--no-notify]"
+  echo "  vine gate [branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--submit] [--author <name>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--timeout <sec>] [--skip-tests] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--skeleton] [--ensure-unreleased] [--test-command <cmd>] [--json] [-- <command...>]"
+  echo "  vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <name>] [--commit <msg>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--skeleton] [--listen] [--timeout <sec>] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--test-command <cmd>] [--no-notify] [--json]"
+  echo "  vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--auditor <name>] [--ticket <hex>] [--evidence <text>] [--reason <text>] [--notes <text>] [--findings <file>] [--dir <path>] [--force] [--listen] [--no-notify] [--json]"
+  echo "  vine sync [--dir <path>] [--base <ref>] [--parent <ref>] [--rebase]"
+  echo "  vine weave [branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--force] [--allow-no-tests] [--allow-no-changelog] [--allow-unaudited] [--test-command <cmd>] [--no-notify]"
   echo "  vine changelog [entry] [--dir <path>] [--section <sec>] [--ensure-unreleased] [--check]"
   echo "  vine prune [--repo <path>] [--max-age <hours>] [--apply]"
   echo "  vine update [--check] [--apply] [--skip <pkg@ver>] [--disable] [--enable] [--json]"
@@ -45,21 +51,24 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
   case cmd
   of "new", "create", "strand":
     if args.len > 0 and args[0].toLowerAscii in ["new", "create"]:
-      echo "Usage: vine strand new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--rift] [--worktree] [--worker <agent_id>] [--orchestrator <name>] [--created-by <name>]"
+      echo "Usage: vine strand new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--rift] [--worktree] [--worker <agent_id>] [--orchestrator <name>] [--created-by <name>]"
     else:
-      echo "Usage: vine new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--rift] [--worktree] [--worker <agent_id>] [--orchestrator <name>] [--created-by <name>]"
+      echo "Usage: vine new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--rift] [--worktree] [--worker <agent_id>] [--orchestrator <name>] [--created-by <name>]"
     echo ""
     echo "Options:"
-    echo "  --task, --name        Task ID identifier"
-    echo "  --repo, -r <path>     Path to canonical repository"
-    echo "  --branch, -b <name>   Branch name for strand"
-    echo "  --base <ref>          Base Git reference (default: HEAD)"
-    echo "  --parent, --from <ref> Explicit parent branch"
+    echo "  --task, --name           Task ID identifier"
+    echo "  --repo, -r <path>        Path to canonical repository"
+    echo "  --branch, -b <name>      Branch name for strand"
+    echo "  --base <ref>             Base Git reference (default: HEAD)"
+    echo "  --parent, --from <ref>   Explicit parent branch (auto-creates epic/* from primary_branch)"
+    echo "  --own <paths>            Owned relative path/glob write-set (comma-separated or repeatable)"
+    echo "  --seal <paths>           Sealed contract relative path/glob (comma-separated or repeatable)"
+    echo "  --build-command <cmd>    Phase 1 compile/typecheck command for contract skeletons"
     echo "  --worker, --author, --agent-id <id> Unique worker agent ID (e.g. rhizo-sequoia from 'rhizo name', not a role name)"
-    echo "  --orchestrator <name> Orchestrator agent name"
-    echo "  --created-by <name>   Creator agent name"
-    echo "  --rift                Force Rift copy-on-write cloning"
-    echo "  --worktree            Force standard Git worktree creation"
+    echo "  --orchestrator <name>    Orchestrator agent name"
+    echo "  --created-by <name>      Creator agent name"
+    echo "  --rift                   Force Rift copy-on-write cloning"
+    echo "  --worktree               Force standard Git worktree creation"
     return true
   of "list", "ls":
     echo "Usage: vine list [--repo <path>] [--all]"
@@ -85,85 +94,94 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --json                Output collisions as JSON"
     return true
   of "gate", "check":
-    echo "Usage: vine gate [task_id|branch] [--base <ref>] [--dir <path>] [--submit] [--author <agent_id>] [--timeout <sec>] [--skip-tests] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--allow-role-id] [--skeleton] [--ensure-unreleased] [--test-command <cmd>] [--json] [-- <command...>]"
+    echo "Usage: vine gate [task_id|branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--submit] [--author <agent_id>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--timeout <sec>] [--skip-tests] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--allow-role-id] [--skeleton] [--ensure-unreleased] [--test-command <cmd>] [--json] [-- <command...>]"
     echo ""
     echo "Options:"
-    echo "  --task, --task-id     Target task ID"
-    echo "  --base, -b <ref>      Base reference to compare against (default: HEAD)"
-    echo "  --dir, -d <path>      Path to strand directory"
-    echo "  --submit              Submit strand for Key 3 audit upon passing Keys 1 & 2"
+    echo "  --task, --task-id        Target task ID"
+    echo "  --base, --parent, -b <ref> Base/parent reference to compare against (default: parent_branch or HEAD)"
+    echo "  --dir, -d <path>         Path to strand directory"
+    echo "  --submit                 Submit strand for Key 3 audit upon passing Keys 1 & 2"
     echo "  --author, --agent-id <id> Unique author agent ID (e.g. rhizo-sequoia; not a role name)"
-    echo "  --timeout, -t <sec>   Semantic test execution timeout"
-    echo "  --skip-tests          Skip semantic test suite"
-    echo "  --allow-no-tests      Allow passing gate without tests"
-    echo "  --allow-test-only     Allow test-only changes"
-    echo "  --allow-no-changelog  Bypass mandatory changelog update check"
-    echo "  --allow-defeat-devices [Deprecated no-op] Heuristic enforcement moved to Key 3 Pillar 6"
-    echo "  --allow-role-id       Allow generic role titles as agent ID"
-    echo "  --skeleton            Pre-plan contract skeleton mode (allows UNIMPLEMENTED_CONTRACT stubs)"
-    echo "  --ensure-unreleased   Automatically ensure Unreleased section in changelog"
-    echo "  --test-command <cmd>  Explicit command to execute tests"
-    echo "  --json                Output gate results as JSON"
+    echo "  --own <paths>            Owned relative path/glob write-set (comma-separated or repeatable)"
+    echo "  --seal <paths>           Sealed contract relative path/glob (comma-separated or repeatable)"
+    echo "  --build-command <cmd>    Phase 1 compile/typecheck command for --skeleton"
+    echo "  --timeout, -t <sec>      Semantic test execution timeout"
+    echo "  --skip-tests             Skip semantic test suite"
+    echo "  --allow-no-tests         Allow passing gate without tests"
+    echo "  --allow-test-only        Allow test-only changes"
+    echo "  --allow-no-changelog     Bypass mandatory changelog update check"
+    echo "  --allow-defeat-devices   [Deprecated no-op] Heuristic enforcement moved to Key 3 Pillar 6"
+    echo "  --allow-role-id          Allow generic role titles as agent ID"
+    echo "  --skeleton               Two-Phase Red-Before-Green contract skeleton mode + Redis sealing"
+    echo "  --ensure-unreleased      Automatically ensure Unreleased section in changelog"
+    echo "  --test-command <cmd>     Explicit command to execute tests"
+    echo "  --json                   Output gate results as JSON"
     return true
   of "submit":
-    echo "Usage: vine submit [task_id|path] [--dir <path>] [--author <agent_id>] [--commit <msg>] [--listen] [--timeout <sec>] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--allow-role-id] [--skeleton] [--test-command <cmd>] [--no-notify] [--json]"
+    echo "Usage: vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <agent_id>] [--commit <msg>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--listen] [--timeout <sec>] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--allow-role-id] [--skeleton] [--test-command <cmd>] [--no-notify] [--json]"
     echo ""
     echo "Options:"
-    echo "  --task, --task-id     Target task ID (can be run from canonical repo root)"
-    echo "  --dir, -d <path>      Path to strand directory"
+    echo "  --task, --task-id        Target task ID (can be run from canonical repo root)"
+    echo "  --dir, -d <path>         Path to strand directory"
+    echo "  --parent, --base, -b <ref> Base/parent reference (default: strand parent_branch)"
     echo "  --author, --agent-id <id> Unique agent ID (e.g. rhizo-sequoia from 'rhizo name'; never a role title like implementer)"
-    echo "  --commit, -m <msg>    Commit message for dirty changes"
-    echo "  --listen, -l          Arm single-shot rhizo listener after submission"
-    echo "  --timeout, -t <sec>   Test timeout in seconds"
-    echo "  --allow-no-tests      Allow passing without test runner"
-    echo "  --allow-test-only     Allow test-only changes"
-    echo "  --allow-no-changelog  Bypass mandatory changelog update check"
-    echo "  --allow-defeat-devices [Deprecated no-op] Heuristic enforcement moved to Key 3 Pillar 6"
-    echo "  --allow-role-id       Allow generic role titles as agent ID"
-    echo "  --skeleton            Pre-plan contract skeleton mode (allows UNIMPLEMENTED_CONTRACT stubs)"
-    echo "  --no-notify           Silence Redis notifications"
-    echo "  --json                Output submission result as JSON"
+    echo "  --commit, -m <msg>       Commit message for dirty changes"
+    echo "  --own <paths>            Owned relative path/glob write-set (comma-separated or repeatable)"
+    echo "  --seal <paths>           Sealed contract relative path/glob (comma-separated or repeatable)"
+    echo "  --build-command <cmd>    Phase 1 compile/typecheck command for --skeleton"
+    echo "  --listen, -l             Arm single-shot rhizo listener after submission"
+    echo "  --timeout, -t <sec>      Test timeout in seconds"
+    echo "  --allow-no-tests         Allow passing without test runner"
+    echo "  --allow-test-only        Allow test-only changes"
+    echo "  --allow-no-changelog     Bypass mandatory changelog update check"
+    echo "  --allow-defeat-devices   [Deprecated no-op] Heuristic enforcement moved to Key 3 Pillar 6"
+    echo "  --allow-role-id          Allow generic role titles as agent ID"
+    echo "  --skeleton               Two-Phase Red-Before-Green contract skeleton mode + Redis sealing"
+    echo "  --no-notify              Silence Redis notifications"
+    echo "  --json                   Output submission result as JSON"
     return true
   of "audit":
-    echo "Usage: vine audit <approve|reject|inspect|status> [task_id|path] [--auditor <agent_id>] [--ticket <hex>] [--evidence <text>] [--notes <text>] [--reason <text>] [--findings <file>] [--dir <path>] [--allow-role-id] [--no-notify] [--json]"
+    echo "Usage: vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--auditor <agent_id>] [--ticket <hex>] [--evidence <text>] [--notes <text>] [--reason <text>] [--findings <file>] [--dir <path>] [--allow-role-id] [--no-notify] [--json]"
     echo ""
     echo "Options:"
-    echo "  --task, --task-id     Target task ID"
+    echo "  --task, --task-id        Target task ID"
+    echo "  --parent, --base, -b <ref> Explicit parent branch override for diff inspection/audit"
     echo "  --auditor, --agent-id <id> Unique auditor agent ID (e.g. rhizo-kestrel from 'rhizo name'; never a role title like auditor)"
-    echo "  --ticket, --token <h> Delivery ticket hex from rhizo listen delivery (strictly required for approve)"
-    echo "  --evidence <text>     Substantive verification evidence citing changed files and symbols (strictly required for approve)"
-    echo "  --notes <text>        Approval or review notes (alias for --evidence)"
-    echo "  --reason <text>       Rejection reason (strictly required for reject)"
-    echo "  --allow-role-id       Allow generic role titles as auditor ID"
-    echo "  --force               Bypass delivery ticket verification (reject only; banned on approve)"
-    echo "  --listen, -l          Arm single-shot rhizo listener after audit completion"
-    echo "  --findings <file>     Path to audit findings file"
-    echo "  --dir, -d <path>      Path to strand directory"
-    echo "  --no-notify           Silence Redis notifications"
-    echo "  --json                Output audit result as JSON"
+    echo "  --ticket, --token <h>    Delivery ticket hex from rhizo listen delivery (strictly required for approve)"
+    echo "  --evidence <text>        Substantive verification evidence citing changed files and symbols (strictly required for approve)"
+    echo "  --notes <text>           Approval or review notes (alias for --evidence)"
+    echo "  --reason <text>          Rejection reason (strictly required for reject)"
+    echo "  --allow-role-id          Allow generic role titles as auditor ID"
+    echo "  --force                  Bypass delivery ticket verification (reject only; banned on approve)"
+    echo "  --listen, -l             Arm single-shot rhizo listener after audit completion"
+    echo "  --findings <file>        Path to audit findings file"
+    echo "  --dir, -d <path>         Path to strand directory"
+    echo "  --no-notify              Silence Redis notifications"
+    echo "  --json                   Output audit result as JSON"
     echo "  Note: --weave is obsolete and rejected (Auditor Merge-Clerk Decoupling; Orchestrator runs vine weave)"
     return true
   of "sync":
-    echo "Usage: vine sync [--dir <path>] [--base <ref>] [--rebase]"
+    echo "Usage: vine sync [--dir <path>] [--base <ref>] [--parent <ref>] [--rebase]"
     echo ""
     echo "Options:"
-    echo "  --dir, -d <path>      Path to strand directory"
-    echo "  --base, -b <ref>      Base reference (default: HEAD)"
-    echo "  --rebase              Rebase on top of base reference"
+    echo "  --dir, -d <path>         Path to strand directory"
+    echo "  --base, --parent, -b <ref> Base/parent reference (default: strand parent_branch)"
+    echo "  --rebase                 Rebase on top of base reference"
     return true
   of "weave":
-    echo "Usage: vine weave [task_id|branch] [--base <ref>] [--dir <path>] [--force] [--allow-no-tests] [--allow-no-changelog] [--allow-unaudited] [--no-notify] [--json]"
+    echo "Usage: vine weave [task_id|branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--force] [--allow-no-tests] [--allow-no-changelog] [--allow-unaudited] [--test-command <cmd>] [--no-notify] [--json]"
     echo ""
     echo "Options:"
-    echo "  --task, --task-id     Target task ID (can be run from canonical repo root)"
-    echo "  --base, -b <ref>      Target base branch (default: main/master)"
-    echo "  --dir, -d <path>      Path to strand directory"
-    echo "  --force, -f           Force weave even if checks fail"
-    echo "  --allow-unaudited, -u Bypass Key 3 audit approval requirement"
-    echo "  --allow-no-tests      Allow passing gate without tests"
-    echo "  --allow-no-changelog  Bypass mandatory changelog update check"
-    echo "  --no-notify           Silence Redis notifications"
-    echo "  --json                Output weave result as JSON"
+    echo "  --task, --task-id        Target task ID (can be run from canonical repo root)"
+    echo "  --base, --parent, -b <ref> Target base branch (default: strand parent_branch or main)"
+    echo "  --dir, -d <path>         Path to strand directory"
+    echo "  --force, -f              Force weave even if checks fail"
+    echo "  --allow-unaudited, -u    Bypass Key 3 audit approval requirement"
+    echo "  --allow-no-tests         Allow passing gate without tests"
+    echo "  --allow-no-changelog     Bypass mandatory changelog update check"
+    echo "  --test-command <cmd>     Custom test command (ignored on epic/* -> main weaves)"
+    echo "  --no-notify              Silence Redis notifications"
+    echo "  --json                   Output weave result as JSON"
     return true
   of "changelog":
     echo "Usage: vine changelog [entry] [--dir <path>] [--section <sec>] [--ensure-unreleased] [--check]"
@@ -234,26 +252,29 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     var workerName = ""
     var orchName = ""
     var createdBy = ""
+    var ownPaths: seq[string] = @[]
+    var sealPaths: seq[string] = @[]
+    var buildCmd = ""
     var forceRift = false
     var forceWorktree = false
     var i = 1
 
     if cmd == "strand" and args.len >= 2 and args[1].toLowerAscii in ["new", "create"]:
       if args.len < 3:
-        stderr.writeLine("Usage: vine strand new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--rift] [--worktree] [--orchestrator <name>] [--created-by <name>]")
+        stderr.writeLine("Usage: vine strand new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--rift] [--worktree] [--orchestrator <name>] [--created-by <name>]")
         quit(1)
       taskId = args[2]
       i = 3
     else:
       if args.len < 2:
-        stderr.writeLine("Usage: vine new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--rift] [--worktree] [--orchestrator <name>] [--created-by <name>]")
+        stderr.writeLine("Usage: vine new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--rift] [--worktree] [--orchestrator <name>] [--created-by <name>]")
         quit(1)
       taskId = args[1]
       i = 2
 
     if taskId.len == 0 or taskId.startsWith("-"):
       stderr.writeLine("Error: Invalid task ID: '" & taskId & "'. Task ID cannot be empty or start with '-'.")
-      stderr.writeLine("Usage: vine new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--rift] [--worktree] [--orchestrator <name>] [--created-by <name>]")
+      stderr.writeLine("Usage: vine new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--rift] [--worktree] [--orchestrator <name>] [--created-by <name>]")
       quit(1)
 
     while i < args.len:
@@ -271,6 +292,15 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         parentBranch = args[i+1]; inc i
       elif a.startsWith("--parent="): parentBranch = a[9..^1]
       elif a.startsWith("--from="): parentBranch = a[7..^1]
+      elif a == "--own" and i + 1 < args.len:
+        appendCsvOption(ownPaths, args[i+1]); inc i
+      elif a.startsWith("--own="): appendCsvOption(ownPaths, a[6..^1])
+      elif a == "--seal" and i + 1 < args.len:
+        appendCsvOption(sealPaths, args[i+1]); inc i
+      elif a.startsWith("--seal="): appendCsvOption(sealPaths, a[7..^1])
+      elif a == "--build-command" and i + 1 < args.len:
+        buildCmd = args[i+1]; inc i
+      elif a.startsWith("--build-command="): buildCmd = a[16..^1]
       elif (a in ["--worker", "--author", "--agent", "--agent-id", "--id"]) and i + 1 < args.len:
         workerName = args[i+1]; inc i
       elif a.startsWith("--worker="): workerName = a[9..^1]
@@ -293,10 +323,10 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a == "--worktree": forceWorktree = true
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine new")
-        stderr.writeLine("Valid options: --task (--task-id, --name), --repo (-r), --branch (-b), --base, --parent (--from), --worker (--author, --agent, --agent-id, --id), --orchestrator, --created-by, --rift, --worktree")
+        stderr.writeLine("Valid options: --task (--task-id, --name), --repo (-r), --branch (-b), --base, --parent (--from), --own, --seal, --build-command, --worker (--author, --agent, --agent-id, --id), --orchestrator, --created-by, --rift, --worktree")
         quit(2)
       inc i
-    let (res, code) = doStrandNew(taskId, repoDir, branch, baseRef, forceRift, forceWorktree, parentBranch, workerName, orchName, createdBy)
+    let (res, code) = doStrandNew(taskId, repoDir, branch, baseRef, forceRift, forceWorktree, parentBranch, workerName, orchName, createdBy, ownPaths, sealPaths, buildCmd)
     if code != 0:
       stderr.writeLine(pretty(res))
       quit(code)
@@ -411,6 +441,9 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     var author = ""
     var timeoutSec = 0.0
     var testCmd = ""
+    var buildCmd = ""
+    var ownPaths: seq[string] = @[]
+    var sealPaths: seq[string] = @[]
     var jsonOut = false
     var isSkeleton = false
     var allowRoleId = false
@@ -421,9 +454,10 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         if i + 1 < args.len:
           testCmd = args[i+1..^1].map(quoteShell).join(" ")
         break
-      elif (a in ["--base", "-b"]) and i + 1 < args.len:
+      elif (a in ["--base", "--parent", "-b"]) and i + 1 < args.len:
         baseRef = args[i+1]; inc i
       elif a.startsWith("--base="): baseRef = a[7..^1]
+      elif a.startsWith("--parent="): baseRef = a[9..^1]
       elif (a in ["--dir", "-d"]) and i + 1 < args.len:
         strandDir = args[i+1]; inc i
       elif a.startsWith("--dir="): strandDir = a[6..^1]
@@ -435,6 +469,15 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a == "--test-command" and i + 1 < args.len:
         testCmd = args[i+1]; inc i
       elif a.startsWith("--test-command="): testCmd = a[15..^1]
+      elif a == "--build-command" and i + 1 < args.len:
+        buildCmd = args[i+1]; inc i
+      elif a.startsWith("--build-command="): buildCmd = a[16..^1]
+      elif a == "--own" and i + 1 < args.len:
+        appendCsvOption(ownPaths, args[i+1]); inc i
+      elif a.startsWith("--own="): appendCsvOption(ownPaths, a[6..^1])
+      elif a == "--seal" and i + 1 < args.len:
+        appendCsvOption(sealPaths, args[i+1]); inc i
+      elif a.startsWith("--seal="): appendCsvOption(sealPaths, a[7..^1])
       elif (a in ["--author", "--agent", "--worker", "--agent-id", "--id"]) and i + 1 < args.len:
         author = args[i+1]; inc i
       elif a.startsWith("--author="): author = a[9..^1]
@@ -463,11 +506,11 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         target = a
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine gate")
-        stderr.writeLine("Valid options: --task, --task-id, --strand, --base (-b), --dir (-d), --test-command, --author (--agent, --worker, --agent-id, --id), --timeout (-t), --skip-tests, --allow-no-tests, --allow-test-only, --allow-no-changelog, --allow-defeat-devices, --allow-role-id, --ensure-unreleased, --skeleton, --submit, --json")
+        stderr.writeLine("Valid options: --task, --task-id, --strand, --base (--parent, -b), --dir (-d), --own, --seal, --build-command, --test-command, --author (--agent, --worker, --agent-id, --id), --timeout (-t), --skip-tests, --allow-no-tests, --allow-test-only, --allow-no-changelog, --allow-defeat-devices, --allow-role-id, --ensure-unreleased, --skeleton, --submit, --json")
         quit(2)
       inc i
     let effectiveTarget = if target.len > 0: target else: branch
-    let (res, code) = doBraidGate(effectiveTarget, baseRef, strandDir, skipTests, testCmd, allowNoTests, allowTestOnly, timeoutSec, allowNoChangelog, autoEnsureUnreleased, submit, author, allowDefeatDevices, isSkeleton = isSkeleton, allowRoleId = allowRoleId)
+    let (res, code) = doBraidGate(effectiveTarget, baseRef, strandDir, skipTests, testCmd, allowNoTests, allowTestOnly, timeoutSec, allowNoChangelog, autoEnsureUnreleased, submit, author, allowDefeatDevices, isSkeleton = isSkeleton, allowRoleId = allowRoleId, ownPathsParam = ownPaths, sealPathsParam = sealPaths, buildCmdParam = buildCmd)
     if jsonOut:
       echo pretty(res)
     else:
@@ -477,10 +520,13 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         else:
           echo "[GREEN] Three-Key Gate: Keys 1 & 2 Passed (Ready for Audit)!"
         echo "  Mechanical: Clean (tree: " & res{"merge_tree_sha"}.getStr("") & " in " & $res{"mechanical_gate_ms"}.getFloat() & " ms)"
+        if res.hasKey("build_command"):
+          echo "  Build     : " & res{"build_command"}.getStr() & " (" & res{"skeleton_phase1"}.getStr("PASS") & ")"
         if res.hasKey("test_command"):
-          echo "  Semantic  : 100% Green (" & res{"test_command"}.getStr() & " in " & $res{"test_duration_ms"}.getFloat() & " ms)"
+          let statusLabel = if res.hasKey("is_skeleton") and res["is_skeleton"].getBool(false): "Red-Before-Green Verified" else: "100% Green"
+          echo "  Semantic  : " & statusLabel & " (" & res{"test_command"}.getStr() & " in " & $res{"test_duration_ms"}.getFloat() & " ms)"
         if res.hasKey("is_skeleton") and res["is_skeleton"].getBool(false):
-          echo "  Skeleton  : Contract Skeleton Mode (UNIMPLEMENTED_CONTRACT allowed)"
+          echo "  Skeleton  : Contract Skeleton Mode (Two-Phase Red-Before-Green + Sealed)"
         if res.hasKey("changelog_gate"):
           echo "  Changelog : " & res{"changelog_gate"}.getStr()
         if res.hasKey("gate_token"):
@@ -510,11 +556,24 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif code == 5:
         stderr.writeLine("[VIOLATION] Changelog Gate Verification Failed:")
         stderr.writeLine(res{"changelog_error"}.getStr())
+      elif code == ExitGateContractTampered:
+        stderr.writeLine("[CONTRACT TAMPERED] " & res{"contract_error"}.getStr())
+      elif code == ExitGateOwnershipViolation:
+        stderr.writeLine("[OWNERSHIP VIOLATION] " & res{"ownership_error"}.getStr())
+      elif code == ExitGateStaleContract:
+        stderr.writeLine("[STALE CONTRACT] " & res{"stale_contract_error"}.getStr())
+      elif code == ExitGateRedMirage:
+        stderr.writeLine("[RED MIRAGE] " & res{"red_mirage_error"}.getStr(res{"compiler_output"}.getStr()))
+      elif code == ExitGateEpicIntegration:
+        stderr.writeLine("[EPIC INTEGRATION] " & res{"message"}.getStr(res{"error"}.getStr()))
+      else:
+        stderr.writeLine(pretty(res))
     quit(code)
 
   of "submit":
     var strandDir = ""
     var target = ""
+    var baseRef = ""
     var author = ""
     var commitMsg = ""
     var listen = false
@@ -525,6 +584,9 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     var noNotify = false
     var timeoutSec = 0.0
     var testCmd = ""
+    var buildCmd = ""
+    var ownPaths: seq[string] = @[]
+    var sealPaths: seq[string] = @[]
     var allowRoleId = false
     var isSkeleton = false
     var jsonOut = false
@@ -538,6 +600,10 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif (a in ["--dir", "-d"]) and i + 1 < args.len:
         strandDir = args[i+1]; inc i
       elif a.startsWith("--dir="): strandDir = a[6..^1]
+      elif (a in ["--base", "--parent", "-b"]) and i + 1 < args.len:
+        baseRef = args[i+1]; inc i
+      elif a.startsWith("--base="): baseRef = a[7..^1]
+      elif a.startsWith("--parent="): baseRef = a[9..^1]
       elif (a in ["--task", "--task-id", "--strand"]) and i + 1 < args.len:
         target = args[i+1]; inc i
       elif a.startsWith("--task="): target = a[7..^1]
@@ -558,6 +624,15 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a == "--test-command" and i + 1 < args.len:
         testCmd = args[i+1]; inc i
       elif a.startsWith("--test-command="): testCmd = a[15..^1]
+      elif a == "--build-command" and i + 1 < args.len:
+        buildCmd = args[i+1]; inc i
+      elif a.startsWith("--build-command="): buildCmd = a[16..^1]
+      elif a == "--own" and i + 1 < args.len:
+        appendCsvOption(ownPaths, args[i+1]); inc i
+      elif a.startsWith("--own="): appendCsvOption(ownPaths, a[6..^1])
+      elif a == "--seal" and i + 1 < args.len:
+        appendCsvOption(sealPaths, args[i+1]); inc i
+      elif a.startsWith("--seal="): appendCsvOption(sealPaths, a[7..^1])
       elif (a == "--timeout" or a == "-t") and i + 1 < args.len:
         try: timeoutSec = parseFloat(args[i+1])
         except CatchableError: discard
@@ -577,7 +652,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         target = a
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine submit")
-        stderr.writeLine("Valid options: --task, --task-id, --strand, --author (--agent, --worker, --agent-id, --id), --commit (-m, --message), --dir (-d), --test-command, --timeout (-t), --listen (-l), --allow-no-tests, --allow-test-only, --allow-no-changelog, --allow-defeat-devices, --allow-role-id, --skeleton, --no-notify, --json")
+        stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --author (--agent, --worker, --agent-id, --id), --commit (-m, --message), --dir (-d), --own, --seal, --build-command, --test-command, --timeout (-t), --listen (-l), --allow-no-tests, --allow-test-only, --allow-no-changelog, --allow-defeat-devices, --allow-role-id, --skeleton, --no-notify, --json")
         quit(2)
       inc i
     let effectiveTarget = if target.len > 0: target else: strandDir
@@ -594,7 +669,11 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       commitMsg = commitMsg,
       listen = false,
       isSkeleton = isSkeleton,
-      allowRoleId = allowRoleId
+      allowRoleId = allowRoleId,
+      baseRefParam = baseRef,
+      ownPathsParam = ownPaths,
+      sealPathsParam = sealPaths,
+      buildCmdParam = buildCmd
     )
     if jsonOut:
       echo pretty(res)
@@ -606,14 +685,22 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         echo "  Gate Token: " & res{"gate_token"}.getStr("")
         echo "  Path      : " & res{"strand_path"}.getStr("")
         if res.hasKey("is_skeleton") and res["is_skeleton"].getBool(false):
-          echo "  Skeleton  : Contract Skeleton Mode (UNIMPLEMENTED_CONTRACT allowed)"
+          echo "  Skeleton  : Contract Skeleton Mode (Two-Phase Red-Before-Green + Sealed)"
         if res.hasKey("commit"):
           echo "  Committed : " & res{"commit"}.getStr("")
         if res.hasKey("notification") and res["notification"].hasKey("primary_mode"):
           let nm = res["notification"]
           echo "  Notified  : " & nm{"primary_mode"}.getStr("") & " (" & nm{"primary_target"}.getStr("") & ")"
       else:
-        if res.hasKey("compiler_output"):
+        if res.hasKey("red_mirage_error"):
+          stderr.writeLine("[RED MIRAGE] " & res{"red_mirage_error"}.getStr())
+        elif res.hasKey("contract_error"):
+          stderr.writeLine("[CONTRACT TAMPERED] " & res{"contract_error"}.getStr())
+        elif res.hasKey("ownership_error"):
+          stderr.writeLine("[OWNERSHIP VIOLATION] " & res{"ownership_error"}.getStr())
+        elif res.hasKey("stale_contract_error"):
+          stderr.writeLine("[STALE CONTRACT] " & res{"stale_contract_error"}.getStr())
+        elif res.hasKey("compiler_output"):
           stderr.writeLine("[FAILURE] Gate tests failed during submission:\n" & res{"compiler_output"}.getStr())
         elif res.hasKey("changelog_error"):
           stderr.writeLine("[VIOLATION] " & res{"changelog_error"}.getStr())
@@ -640,7 +727,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
 
   of "audit":
     if args.len < 2:
-      stderr.writeLine("Usage: vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--auditor <name>] [--ticket <hex>] [--force] [--listen] [--evidence <text>] [--reason <text>] [--notes <text>] [--findings <file>] [--dir <path>] [--json]")
+      stderr.writeLine("Usage: vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--auditor <name>] [--ticket <hex>] [--force] [--listen] [--evidence <text>] [--reason <text>] [--notes <text>] [--findings <file>] [--dir <path>] [--json]")
       quit(1)
     let subaction = args[1].toLowerAscii
     if subaction == "set-ticket":
@@ -669,6 +756,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
 
     var strandDir = ""
     var target = ""
+    var baseRef = ""
     var auditor = ""
     var reason = ""
     var notes = ""
@@ -687,6 +775,10 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       if (a in ["--dir", "-d"]) and i + 1 < args.len:
         strandDir = args[i+1]; inc i
       elif a.startsWith("--dir="): strandDir = a[6..^1]
+      elif (a in ["--base", "--parent", "-b"]) and i + 1 < args.len:
+        baseRef = args[i+1]; inc i
+      elif a.startsWith("--base="): baseRef = a[7..^1]
+      elif a.startsWith("--parent="): baseRef = a[9..^1]
       elif (a in ["--task", "--task-id", "--strand"]) and i + 1 < args.len:
         target = args[i+1]; inc i
       elif a.startsWith("--task="): target = a[7..^1]
@@ -740,11 +832,11 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine audit " & subaction)
         if subaction in ["approve", "ratify"]:
-          stderr.writeLine("Valid options: --task, --task-id, --strand, --auditor (--agent, --agent-id, --id), --ticket (--token), --evidence (--notes), --dir (-d), --listen (-l), --allow-role-id, --force (-f), --json")
+          stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --auditor (--agent, --agent-id, --id), --ticket (--token), --evidence (--notes), --dir (-d), --listen (-l), --allow-role-id, --force (-f), --json")
         elif subaction == "reject":
-          stderr.writeLine("Valid options: --task, --task-id, --strand, --auditor (--agent, --agent-id, --id), --ticket (--token), --reason (--notes, --findings), --dir (-d), --listen (-l), --allow-role-id, --force (-f), --json")
+          stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --auditor (--agent, --agent-id, --id), --ticket (--token), --reason (--notes, --findings), --dir (-d), --listen (-l), --allow-role-id, --force (-f), --json")
         else:
-          stderr.writeLine("Valid options: --task, --task-id, --strand, --dir (-d), --json")
+          stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --dir (-d), --json")
         quit(2)
       inc i
 
@@ -762,7 +854,8 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       forceParam = force,
       weaveParam = weave,
       listenParam = false,
-      allowRoleId = allowRoleId
+      allowRoleId = allowRoleId,
+      baseRefParam = baseRef
     )
     if jsonOut:
       echo pretty(res)
@@ -779,6 +872,14 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
           echo "  Task ID           : " & res{"task_id"}.getStr("")
           echo "  Inspected Tree SHA: " & res{"inspected_tree_sha"}.getStr("")
           echo "  Base Reference    : " & res{"base_ref"}.getStr("")
+          if res.hasKey("owned_paths") and res["owned_paths"].kind == JArray and res["owned_paths"].len > 0:
+            var opList: seq[string] = @[]
+            for p in res["owned_paths"]: opList.add(p.getStr())
+            echo "  Owned Paths       : " & opList.join(", ")
+          if res.hasKey("sealed_paths") and res["sealed_paths"].kind == JArray and res["sealed_paths"].len > 0:
+            var spList: seq[string] = @[]
+            for p in res["sealed_paths"]: spList.add(p.getStr())
+            echo "  Sealed Paths      : " & spList.join(", ")
           echo "  Stamped in Redis  : Yes (ready for 'vine audit approve')"
           echo "--------------------------------------------------------------------------------"
           echo "[KEY 3 SIX-PILLAR & ANTI-HEURISTIC AUDIT RUBRIC]"
@@ -855,15 +956,16 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a.startsWith("--task="): target = a[7..^1]
       elif a.startsWith("--task-id="): target = a[10..^1]
       elif a.startsWith("--strand="): target = a[9..^1]
-      elif (a in ["--base", "-b"]) and i + 1 < args.len:
+      elif (a in ["--base", "--parent", "-b"]) and i + 1 < args.len:
         baseRef = args[i+1]; inc i
       elif a.startsWith("--base="): baseRef = a[7..^1]
+      elif a.startsWith("--parent="): baseRef = a[9..^1]
       elif a == "--rebase": useRebase = true
       elif not a.startsWith("-") and target.len == 0 and strandDir.len == 0:
         target = a
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine " & cmd)
-        stderr.writeLine("Valid options: --task, --task-id, --strand, --base (-b), --dir (-d), --rebase")
+        stderr.writeLine("Valid options: --task, --task-id, --strand, --base (--parent, -b), --dir (-d), --rebase")
         quit(2)
       inc i
     let effectiveTarget = if target.len > 0: target else: strandDir
@@ -888,9 +990,10 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     var i = 1
     while i < args.len:
       let a = args[i]
-      if (a in ["--base", "-b"]) and i + 1 < args.len:
+      if (a in ["--base", "--parent", "-b"]) and i + 1 < args.len:
         baseRef = args[i+1]; inc i
       elif a.startsWith("--base="): baseRef = a[7..^1]
+      elif a.startsWith("--parent="): baseRef = a[9..^1]
       elif (a in ["--dir", "-d"]) and i + 1 < args.len:
         strandDir = args[i+1]; inc i
       elif a.startsWith("--dir="): strandDir = a[6..^1]
@@ -912,7 +1015,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         target = a
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine weave")
-        stderr.writeLine("Valid options: --task, --task-id, --strand, --base (-b), --dir (-d), --force (-f), --allow-unaudited (-u), --allow-no-tests, --allow-no-changelog, --test-command, --no-notify, --json")
+        stderr.writeLine("Valid options: --task, --task-id, --strand, --base (--parent, -b), --dir (-d), --force (-f), --allow-unaudited (-u), --allow-no-tests, --allow-no-changelog, --test-command, --no-notify, --json")
         quit(2)
       inc i
     let effectiveTarget = if target.len > 0: target else: (if branch.len > 0: branch else: strandDir)
@@ -1045,6 +1148,15 @@ vendor_dirs = ["deps", "nimbledeps", "vendor", "node_modules", ".zig-cache"]
 [verification]
 # Command executed inside the strand during the Two-Key Gate
 # test_command = "cargo test"
+
+[contracts]
+# Phase 1 build/compile command executed during --skeleton
+# build_command = "nimble build"
+# primitives = ["UNIMPLEMENTED_CONTRACT"]
+# sealed_paths = ["src/contracts/**", "tests/contracts/**"]
+
+[ownership]
+# task-example = ["src/example/**", "tests/test_example.nim"]
 """)
         echo "Initialized: " & target
     else:
@@ -1056,6 +1168,13 @@ vendor_dirs = ["deps", "nimbledeps", "vendor", "node_modules", ".zig-cache"]
       for d in cfg.vendorDirs: vdirs.add(%d)
       j["vendor_dirs"] = vdirs
       j["test_command"] = %cfg.testCommand
+      j["build_command"] = %cfg.buildCommand
+      j["contract_primitives"] = %cfg.contractPrimitives
+      j["sealed_paths"] = %cfg.sealedPaths
+      var ownObj = newJObject()
+      for k, v in cfg.ownership:
+        ownObj[k] = %v
+      j["ownership"] = ownObj
       if cfg.activeConfigFile.len > 0:
         j["active_config"] = %cfg.activeConfigFile
       echo pretty(j)

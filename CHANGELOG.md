@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Two-Phase Red-Before-Green Contract Skeleton Gate (`src/gate.nim`, `src/config.nim`, `src/process.nim`)**: Added `ExitGateRedMirage* = 12` and Two-Phase verification for `--skeleton`: Phase 1 executes `--build-command` / `[contracts].build_command` (or auto-detected compile/typecheck) and rejects non-zero builds; Phase 2 runs tests with `NIMTEST_NO_COLOR=1`, `NIMTEST_OUTPUT_LVL=PRINT_ALL`, and unset `NIMTEST_ABORT_ON_ERROR`, requiring non-zero exit, `UNIMPLEMENTED_CONTRACT` output, and zero passing (`[OK]`/`PASSED`) or skipped (`SKIPPED`) test cases before auto-sealing contract/test files via SHA-256 in Redis.
+- **Disjoint Path Ownership & Contract Sealing Gates (`src/config.nim`, `src/strand.nim`, `src/gate.nim`, `scripts/strand.lua`, `src/redis_client.nim`)**: Added `[contracts]` (`build_command`, `contract_primitives`, `sealed_paths`) and `[ownership]` support in `vine.toml`, CLI flags `--own`, `--seal`, and `--build-command`, segment-aware pattern matching & overlap checks across active sibling strands sharing `parent_branch`, symlink containment checks, `ExitGateContractTampered* = 8`, `ExitGateOwnershipViolation* = 9`, `ExitGateStaleContract* = 10` (cleared via `vine sync` `sync_base`), and `tests/test_contracts_and_gates.nim` registered in `vine.nimble`.
+- **Epic Parent Lifecycle, In-Place Weaving & Epic-to-Main Integration Gate (`src/strand.nim`, `src/weave.nim`, `scripts/strand.lua`, `src/vine.nim`)**: `vine new` auto-creates missing `epic/*` parent branches from `primary_branch` and persists `vine.parentBranch`; `vine weave` fast-forwards un-checked-out `epic/*` `--base` branches in-place (`git fetch . <branch>:<base>`) leaving canonical trunk untouched on `main`; weaving `epic/*` into `main`/`master` enforces `ExitGateEpicIntegration* = 13` (all child strands `WOVEN`, zero `UNIMPLEMENTED_CONTRACT`, full repository suite pass ignoring scoped `--test-command` / `--allow-no-tests`).
+
+### Changed
+- **Live Parent Diffs, Cross-Prefix Lua Mirroring & Docs Sync (`src/gate.nim`, `scripts/strand.lua`, `src/redis_client.nim`, `src/guide.nim`, `AGENTS.md`, `skills/vine/SKILL.md`, `SKILL.md`, `tests/config.nims`)**: Updated `vine audit inspect` to diff live `<parentBranch>...HEAD` with `owned_paths`/`sealed_paths` telemetry; added cluster-safe non-clustered cross-prefix mirroring with partial-hash hydration in `scripts/strand.lua` alongside `seal_epic`, `get_epic_seal`, `mark_epic_pending`, and `sync_base`; added sibling Tripwire path resolution in `tests/config.nims` and updated Vine guides/docs.
+
 ## [0.2.25] - 2026-11-30
 
 ### Changed

@@ -65,7 +65,10 @@ proc doStrandNew*(
   parentBranch: string = "",
   workerParam: string = "",
   orchestratorParam: string = "",
-  createdByParam: string = ""
+  createdByParam: string = "",
+  ownPaths: seq[string] = @[],
+  sealPaths: seq[string] = @[],
+  buildCmdParam: string = ""
 ): tuple[manifest: JsonNode, exitCode: int] =
   if taskId.len == 0 or taskId.startsWith("-"):
     var errObj = newJObject()
@@ -83,6 +86,28 @@ proc doStrandNew*(
                         else: cfg.primaryBranch
   let baseBranch = effectiveParent
 
+  # Normalize and validate ownership & seal path patterns before touching git/filesystem
+  let rawOwnInputs = if ownPaths.len > 0: ownPaths
+                     elif cfg.ownership.hasKey(taskId.toLowerAscii): cfg.ownership[taskId.toLowerAscii]
+                     else: @[]
+  let ownParsed = parsePatternList(repoDir, rawOwnInputs)
+  if not ownParsed.ok:
+    var errObj = newJObject()
+    errObj["status"] = %"error"
+    errObj["message"] = %("Invalid --own path pattern: " & ownParsed.err)
+    return (errObj, 9)
+  let effectiveOwnPaths = ownParsed.patterns
+
+  let rawSealInputs = sealPaths & cfg.sealedPaths
+  let sealParsed = parsePatternList(repoDir, rawSealInputs)
+  if not sealParsed.ok:
+    var errObj = newJObject()
+    errObj["status"] = %"error"
+    errObj["message"] = %("Invalid --seal path pattern: " & sealParsed.err)
+    return (errObj, 1)
+  let effectiveSealPaths = sealParsed.patterns
+  let effectiveBuildCmd = if buildCmdParam.len > 0: buildCmdParam else: cfg.buildCommand
+
   let workspacesBase = getWorkspacesBaseDir() / projectName / taskId
   let strandDir = workspacesBase / projectName
 
@@ -91,6 +116,84 @@ proc doStrandNew*(
     errObj["status"] = %"error"
     errObj["message"] = %("Strand directory already exists at: " & strandDir)
     return (errObj, 1)
+
+  # Prune ghost/stale strand record if its directory or canonical repo was deleted externally
+  let existing = getStrandRedis(taskId)
+  if existing != nil and (existing.hasKey("id") or existing.hasKey("task_id")):
+    let oldPath = existing.getOrDefault("strand_path").getStr("")
+    let oldCanon = existing.getOrDefault("canonical_repo").getStr("")
+    if (oldPath.len > 0 and not dirExists(oldPath)) or (oldCanon.len > 0 and not dirExists(oldCanon)):
+      discard pruneStrandRedis(taskId)
+
+  # Enforce pairwise ownership disjointness against [ownership] and active Redis strands on same parent_branch
+  if effectiveOwnPaths.len > 0:
+    let redisList = listStrandsRedis("", projectName)
+    var activeById = initTable[string, JsonNode]()
+    if redisList != nil and redisList.kind == JObject and redisList.hasKey("strands") and redisList["strands"].kind == JArray:
+      for s in redisList["strands"]:
+        let sid = s.getOrDefault("id").getStr(s.getOrDefault("task_id").getStr("")).toLowerAscii
+        if sid.len == 0 or sid == taskId.toLowerAscii: continue
+        activeById[sid] = s
+        let sst = s.getOrDefault("state").getStr(s.getOrDefault("status").getStr("")).toUpperAscii
+        if sst in ["WOVEN", "MERGED", "WEAVED", "CLOSED", "ABANDONED"]: continue
+        let sibParent = s.getOrDefault("parent_branch").getStr(s.getOrDefault("base_branch").getStr("main"))
+        let sibCanon = s.getOrDefault("canonical_repo").getStr("")
+        let sameRepo = if sibCanon.len > 0: canonicalizePath(sibCanon) == canonicalizePath(repoDir)
+                       else: s.getOrDefault("project").getStr("").toLowerAscii == projectName.toLowerAscii
+        if sameRepo and sibParent == effectiveParent:
+          let sibOwned = parseJsonStringList(s, "owned_paths")
+          for p1 in effectiveOwnPaths:
+            for p2 in sibOwned:
+              if patternsOverlap(p1, p2):
+                var errObj = newJObject()
+                errObj["status"] = %"ownership_conflict"
+                errObj["message"] = %("Ownership conflict on parent_branch '" & effectiveParent & "' with active strand '" & sid & "': '" & p1 & "' overlaps '" & p2 & "'")
+                return (errObj, 9)
+
+    for otherTask, otherRawPats in cfg.ownership:
+      let otherLow = otherTask.toLowerAscii
+      if otherLow == taskId.toLowerAscii: continue
+      if activeById.hasKey(otherLow):
+        let sib = activeById[otherLow]
+        let sst = sib.getOrDefault("state").getStr(sib.getOrDefault("status").getStr("")).toUpperAscii
+        if sst in ["WOVEN", "MERGED", "WEAVED", "CLOSED", "ABANDONED"]: continue
+        let sibParent = sib.getOrDefault("parent_branch").getStr(sib.getOrDefault("base_branch").getStr("main"))
+        if sibParent != effectiveParent: continue
+      let otherParsed = parsePatternList(repoDir, otherRawPats)
+      if not otherParsed.ok:
+        var errObj = newJObject()
+        errObj["status"] = %"error"
+        errObj["message"] = %("Invalid [ownership] config for '" & otherTask & "': " & otherParsed.err)
+        return (errObj, 1)
+      for p1 in effectiveOwnPaths:
+        for p2 in otherParsed.patterns:
+          if patternsOverlap(p1, p2):
+            var errObj = newJObject()
+            errObj["status"] = %"ownership_conflict"
+            errObj["message"] = %("Ownership conflict against vine.toml [ownership] entry '" & otherTask & "': '" & p1 & "' overlaps '" & p2 & "'")
+            return (errObj, 9)
+
+  # Auto-create missing epic/* parent branch from cfg.primaryBranch if needed
+  let (_, parentVerifyCode) = execCmdEx("git -C " & quoteShell(repoDir) & " rev-parse --verify --quiet " & quoteShell("refs/heads/" & effectiveParent))
+  if parentVerifyCode != 0 and effectiveParent.startsWith("epic/"):
+    let (_, refFmtCode) = execCmdEx("git -C " & quoteShell(repoDir) & " check-ref-format --branch " & quoteShell(effectiveParent))
+    if refFmtCode != 0:
+      var errObj = newJObject()
+      errObj["status"] = %"error"
+      errObj["message"] = %("Invalid epic parent branch name: '" & effectiveParent & "'")
+      return (errObj, 1)
+    let (_, primCode) = execCmdEx("git -C " & quoteShell(repoDir) & " rev-parse --verify --quiet " & quoteShell(cfg.primaryBranch))
+    if primCode != 0:
+      var errObj = newJObject()
+      errObj["status"] = %"error"
+      errObj["message"] = %("Cannot auto-create '" & effectiveParent & "': primary branch '" & cfg.primaryBranch & "' does not exist.")
+      return (errObj, 1)
+    let (brOut, brCode) = execCmdEx("git -C " & quoteShell(repoDir) & " branch " & quoteShell(effectiveParent) & " " & quoteShell(cfg.primaryBranch))
+    if brCode != 0:
+      var errObj = newJObject()
+      errObj["status"] = %"error"
+      errObj["message"] = %("Failed to auto-create epic parent branch '" & effectiveParent & "' from '" & cfg.primaryBranch & "': " & brOut.strip())
+      return (errObj, brCode)
 
   createDir(workspacesBase)
 
@@ -236,17 +339,9 @@ proc doStrandNew*(
                            else: effectiveOrch
   let machineId = getMachineId()
 
-  # Prune ghost/stale strand record if its directory or canonical repo was deleted externally
-  let existing = getStrandRedis(taskId)
-  if existing != nil and (existing.hasKey("id") or existing.hasKey("task_id")):
-    let oldPath = existing.getOrDefault("strand_path").getStr("")
-    let oldCanon = existing.getOrDefault("canonical_repo").getStr("")
-    if (oldPath.len > 0 and not dirExists(oldPath)) or (oldCanon.len > 0 and not dirExists(oldCanon)):
-      discard pruneStrandRedis(taskId)
-
-  # Register strand state in Redis
+  # Register strand state in Redis (fail closed on validation / overlap errors)
   let canonicalStrandDir = canonicalizePath(strandDir)
-  discard createStrandRedis(
+  let createRes = createStrandRedis(
     strandId = taskId,
     project = projectName,
     strandPath = canonicalStrandDir,
@@ -261,17 +356,34 @@ proc doStrandNew*(
     tool = toolUsed,
     parentBranch = baseBranch,
     intendedMergeBase = intendedMergeBase,
-    createdBy = effectiveCreatedBy
+    createdBy = effectiveCreatedBy,
+    ownedPaths = effectiveOwnPaths,
+    sealedPaths = effectiveSealPaths,
+    buildCommand = effectiveBuildCmd
   )
+  if createRes != nil and createRes.kind == JObject and createRes.hasKey("error"):
+    let errText = createRes["error"].getStr("Redis strand registration failed")
+    if toolUsed == "git-worktree":
+      discard execCmdEx("git -C " & quoteShell(repoDir) & " worktree remove --force " & quoteShell(strandDir))
+      discard execCmdEx("git -C " & quoteShell(repoDir) & " worktree prune")
+      discard execCmdEx("git -C " & quoteShell(repoDir) & " branch -D " & quoteShell(branch))
+    try: removeDir(workspacesBase)
+    except CatchableError: discard
+    var errObj = newJObject()
+    errObj["status"] = if errText.contains("Ownership"): %"ownership_conflict" else: %"error"
+    errObj["message"] = %errText
+    return (errObj, if errText.contains("Ownership"): 9 else: 1)
 
   # Isolated Git Config per Strand / Worktree
   if toolUsed == "git-worktree":
     discard execCmdEx("git -C " & quoteShell(repoDir) & " config extensions.worktreeConfig true")
     discard execCmdEx("git -C " & quoteShell(strandDir) & " config --worktree vine.taskId " & quoteShell(taskId))
     discard execCmdEx("git -C " & quoteShell(strandDir) & " config --worktree vine.project " & quoteShell(projectName))
+    discard execCmdEx("git -C " & quoteShell(strandDir) & " config --worktree vine.parentBranch " & quoteShell(effectiveParent))
   else:
     discard execCmdEx("git -C " & quoteShell(strandDir) & " config vine.taskId " & quoteShell(taskId))
     discard execCmdEx("git -C " & quoteShell(strandDir) & " config vine.project " & quoteShell(projectName))
+    discard execCmdEx("git -C " & quoteShell(strandDir) & " config vine.parentBranch " & quoteShell(effectiveParent))
 
   var res = newJObject()
   res["status"] = %"created"
@@ -288,6 +400,12 @@ proc doStrandNew*(
   res["created_by"] = %effectiveCreatedBy
   res["machine_id"] = %machineId
   res["tool"] = %toolUsed
+  if effectiveOwnPaths.len > 0:
+    res["owned_paths"] = %effectiveOwnPaths
+  if effectiveSealPaths.len > 0:
+    res["sealed_paths"] = %effectiveSealPaths
+  if effectiveBuildCmd.len > 0:
+    res["build_command"] = %effectiveBuildCmd
   return (res, 0)
 
 proc doStrandList*(repoDirParam: string = "", includeAll: bool = false, includeWoven: bool = false): JsonNode =
@@ -480,8 +598,11 @@ proc doStrandSync*(
                  if code == 0: outp.strip() else: "HEAD"
 
   let baseBranch = if baseRefParam.len > 0: baseRefParam
-                   elif manifest != nil and manifest.hasKey("base_branch"): manifest["base_branch"].getStr()
-                   else: "main"
+                   elif manifest != nil and manifest.hasKey("parent_branch") and manifest["parent_branch"].getStr().len > 0: manifest["parent_branch"].getStr()
+                   elif manifest != nil and manifest.hasKey("base_branch") and manifest["base_branch"].getStr().len > 0: manifest["base_branch"].getStr()
+                   else:
+                     let (pbOut, pbCode) = execCmdEx("git -C " & quoteShell(strandDir) & " config vine.parentBranch")
+                     if pbCode == 0 and pbOut.strip().len > 0: pbOut.strip() else: "main"
 
   let projectName = if manifest != nil and manifest.hasKey("project"): manifest["project"].getStr()
                     else: strandDir.splitPath.tail
@@ -529,17 +650,26 @@ proc doStrandSync*(
     errObj["message"] = %("Sync failed due to conflicts with " & baseBranch & ": " & sOut)
     return (errObj, sCode)
 
-  # Update Redis state if present
+  let (mbOut, mbCode) = execCmdEx("git -C " & quoteShell(strandDir) & " merge-base " & quoteShell(baseBranch) & " HEAD")
+  let newIntendedMergeBase = if mbCode == 0 and mbOut.strip().len > 0: mbOut.strip() else: canonicalBaseCommit
+
+  # Update Redis base_commit / intended_merge_base via sync_base
   if manifest != nil and (manifest.hasKey("id") or manifest.hasKey("task_id")):
     let tid = manifest.getOrDefault("id").getStr(manifest.getOrDefault("task_id").getStr(""))
-    if tid.len > 0:
-      discard updateGateRedis(tid, "SYNCED")
+    if tid.len > 0 and canonicalBaseCommit.len > 0:
+      let syncRes = syncBaseRedis(tid, canonicalBaseCommit, newIntendedMergeBase, newState = "SYNCED")
+      if syncRes != nil and syncRes.kind == JObject and syncRes.hasKey("error"):
+        var errObj = newJObject()
+        errObj["status"] = %"error"
+        errObj["message"] = %("Failed to update strand base_commit in Redis: " & syncRes["error"].getStr())
+        return (errObj, 1)
 
   var res = newJObject()
   res["status"] = %"synced"
   res["branch"] = %branch
   res["base_branch"] = %baseBranch
   res["base_commit"] = %canonicalBaseCommit
+  res["intended_merge_base"] = %newIntendedMergeBase
   res["strand_path"] = %strandDir
   res["mode"] = if useRebase: %"rebase" else: %"merge"
   return (res, 0)
@@ -770,6 +900,15 @@ proc doStrandStatus*(strandDirOrId: string = ""): tuple[status: JsonNode, exitCo
     if manifest.hasKey("inspected_tree_sha"): res["inspected_tree_sha"] = manifest["inspected_tree_sha"]
     if manifest.hasKey("inspected_at"): res["inspected_at"] = manifest["inspected_at"]
     if manifest.hasKey("machine_id"): res["machine_id"] = manifest["machine_id"]
+    let ownedP = parseJsonStringList(manifest, "owned_paths")
+    if ownedP.len > 0: res["owned_paths"] = %ownedP
+    let sealedP = parseJsonStringList(manifest, "sealed_paths")
+    if sealedP.len > 0: res["sealed_paths"] = %sealedP
+    if manifest.hasKey("build_command") and manifest["build_command"].getStr("").len > 0:
+      res["build_command"] = manifest["build_command"]
+    if manifest.hasKey("custom_test_used"):
+      let ctu = manifest["custom_test_used"]
+      res["custom_test_used"] = %(ctu.kind == JBool and ctu.getBool or ctu.kind == JString and ctu.getStr == "true")
 
   return (res, 0)
 
