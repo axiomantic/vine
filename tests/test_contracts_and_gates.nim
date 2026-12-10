@@ -689,6 +689,32 @@ fromcfg = ["src/cfg/**", "tests/cfg_*.nim"]
       check codeAfterSync == 0
       check gAfterSync["status"].getStr() == "green"
 
+      # CRLF/LF line-ending normalization for Windows core.autocrlf worktree checkouts
+      let lfContract = "proc hello*(): string = \"v1\"\n"
+      let crlfContract = "proc hello*(): string = \"v1\"\r\n"
+      let tamperedCrlfContract = "proc hello*(): string = \"tampered\"\r\n"
+      let lfHash = sha256(lfContract)
+      let crlfHash = sha256(crlfContract)
+      check matchesSealedContentHash(lfContract, lfHash) == true
+      check matchesSealedContentHash(crlfContract, lfHash) == true
+      check matchesSealedContentHash(lfContract, crlfHash) == true
+      check matchesSealedContentHash(tamperedCrlfContract, lfHash) == false
+      check matchesSealedContentHash(lfContract, "") == false
+
+      # End-to-end Check 2 verification: core.autocrlf=true writes CRLF on disk while Redis holds LF hash h2
+      discard gitOk(dirImpl, "config core.autocrlf true")
+      removeFile(dirImpl / "src/contract.nim")
+      discard gitOk(dirImpl, "checkout -- src/contract.nim")
+      let crlfDiskContent = readFile(dirImpl / "src/contract.nim")
+      check crlfDiskContent == "proc hello*(): string = \"v2\"\r\n"
+      check sha256(crlfDiskContent) != h2
+      let (gCrlf, codeCrlf) = doBraidGate(
+        strandDirParam = dirImpl, baseRefParam = "epic/seal",
+        allowNoChangelog = true, testCmdParam = "nim check --hints:off -p:src src/impl.nim"
+      )
+      check codeCrlf == 0
+      check gCrlf["status"].getStr() == "green"
+
   test "Epic lifecycle: auto-created epic/* parent, live audit inspect diff, in-place weave, and Epic-to-Main gate (exit 13 -> pass 0)":
     sandbox:
       allow(nfos.osprocPluginInstance)

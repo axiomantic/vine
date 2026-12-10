@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.28] - 2026-12-10
+
+### Fixed
+- **Windows CRLF/LF Sealed Contract Hash Normalization (`src/gate.nim`, `tests/test_contracts_and_gates.nim`)**: Added `matchesSealedContentHash*` and updated `doBraidGate` Check 2 (`Stale Contract`) to accept CRLF/LF line-ending variations when comparing on-disk sealed contract files against Redis `sealed_hashes`, preventing false `ExitGateStaleContract` (`10`) failures on Windows `core.autocrlf = true` worktree checkouts and `vine sync` merges.
+
 ## [0.2.27] - 2026-12-10
 
 ### Fixed

@@ -553,6 +553,20 @@ const Key3AuditRubric* = """1. Pillar 1 (Closed-Circuit Two-Point Diff): Provide
    - Hardcoded canned templates or domain/benchmark spoofing instead of dynamic data-driven synthesis;
    - Static word-blacklist pseudo-gates pretending to be semantic quality gates."""
 
+proc matchesSealedContentHash*(content, expectedHash: string): bool =
+  ## Compare sealed contract content against an expected SHA-256 hex digest,
+  ## tolerating CRLF/LF differences from Git `core.autocrlf` checkouts.
+  if expectedHash.len == 0:
+    return false
+  if sha256(content) == expectedHash:
+    return true
+  let normLf = content.replace("\r\n", "\n")
+  if sha256(normLf) == expectedHash:
+    return true
+  if sha256(normLf.replace("\n", "\r\n")) == expectedHash:
+    return true
+  return false
+
 proc doBraidGate*(
   branchParam: string = "",
   baseRefParam: string = "HEAD",
@@ -852,8 +866,9 @@ proc doBraidGate*(
         if strandTaskId.len > 0:
           recordGateFailure(strandTaskId, priorState, res["stale_contract_error"].getStr())
         return (res, ExitGateStaleContract)
-      let liveHash = sha256(readFile(fullSealed))
-      if liveHash != expectedHash:
+      let rawSealed = readFile(fullSealed)
+      let liveHash = sha256(rawSealed)
+      if not matchesSealedContentHash(rawSealed, expectedHash):
         res["status"] = %"stale_contract"
         res["clean"] = %false
         res["contract_gate"] = %"FAIL"
