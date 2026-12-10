@@ -41,12 +41,12 @@ proc createRepo(name: string): string =
     trackedProjects.add(name)
   createDir(result)
   discard gitOk(result, "init -b main")
-  discard gitOk(result, "config user.email 'vine-test@example.com'")
-  discard gitOk(result, "config user.name 'Vine Test'")
+  discard gitOk(result, "config user.email " & quoteShell("vine-test@example.com"))
+  discard gitOk(result, "config user.name " & quoteShell("Vine Test"))
   writeFile(result / "README.md", "# " & name & "\n")
   writeFile(result / "CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n\n")
   discard gitOk(result, "add README.md CHANGELOG.md")
-  discard gitOk(result, "commit -m 'init'")
+  discard gitOk(result, "commit -m " & quoteShell("init"))
 
 proc commitFile(dir, relPath, content: string, msg: string = "update") =
   let full = dir / relPath
@@ -499,7 +499,7 @@ fromcfg = ["src/cfg/**", "tests/cfg_*.nim"]
 
       # 5. git mv rename out of owned scope fails ExitGateOwnershipViolation (9)
       discard gitOk(dirA, "mv src/auth/mod.nim src/other/moved.nim")
-      discard gitOk(dirA, "commit -m 'rename out of scope'")
+      discard gitOk(dirA, "commit -m " & quoteShell("rename out of scope"))
       let (gOutMv, gCodeMv) = doBraidGate(
         strandDirParam = dirA, baseRefParam = "epic/own",
         allowNoChangelog = true, testCmdParam = "nim c --hints:off src/other/moved.nim"
@@ -513,7 +513,7 @@ fromcfg = ["src/cfg/**", "tests/cfg_*.nim"]
       when not defined(windows):
         createSymlink("/etc/passwd", dirA / "src/auth/evil_sym")
         discard gitOk(dirA, "add src/auth/evil_sym")
-        discard gitOk(dirA, "commit -m 'symlink escape'")
+        discard gitOk(dirA, "commit -m " & quoteShell("symlink escape"))
         let (gOutSym, gCodeSym) = doBraidGate(
           strandDirParam = dirA, baseRefParam = "epic/own",
           allowNoChangelog = true, testCmdParam = "nim c --hints:off src/auth/mod.nim"
@@ -635,7 +635,7 @@ fromcfg = ["src/cfg/**", "tests/cfg_*.nim"]
 
       # Rename sealed file
       discard gitOk(dirImpl, "mv src/contract.nim src/impl_renamed.nim")
-      discard gitOk(dirImpl, "commit -m 'rename sealed contract'")
+      discard gitOk(dirImpl, "commit -m " & quoteShell("rename sealed contract"))
       let (gTamperMv, codeTamperMv) = doBraidGate(
         strandDirParam = dirImpl, baseRefParam = "epic/seal",
         allowNoChangelog = true, testCmdParam = "nim check --hints:off -p:src src/impl.nim"
@@ -647,7 +647,7 @@ fromcfg = ["src/cfg/**", "tests/cfg_*.nim"]
 
       # Delete sealed file
       discard gitOk(dirImpl, "rm src/contract.nim")
-      discard gitOk(dirImpl, "commit -m 'delete sealed contract'")
+      discard gitOk(dirImpl, "commit -m " & quoteShell("delete sealed contract"))
       let (gTamperRm, codeTamperRm) = doBraidGate(
         strandDirParam = dirImpl, baseRefParam = "epic/seal",
         allowNoChangelog = true, testCmdParam = "nim check --hints:off -p:src src/impl.nim"
@@ -868,8 +868,8 @@ suite "app":
       trackedProjects.add("trunk-repo")
       createDir(repo)
       discard gitOk(repo, "init -b trunk")
-      discard gitOk(repo, "config user.email 'vine-test@example.com'")
-      discard gitOk(repo, "config user.name 'Vine Test'")
+      discard gitOk(repo, "config user.email " & quoteShell("vine-test@example.com"))
+      discard gitOk(repo, "config user.name " & quoteShell("Vine Test"))
       writeFile(repo / "README.md", "# Trunk Repo\n")
       writeFile(repo / "CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n\n")
       # Heuristic marker pyproject.toml exists, but vine.toml [verification].test_command MUST take precedence!
@@ -888,7 +888,7 @@ suite "custom":
     check featureVal() == "ready"
 """)
       discard gitOk(repo, "add -A")
-      discard gitOk(repo, "commit -m 'init trunk'")
+      discard gitOk(repo, "commit -m " & quoteShell("init trunk"))
 
       let tidTrunk = nextId("trunk-child")
       let (mTrunk, cTrunk) = doStrandNew(

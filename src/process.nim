@@ -3,7 +3,7 @@
 # Ensures that hung tests or frozen subprocesses are terminated with SIGKILL
 # across their entire process tree, leaving zero zombie processes or held ports.
 
-import std/[os, osproc, times, strutils, strtabs]
+import std/[os, osproc, times, strutils, strtabs, streams]
 when defined(posix):
   import std/posix
 

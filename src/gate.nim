@@ -1557,7 +1557,10 @@ proc doStrandAuditInspect*(
   let mergeTreeSha = getMergeTreeSha(strandDir, parentBranch)
   let effectiveTreeSha = if mergeTreeSha.len > 0: mergeTreeSha else: manifest.getOrDefault("merge_tree_sha").getStr("")
 
-  let diffCmd = "git -C " & quoteShell(strandDir) & " diff " & quoteShell(diffBase) & "...HEAD -- . ':(exclude)*.lock' ':(exclude)*-lock.json' ':(exclude)*.log' ':(exclude).rhizo/*' ':(exclude).garden/*'"
+  let diffCmd =
+    "git -C " & quoteShell(strandDir) & " diff " & quoteShell(diffBase) & "...HEAD -- . " &
+    quoteShell(":(exclude)*.lock") & " " & quoteShell(":(exclude)*-lock.json") & " " &
+    quoteShell(":(exclude)*.log") & " " & quoteShell(":(exclude).rhizo/*") & " " & quoteShell(":(exclude).garden/*")
   let (diffOut, _) = try: execCmdEx(diffCmd) except CatchableError as e: (e.msg, 1)
 
   # Stamp inspected_tree_sha and inspected_at in Redis

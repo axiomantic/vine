@@ -174,7 +174,10 @@ proc doBraidWeave*(
 
       # 4. Forbid any configured contract marker in net diff against trunk (excluding markdown docs and vine.toml config declarations)
       let evalMarkers = evalCfg.effectiveContractMarkers()
-      let (edOut, edCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " diff -U0 " & quoteShell(baseBranch) & "..." & quoteShell(branch) & " -- . ':(exclude)*.md' ':(exclude)vine.toml' ':(exclude).vine.toml'")
+      let (edOut, edCode) = execCmdEx(
+        "git -C " & quoteShell(canonicalRepo) & " diff -U0 " & quoteShell(baseBranch) & "..." & quoteShell(branch) &
+        " -- . " & quoteShell(":(exclude)*.md") & " " & quoteShell(":(exclude)vine.toml") & " " & quoteShell(":(exclude).vine.toml")
+      )
       if edCode == 0:
         for line in edOut.splitLines():
           if line.startsWith("+") and not line.startsWith("+++"):
