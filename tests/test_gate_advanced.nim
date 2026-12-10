@@ -351,3 +351,45 @@ suite "Vine Advanced Two-Key Gate & Timeout Rail Suite":
     check parseNameStatusZ("") == newSeq[DiffEntry]()
     check splitZOutput("\n\r\n") == newSeq[string]()
 
+  test "wrapWindowsShellCommand lexes shell executables and unquoted operators cleanly":
+    # Plain command returned unchanged
+    check wrapWindowsShellCommand("nim check src/vine.nim") == "nim check src/vine.nim"
+
+    # Already-prefixed Windows shell commands returned unchanged
+    check wrapWindowsShellCommand("cmd /c echo ok && exit /b 0") == "cmd /c echo ok && exit /b 0"
+    check wrapWindowsShellCommand("cmd.exe /d /s /c \"echo ok\"") == "cmd.exe /d /s /c \"echo ok\""
+    check wrapWindowsShellCommand("cmd/c echo ok && exit /b 0") == "cmd/c echo ok && exit /b 0"
+    check wrapWindowsShellCommand("cmd.exe/c echo ok && exit /b 0") == "cmd.exe/c echo ok && exit /b 0"
+    check wrapWindowsShellCommand("\"C:\\Windows\\System32\\cmd.exe\" /c echo ok && exit /b 0") == "\"C:\\Windows\\System32\\cmd.exe\" /c echo ok && exit /b 0"
+    check wrapWindowsShellCommand("cmd\t/c echo ok && exit /b 0") == "cmd\t/c echo ok && exit /b 0"
+    check wrapWindowsShellCommand("powershell -NoProfile -Command \"Get-Date | Write-Host\"") == "powershell -NoProfile -Command \"Get-Date | Write-Host\""
+    check wrapWindowsShellCommand("pwsh.exe -Command \"a && b\"") == "pwsh.exe -Command \"a && b\""
+
+    # Compound && command from detectBuildCommand wrapped in cmd.exe /d /s /c "..."
+    let buildCmd = "nim check --hints:off src/contract.nim && nim check --hints:off --path:src tests/test_contract.nim"
+    check wrapWindowsShellCommand(buildCmd) == "cmd.exe /d /s /c \"" & buildCmd & "\""
+
+    # Unquoted shell redirection, pipe, or, input, and separator operators wrapped
+    check wrapWindowsShellCommand("echo hello > out.txt") == "cmd.exe /d /s /c \"echo hello > out.txt\""
+    check wrapWindowsShellCommand("type input.txt | findstr foo") == "cmd.exe /d /s /c \"type input.txt | findstr foo\""
+    check wrapWindowsShellCommand("nim check a.nim || exit /b 1") == "cmd.exe /d /s /c \"nim check a.nim || exit /b 1\""
+    check wrapWindowsShellCommand("nim check a.nim < input.txt") == "cmd.exe /d /s /c \"nim check a.nim < input.txt\""
+    check wrapWindowsShellCommand("echo first && echo second") == "cmd.exe /d /s /c \"echo first && echo second\""
+    check wrapWindowsShellCommand("echo a & echo b") == "cmd.exe /d /s /c \"echo a & echo b\""
+
+    # Structural negative controls: quoted literals, non-shell executables, empty/whitespace
+    check wrapWindowsShellCommand("git commit -m \"fix: handle a > b && c | d\"") == "git commit -m \"fix: handle a > b && c | d\""
+    check wrapWindowsShellCommand("git commit -m \"feat: handle \\\"a > b\\\"\"") == "git commit -m \"feat: handle \\\"a > b\\\"\""
+    check wrapWindowsShellCommand("cmd/mytool && echo ok") == "cmd.exe /d /s /c \"cmd/mytool && echo ok\""
+    check wrapWindowsShellCommand("cmdcheck src/vine.nim && echo ok") == "cmd.exe /d /s /c \"cmdcheck src/vine.nim && echo ok\""
+    check wrapWindowsShellCommand("   ") == "   "
+    check wrapWindowsShellCommand("") == ""
+
+  test "execCmdExWithTimeout executes fast compound && commands and captures full trailing output":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+      let res = execCmdExWithTimeout("echo first&&echo second", timeoutSec = 10.0)
+      check res.timedOut == false
+      check res.exitCode == 0
+      check res.output.replace("\r\n", "\n").strip() == "first\nsecond"
+

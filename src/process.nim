@@ -3,9 +3,152 @@
 # Ensures that hung tests or frozen subprocesses are terminated with SIGKILL
 # across their entire process tree, leaving zero zombie processes or held ports.
 
-import std/[os, osproc, times, strutils, strtabs, streams]
+import std/[os, osproc, times, strutils, strtabs]
 when defined(posix):
   import std/posix
+elif defined(windows):
+  import std/streams
+
+type
+  ShellExecKind = enum
+    sekOther
+    sekWindowsShell
+
+proc isWindowsShellName(nameLower: string): bool =
+  nameLower in ["cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe"]
+
+proc isCmdExeSwitchSegment(segLower: string): bool =
+  if segLower in ["c", "k", "s", "q", "d", "a", "u", "x", "y", "r", "?",
+                  "e:on", "e:off", "f:on", "f:off", "v:on", "v:off"]:
+    return true
+  if segLower.len == 4 and segLower[0] == 't' and segLower[1] == ':' and
+     segLower[2] in HexDigits and segLower[3] in HexDigits:
+    return true
+  return false
+
+proc classifyLeadingWindowsShell(command: string): ShellExecKind =
+  ## Lexically parses the leading executable token per Windows CommandLineToArgvW
+  ## quoting rules (`\"` parity via backslash count) and path/switch delimiters
+  ## to classify whether `command` already invokes a Windows shell interpreter.
+  var i = 0
+  while i < command.len and command[i] in {' ', '\t', '\r', '\n'}:
+    inc i
+  if i >= command.len:
+    return sekOther
+
+  var segments: seq[string] = @[]
+  var curSeg = ""
+  var unquotedSlashBoundaryIdx = -1
+  var inQuotes = false
+  var backslashCount = 0
+
+  while i < command.len:
+    let c = command[i]
+    if c == '\\':
+      inc backslashCount
+    elif c == '"':
+      for _ in 0 ..< (backslashCount div 2):
+        if curSeg.len > 0:
+          segments.add(curSeg)
+          curSeg = ""
+      if (backslashCount mod 2) == 0:
+        inQuotes = not inQuotes
+      else:
+        curSeg.add('"')
+      backslashCount = 0
+    else:
+      for _ in 0 ..< backslashCount:
+        if curSeg.len > 0:
+          segments.add(curSeg)
+          curSeg = ""
+      backslashCount = 0
+      if not inQuotes and c in {' ', '\t', '\r', '\n', '&', '|', '>', '<'}:
+        break
+      if c == '/':
+        if not inQuotes and unquotedSlashBoundaryIdx == -1:
+          unquotedSlashBoundaryIdx = segments.len
+        if curSeg.len > 0:
+          segments.add(curSeg)
+          curSeg = ""
+      else:
+        curSeg.add(c)
+    inc i
+
+  for _ in 0 ..< backslashCount:
+    if curSeg.len > 0:
+      segments.add(curSeg)
+      curSeg = ""
+  if curSeg.len > 0:
+    segments.add(curSeg)
+
+  if segments.len == 0:
+    return sekOther
+
+  let baseLower = segments[^1].toLowerAscii()
+  if isWindowsShellName(baseLower):
+    return sekWindowsShell
+
+  if unquotedSlashBoundaryIdx >= 0:
+    for idx in 0 ..< segments.len - 1:
+      let segLower = segments[idx].toLowerAscii()
+      if idx >= unquotedSlashBoundaryIdx:
+        if segLower in ["cmd.exe", "powershell.exe", "pwsh.exe"]:
+          return sekWindowsShell
+        if idx == 0 and segLower == "cmd":
+          var allSwitches = true
+          for swIdx in 1 ..< segments.len:
+            if not isCmdExeSwitchSegment(segments[swIdx].toLowerAscii()):
+              allSwitches = false
+              break
+          if allSwitches:
+            return sekWindowsShell
+
+  return sekOther
+
+proc hasUnquotedWindowsShellOperator(command: string): bool =
+  ## Finite-state scanner using Windows CommandLineToArgvW quote/backslash parity
+  ## rules to detect unquoted shell chaining or redirection tokens (`&`, `|`, `>`, `<`).
+  var inQuotes = false
+  var backslashCount = 0
+  for c in command:
+    if c == '\\':
+      inc backslashCount
+    elif c == '"':
+      if (backslashCount mod 2) == 0:
+        inQuotes = not inQuotes
+      backslashCount = 0
+    else:
+      backslashCount = 0
+      if not inQuotes and c in {'&', '|', '>', '<'}:
+        return true
+  return false
+
+proc wrapWindowsShellCommand*(command: string): string =
+  ## On Windows, osproc.startProcess with poEvalCommand passes `command`
+  ## directly to CreateProcessW without invoking cmd.exe (unlike POSIX,
+  ## which invokes `/bin/sh -c command`). When a command contains unquoted shell
+  ## chaining/redirection operators (`&`, `&&`, `||`, `|`, `>`, `<`) and its
+  ## leading executable token is not already `cmd` or `powershell`/`pwsh`, wrap
+  ## it as `cmd.exe /d /s /c "<command>"` so compound build/test commands
+  ## execute identically across POSIX and Windows.
+  if classifyLeadingWindowsShell(command) == sekWindowsShell:
+    return command
+  if hasUnquotedWindowsShellOperator(command):
+    return "cmd.exe /d /s /c \"" & command & "\""
+  return command
+
+when defined(windows):
+  proc drainWindowsOutput(p: Process, captured: var string, onlyAvailable: bool) =
+    let outStream = p.outputStream
+    if outStream == nil:
+      return
+    while (not onlyAvailable) or p.hasData():
+      try:
+        let chunk = outStream.readStr(4096)
+        if chunk.len == 0: break
+        captured.add(chunk)
+      except CatchableError:
+        break
 
 proc getDescendantPids*(pid: int): seq[int] =
   result = @[]
@@ -62,8 +205,9 @@ proc execCmdExWithTimeout*(
 ): tuple[output: string, exitCode: int, timedOut: bool, elapsedSec: float] =
   let t0 = getTime().toUnixFloat()
   let childEnv = buildChildEnv(envOverrides, envUnset)
+  let effectiveCmd = when defined(windows): wrapWindowsShellCommand(command) else: command
   let p = startProcess(
-    command,
+    effectiveCmd,
     workingDir = workingDir,
     env = childEnv,
     options = {poStdErrToStdOut, poUsePath, poEvalCommand}
@@ -114,13 +258,7 @@ proc execCmdExWithTimeout*(
         except CatchableError: discard
       finalExitCode = peekExitCode(p)
       if finalExitCode != -1:
-        if p.outputStream != nil:
-          while p.hasData():
-            try:
-              let chunk = p.outputStream.readStr(4096)
-              if chunk.len == 0: break
-              captured.add(chunk)
-            except CatchableError: break
+        drainWindowsOutput(p, captured, onlyAvailable = false)
         break
     else:
       finalExitCode = peekExitCode(p)
@@ -146,13 +284,7 @@ proc execCmdExWithTimeout*(
           for i in 0 ..< rem: captured.add(buf[i])
         else: break
     elif defined(windows):
-      if p.outputStream != nil:
-        while p.hasData():
-          try:
-            let chunk = p.outputStream.readStr(4096)
-            if chunk.len == 0: break
-            captured.add(chunk)
-          except CatchableError: break
+      drainWindowsOutput(p, captured, onlyAvailable = true)
     close(p)
     return (captured, -1, true, elapsedSec)
 
