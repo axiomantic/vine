@@ -334,3 +334,20 @@ suite "Vine Advanced Two-Key Gate & Timeout Rail Suite":
       check manifest.hasKey("timed_out_command")
       check manifest.hasKey("timeout_elapsed_sec")
 
+  test "parseNameStatusZ and splitZOutput handle POSIX NUL and Windows FileHandleStream.readLine outputs":
+    let posixOut = "A\0tests/test_shelfware.nim\0\n"
+    check splitZOutput(posixOut) == @["A", "tests/test_shelfware.nim"]
+    check parseNameStatusZ(posixOut) == @[
+      DiffEntry(status: 'A', path: "tests/test_shelfware.nim", oldPath: "")
+    ]
+
+    let winOut = "A\ntests/test_shelfware.nim\nR100\nsrc/old.nim\nsrc/new.nim\n"
+    check splitZOutput(winOut) == @["A", "tests/test_shelfware.nim", "R100", "src/old.nim", "src/new.nim"]
+    check parseNameStatusZ(winOut) == @[
+      DiffEntry(status: 'A', path: "tests/test_shelfware.nim", oldPath: ""),
+      DiffEntry(status: 'R', path: "src/new.nim", oldPath: "src/old.nim")
+    ]
+
+    check parseNameStatusZ("") == newSeq[DiffEntry]()
+    check splitZOutput("\n\r\n") == newSeq[string]()
+

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.27] - 2026-12-10
+
+### Fixed
+- **Windows `FileHandleStream.readLine` `-z` Git Output Parsing (`src/gate.nim`, `tests/test_gate_advanced.nim`)**: Added `splitZOutput*` and exported `parseNameStatusZ*` to handle both POSIX NUL-delimited (`\0`) and Windows `execCmdEx`/`FileHandleStream.readLine` newline-delimited (`\n` / `\r\n`) git `-z` outputs across `collectStrandChanges` (`git diff --name-status -M -C -z`, `git ls-files --others --exclude-standard -z`) and skeleton auto-sealing (`git ls-files -z`), preventing vacuous Two-Point Diff `PASS` results on Windows.
+- **Windows Path Containment & Ownership Normalization (`src/config.nim`)**: Updated `isPathInsideRoot` and `normalizeRepoPattern` to compare canonical paths case-insensitively on `defined(windows)`, and updated `validatePathContainment` to pass native `DirSep`-normalized paths into `std/os.relativePath` prior to `normalizeRelPath(...)` so Windows drive letters and `\` separators resolve cleanly.
+
 ## [0.2.26] - 2026-12-10
 
 ### Fixed

@@ -459,10 +459,15 @@ type
     path*: string
     oldPath*: string
 
-proc parseNameStatusZ(outp: string): seq[DiffEntry] =
-  var tokens = outp.split('\0')
-  while tokens.len > 0 and tokens[^1].len == 0:
-    discard tokens.pop()
+proc splitZOutput*(outp: string): seq[string] =
+  let rawTokens = if '\0' in outp: outp.split('\0') else: outp.splitLines()
+  for tok in rawTokens:
+    let clean = tok.strip(chars = {'\r', '\n'})
+    if clean.len > 0:
+      result.add(clean)
+
+proc parseNameStatusZ*(outp: string): seq[DiffEntry] =
+  let tokens = splitZOutput(outp)
   var idx = 0
   while idx < tokens.len:
     let stTok = tokens[idx]
@@ -514,7 +519,7 @@ proc collectStrandChanges*(
 
   let (uOut, uCode) = execCmdEx("git -C " & quoteShell(strandDir) & " ls-files --others --exclude-standard -z")
   if uCode == 0 and uOut.len > 0:
-    for tok in uOut.split('\0'):
+    for tok in splitZOutput(uOut):
       let np = normalizeRelPath(tok)
       if np.len > 0:
         addUniquePath(np)
@@ -1147,7 +1152,7 @@ proc doBraidGate*(
     var allRepoFiles: seq[string] = @[]
     let (lsOut, lsCode) = execCmdEx("git -C " & quoteShell(strandDir) & " ls-files -z")
     if lsCode == 0 and lsOut.len > 0:
-      for tok in lsOut.split('\0'):
+      for tok in splitZOutput(lsOut):
         let np = normalizeRelPath(tok)
         if np.len > 0 and not isEphemeralMetadataPath(np):
           allRepoFiles.add(np)

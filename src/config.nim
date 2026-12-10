@@ -206,8 +206,10 @@ proc normalizeRepoPattern*(repoDir, rawPat: string): tuple[ok: bool, pattern: st
   if s.startsWith("/") or (when defined(windows): (s.len >= 2 and s[1] == ':') else: false):
     let canonRepo = canonicalizePath(repoDir).replace('\\', '/')
     let canonPat = canonicalizePath(s).replace('\\', '/')
-    if canonRepo.len > 0 and (canonPat == canonRepo or canonPat.startsWith(canonRepo & "/")):
-      if canonPat == canonRepo:
+    let cmpRepo = when defined(windows): canonRepo.toLowerAscii else: canonRepo
+    let cmpPat = when defined(windows): canonPat.toLowerAscii else: canonPat
+    if cmpRepo.len > 0 and (cmpPat == cmpRepo or cmpPat.startsWith(cmpRepo & "/")):
+      if cmpPat == cmpRepo:
         return (false, "", "Ownership pattern cannot be repository root itself without glob")
       s = canonPat[(canonRepo.len + 1) .. ^1]
     else:
@@ -551,8 +553,8 @@ proc patternSubset*(subPat, superPat: string): bool =
   return true
 
 proc isPathInsideRoot(canonRepo, candidateAbs: string): bool =
-  let cRepo = canonRepo.replace('\\', '/')
-  let cCand = candidateAbs.replace('\\', '/')
+  let cRepo = when defined(windows): canonRepo.replace('\\', '/').toLowerAscii else: canonRepo.replace('\\', '/')
+  let cCand = when defined(windows): candidateAbs.replace('\\', '/').toLowerAscii else: candidateAbs.replace('\\', '/')
   return cCand == cRepo or cCand.startsWith(cRepo & "/")
 
 proc validatePathContainment*(repoDir, relPath: string): tuple[ok: bool, realRel: string, isSymlink: bool, err: string] =
@@ -560,8 +562,9 @@ proc validatePathContainment*(repoDir, relPath: string): tuple[ok: bool, realRel
   if normRel.len == 0 or normRel.endsWith("/"):
     return (false, "", false, "Invalid repository-relative path: '" & relPath & "'")
 
-  let canonRepo = canonicalizePath(repoDir).replace('\\', '/')
-  if canonRepo.len == 0 or not dirExists(canonRepo):
+  let canonRepoNative = canonicalizePath(repoDir)
+  let canonRepo = canonRepoNative.replace('\\', '/')
+  if canonRepo.len == 0 or not dirExists(canonRepoNative):
     return (false, "", false, "Repository root does not exist: " & repoDir)
 
   let fullPath = repoDir / normRel
@@ -581,12 +584,14 @@ proc validatePathContainment*(repoDir, relPath: string): tuple[ok: bool, realRel
 
   if symlinkExists(fullPath):
     try:
-      let targetReal = expandFilename(fullPath).normalizedPath.replace('\\', '/')
+      let targetNative = expandFilename(fullPath).normalizedPath
+      let targetReal = targetNative.replace('\\', '/')
       if not isPathInsideRoot(canonRepo, targetReal):
         return (false, "", true, "Symlink '" & normRel & "' escapes repository root ('" & targetReal & "')")
-      if targetReal == canonRepo:
+      let sameAsRoot = when defined(windows): targetReal.toLowerAscii == canonRepo.toLowerAscii else: targetReal == canonRepo
+      if sameAsRoot:
         return (false, "", true, "Symlink '" & normRel & "' points to repository root directory")
-      let realRel = normalizeRelPath(relativePath(targetReal, canonRepo))
+      let realRel = normalizeRelPath(relativePath(targetNative, canonRepoNative))
       if realRel.len == 0:
         return (false, "", true, "Symlink '" & normRel & "' resolves outside valid relative path")
       return (true, realRel, true, "")
@@ -596,14 +601,16 @@ proc validatePathContainment*(repoDir, relPath: string): tuple[ok: bool, realRel
 
   if fileExists(fullPath) or dirExists(fullPath):
     try:
-      let parentReal = expandFilename(fullPath.parentDir()).normalizedPath.replace('\\', '/')
+      let parentNative = expandFilename(fullPath.parentDir()).normalizedPath
+      let parentReal = parentNative.replace('\\', '/')
       if not isPathInsideRoot(canonRepo, parentReal):
         return (false, "", true, "Path '" & normRel & "' resolves outside repository root")
-      let realAbs = (parentReal & "/" & extractFilename(fullPath)).normalizedPath.replace('\\', '/')
-      let realRel = normalizeRelPath(relativePath(realAbs, canonRepo))
+      let realAbsNative = (parentNative / extractFilename(fullPath)).normalizedPath
+      let realRel = normalizeRelPath(relativePath(realAbsNative, canonRepoNative))
       if realRel.len == 0:
         return (false, "", true, "Path '" & normRel & "' resolves outside valid relative path")
-      return (true, realRel, realRel != normRel, "")
+      let pathChanged = when defined(windows): realRel.toLowerAscii != normRel.toLowerAscii else: realRel != normRel
+      return (true, realRel, pathChanged, "")
     except CatchableError as e:
       return (false, "", false, "Failed to resolve path '" & normRel & "': " & e.msg)
 
