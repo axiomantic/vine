@@ -1,7 +1,7 @@
 # /Users/eek/Development/vine/src/gate.nim
 # The Two-Key Integration Gate for Braid (Zero Green Mirage).
 
-import std/[os, osproc, strutils, json, times, tables]
+import std/[os, osproc, strutils, json, times, tables, algorithm]
 import config, strand, crypto, process, notify, redis_client
 export notify
 
@@ -337,13 +337,43 @@ proc cleanTokenPunct(tok: string): string =
     s = s[0 .. ^2]
   return s
 
-proc evaluateSkeletonTestOutput*(rawOut: string, tCode: int): tuple[ok: bool, cleanOut: string, err: string] =
+proc evaluateSkeletonTestOutput*(
+  rawOut: string,
+  tCode: int,
+  markers: seq[string] = @["UNIMPLEMENTED_CONTRACT"]
+): tuple[ok: bool, cleanOut: string, err: string] =
   let cleanOut = stripAnsi(rawOut)
-  if tCode == 0:
-    return (false, cleanOut, "Red Mirage Violation: --skeleton test suite exited with code 0 (vacuous green). Contract skeletons MUST fail on UNIMPLEMENTED_CONTRACT (exit != 0).")
-  if not cleanOut.contains("UNIMPLEMENTED_CONTRACT"):
-    return (false, cleanOut, "Red Mirage Violation: --skeleton test suite exited non-zero (" & $tCode & "), but output is missing 'UNIMPLEMENTED_CONTRACT'. Skeleton tests must explicitly surface UNIMPLEMENTED_CONTRACT.")
+  var effMarkers: seq[string] = @[]
+  for m in markers:
+    let cm = m.strip()
+    if cm.len > 0 and cm notin effMarkers:
+      effMarkers.add(cm)
+  if effMarkers.len == 0:
+    effMarkers.add("UNIMPLEMENTED_CONTRACT")
 
+  if tCode == 0:
+    return (false, cleanOut, "Red Mirage Violation: --skeleton test suite exited with code 0 (vacuous green). Contract skeletons MUST fail on contract marker(s) [" & effMarkers.join(", ") & "] (exit != 0).")
+
+  var sortedMarkers = effMarkers
+  sortedMarkers.sort(proc(a, b: string): int = cmp(b.len, a.len))
+  var markerHits = 0
+  var scanIdx = 0
+  while scanIdx < cleanOut.len:
+    var matchedLen = 0
+    for m in sortedMarkers:
+      if scanIdx + m.len <= cleanOut.len and cleanOut[scanIdx ..< scanIdx + m.len] == m:
+        matchedLen = m.len
+        break
+    if matchedLen > 0:
+      inc markerHits
+      inc scanIdx, matchedLen
+    else:
+      inc scanIdx
+
+  if markerHits == 0:
+    return (false, cleanOut, "Red Mirage Violation: --skeleton test suite exited non-zero (" & $tCode & "), but output is missing contract marker(s) [" & effMarkers.join(", ") & "]. Skeleton tests must explicitly surface an unimplemented contract marker.")
+
+  var failedCaseCount = 0
   for rawLine in cleanOut.splitLines():
     let line = rawLine.strip()
     if line.len == 0: continue
@@ -357,6 +387,8 @@ proc evaluateSkeletonTestOutput*(rawOut: string, tCode: int): tuple[ok: bool, cl
       return (false, cleanOut, "Red Mirage Violation: Passing/ignored Cargo test case detected in --skeleton run: " & line)
     if line.startsWith("✓ ") or line.startsWith("✔ ") or line.startsWith("PASS ") or line.startsWith("○ skipped"):
       return (false, cleanOut, "Red Mirage Violation: Passing/skipped JS test case detected in --skeleton run: " & line)
+    if line == "ok" or line.startsWith("ok "):
+      return (false, cleanOut, "Red Mirage Violation: Passing TAP test case detected in --skeleton run: " & line)
 
     let words = line.splitWhitespace()
     for idx, w in words:
@@ -372,6 +404,15 @@ proc evaluateSkeletonTestOutput*(rawOut: string, tCode: int): tuple[ok: bool, cl
               return (false, cleanOut, "Red Mirage Violation: Non-zero " & nextTok & " test count (" & $count & ") detected in --skeleton run: " & line)
           except ValueError:
             discard
+
+    if line.startsWith("[FAILED]") or line.contains(" [FAILED] ") or
+       line.startsWith("--- FAIL:") or line.contains(" --- FAIL:") or
+       line == "not ok" or line.startsWith("not ok ") or
+       line.startsWith("FAIL:") or line.contains(" FAIL:"):
+      inc failedCaseCount
+
+  if failedCaseCount > 0 and markerHits < failedCaseCount:
+    return (false, cleanOut, "Red Mirage Violation: " & $failedCaseCount & " failed test case(s) detected in --skeleton run, but only " & $markerHits & " contract marker hit(s) [" & effMarkers.join(", ") & "] found.")
 
   return (true, cleanOut, "")
 
@@ -638,22 +679,100 @@ proc doBraidGate*(
       recordGateFailure(strandTaskId, priorState, changes.err)
     return (res, ExitGateOwnershipViolation)
 
-  # Normalize effective owned_paths and sealed_paths
+  # Normalize authoritative owned_paths and sealed_paths
   let manifestOwned = parseJsonStringList(manifest, "owned_paths")
-  let rawOwnedInputs = if ownPathsParam.len > 0: ownPathsParam
-                       elif manifestOwned.len > 0: manifestOwned
-                       elif strandTaskId.len > 0 and cfg.ownership.hasKey(strandTaskId.toLowerAscii): cfg.ownership[strandTaskId.toLowerAscii]
-                       else: @[]
-  let ownParsed = parsePatternList(strandDir, rawOwnedInputs)
-  if not ownParsed.ok:
-    res["status"] = %"ownership_violation"
-    res["clean"] = %false
-    res["ownership_gate"] = %"FAIL"
-    res["ownership_error"] = %("Invalid ownership pattern: " & ownParsed.err)
-    if strandTaskId.len > 0:
-      recordGateFailure(strandTaskId, priorState, res["ownership_error"].getStr())
-    return (res, ExitGateOwnershipViolation)
-  let effectiveOwnedPaths = ownParsed.patterns
+  let registeredOwned = if manifestOwned.len > 0: manifestOwned
+                        elif strandTaskId.len > 0 and cfg.ownership.hasKey(strandTaskId.toLowerAscii): cfg.ownership[strandTaskId.toLowerAscii]
+                        else: @[]
+  var effectiveOwnedPaths: seq[string] = @[]
+  if registeredOwned.len > 0:
+    let regParsed = parsePatternList(strandDir, registeredOwned)
+    if not regParsed.ok:
+      res["status"] = %"ownership_violation"
+      res["clean"] = %false
+      res["ownership_gate"] = %"FAIL"
+      res["ownership_error"] = %("Invalid registered ownership pattern: " & regParsed.err)
+      if strandTaskId.len > 0:
+        recordGateFailure(strandTaskId, priorState, res["ownership_error"].getStr())
+      return (res, ExitGateOwnershipViolation)
+    effectiveOwnedPaths = regParsed.patterns
+    if ownPathsParam.len > 0:
+      let reqParsed = parsePatternList(strandDir, ownPathsParam)
+      if not reqParsed.ok:
+        res["status"] = %"ownership_violation"
+        res["clean"] = %false
+        res["ownership_gate"] = %"FAIL"
+        res["ownership_error"] = %("Invalid ownership pattern: " & reqParsed.err)
+        if strandTaskId.len > 0:
+          recordGateFailure(strandTaskId, priorState, res["ownership_error"].getStr())
+        return (res, ExitGateOwnershipViolation)
+      for reqPat in reqParsed.patterns:
+        var covered = false
+        for regPat in regParsed.patterns:
+          if reqPat == regPat or patternSubset(reqPat, regPat):
+            covered = true
+            break
+        if not covered:
+          res["status"] = %"ownership_violation"
+          res["clean"] = %false
+          res["ownership_gate"] = %"FAIL"
+          res["ownership_error"] = %("Ownership Bypass Violation: Requested --own pattern '" & reqPat & "' is not covered by pre-registered ownership [" & regParsed.patterns.join(", ") & "].")
+          if strandTaskId.len > 0:
+            recordGateFailure(strandTaskId, priorState, res["ownership_error"].getStr())
+          return (res, ExitGateOwnershipViolation)
+  elif ownPathsParam.len > 0:
+    let reqParsed = parsePatternList(strandDir, ownPathsParam)
+    if not reqParsed.ok:
+      res["status"] = %"ownership_violation"
+      res["clean"] = %false
+      res["ownership_gate"] = %"FAIL"
+      res["ownership_error"] = %("Invalid ownership pattern: " & reqParsed.err)
+      if strandTaskId.len > 0:
+        recordGateFailure(strandTaskId, priorState, res["ownership_error"].getStr())
+      return (res, ExitGateOwnershipViolation)
+    effectiveOwnedPaths = reqParsed.patterns
+
+    let canonicalRepoDir = if manifest != nil and manifest.hasKey("canonical_repo"): manifest["canonical_repo"].getStr("")
+                           else:
+                             let (cdOut, cdCode) = execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse --git-common-dir")
+                             if cdCode == 0 and cdOut.strip().len > 0:
+                               let rawC = cdOut.strip()
+                               let absC = if isAbsolute(rawC): rawC.normalizedPath else: (strandDir / rawC).normalizedPath
+                               if absC.splitPath.tail == ".git": absC.parentDir() else: ""
+                             else: ""
+    let redisList = listStrandsRedis("", projectName)
+    if redisList != nil and redisList.kind == JObject:
+      if redisList.hasKey("error"):
+        res["status"] = %"ownership_violation"
+        res["clean"] = %false
+        res["ownership_gate"] = %"FAIL"
+        res["ownership_error"] = %("Ownership Check Failed: Cannot verify sibling strands in Redis: " & redisList["error"].getStr())
+        if strandTaskId.len > 0:
+          recordGateFailure(strandTaskId, priorState, res["ownership_error"].getStr())
+        return (res, ExitGateOwnershipViolation)
+      if redisList.hasKey("strands") and redisList["strands"].kind == JArray:
+        for s in redisList["strands"]:
+          let sid = s.getOrDefault("id").getStr(s.getOrDefault("task_id").getStr("")).toLowerAscii
+          if sid.len == 0 or (strandTaskId.len > 0 and sid == strandTaskId.toLowerAscii): continue
+          let sst = s.getOrDefault("state").getStr(s.getOrDefault("status").getStr("")).toUpperAscii
+          if sst in ["WOVEN", "MERGED", "WEAVED", "CLOSED", "ABANDONED"]: continue
+          let sibCanon = s.getOrDefault("canonical_repo").getStr("")
+          let sameRepo = if sibCanon.len > 0 and canonicalRepoDir.len > 0: canonicalizePath(sibCanon) == canonicalizePath(canonicalRepoDir)
+                         else: s.getOrDefault("project").getStr("").toLowerAscii == projectName.toLowerAscii
+          if not sameRepo: continue
+          let sibParent = s.getOrDefault("parent_branch").getStr(s.getOrDefault("base_branch").getStr("main"))
+          if sibParent != effectiveEpic: continue
+          let sibOwned = parseJsonStringList(s, "owned_paths")
+          for p1 in effectiveOwnedPaths:
+            for p2 in sibOwned:
+              if patternsOverlap(p1, p2):
+                res["status"] = %"ownership_violation"
+                res["clean"] = %false
+                res["ownership_gate"] = %"FAIL"
+                res["ownership_error"] = %("Ownership Conflict Violation: Ad-hoc --own '" & p1 & "' overlaps active sibling strand '" & sid & "' ('" & p2 & "') on '" & effectiveEpic & "'.")
+                if strandTaskId.len > 0:
+                  recordGateFailure(strandTaskId, priorState, res["ownership_error"].getStr())
+                return (res, ExitGateOwnershipViolation)
 
   let manifestSealed = parseJsonStringList(manifest, "sealed_paths")
   let explicitSealParsed = parsePatternList(strandDir, sealPathsParam & manifestSealed & cfg.sealedPaths)
@@ -925,6 +1044,8 @@ proc doBraidGate*(
                 else: detectTestCommand(strandDir)
 
   if isSkeleton:
+    let effContractMarkers = cfg.effectiveContractMarkers()
+    res["contract_primitives"] = %effContractMarkers
     # --- TWO-PHASE RED-BEFORE-GREEN (Phase 1 Build/Compile + Phase 2 Red Stub Verification) ---
     if effectiveBuildCmd.len > 0:
       res["build_command"] = %effectiveBuildCmd
@@ -1004,7 +1125,7 @@ proc doBraidGate*(
         discard updateGateRedis(strandTaskId, "GATE_TIMEOUT", extraJson = $extraObj)
       return (res, EXIT_GATE_TIMEOUT)
 
-    let skelEval = evaluateSkeletonTestOutput(tOut, tCode)
+    let skelEval = evaluateSkeletonTestOutput(tOut, tCode, effContractMarkers)
     testOutput = skelEval.cleanOut
     if not skelEval.ok:
       let errMsg = skelEval.err & (if skelEval.cleanOut.strip().len > 0: "\n--- Test Output ---\n" & skelEval.cleanOut.strip() else: "")
@@ -1019,9 +1140,9 @@ proc doBraidGate*(
       return (res, ExitGateRedMirage)
 
     res["skeleton_phase2"] = %"PASS (RED_VERIFIED)"
-    res["key2_semantic"] = %"PASS (skeleton: Phase 1 compile green + Phase 2 UNIMPLEMENTED_CONTRACT red)"
+    res["key2_semantic"] = %"PASS (skeleton: Phase 1 compile green + Phase 2 contract red)"
 
-    # Automatically compute SHA-256 of sealed paths & added/modified skeleton contract/test files and save to Redis epic seal
+    # Automatically compute SHA-256 of sealed paths (if explicitly configured) OR added/modified skeleton files
     var sealedFileTargets: seq[string] = @[]
     var allRepoFiles: seq[string] = @[]
     let (lsOut, lsCode) = execCmdEx("git -C " & quoteShell(strandDir) & " ls-files -z")
@@ -1034,15 +1155,27 @@ proc doBraidGate*(
       if not isEphemeralMetadataPath(p) and p notin allRepoFiles:
         allRepoFiles.add(p)
 
-    for pat in effectiveSealedPaths:
-      for candidate in allRepoFiles:
-        if matchPathPattern(pat, candidate) and candidate notin sealedFileTargets:
-          sealedFileTargets.add(candidate)
-
-    for entry in changes.committedEntries:
-      if entry.status != 'D' and not isChangelogRelPath(entry.path) and not isEphemeralMetadataPath(entry.path):
-        if entry.path notin sealedFileTargets:
-          sealedFileTargets.add(entry.path)
+    if effectiveSealedPaths.len > 0:
+      for pat in effectiveSealedPaths:
+        for candidate in allRepoFiles:
+          if matchPathPattern(pat, candidate) and fileExists(strandDir / candidate) and candidate notin sealedFileTargets:
+            sealedFileTargets.add(candidate)
+      if sealedFileTargets.len == 0:
+        let errMsg = "Red Mirage Violation: --seal / [contracts].sealed_paths [" & effectiveSealedPaths.join(", ") & "] matched zero existing files in strand."
+        res["status"] = %"red_mirage"
+        res["clean"] = %false
+        res["skeleton_phase2"] = %"FAIL"
+        res["key2_semantic"] = %"FAIL (No sealed contract files matched)"
+        res["compiler_output"] = %errMsg
+        res["red_mirage_error"] = %errMsg
+        if strandTaskId.len > 0:
+          recordGateFailure(strandTaskId, priorState, errMsg)
+        return (res, ExitGateRedMirage)
+    else:
+      for entry in changes.committedEntries:
+        if entry.status != 'D' and not isChangelogRelPath(entry.path) and not isEphemeralMetadataPath(entry.path):
+          if entry.path notin sealedFileTargets:
+            sealedFileTargets.add(entry.path)
 
     var hashesObj = newJObject()
     var finalSealedPaths = effectiveSealedPaths
@@ -1170,7 +1303,7 @@ proc doBraidGate*(
       extraObj["custom_test_used"] = %"true"
     if effectiveBuildCmd.len > 0:
       extraObj["build_command"] = %effectiveBuildCmd
-    if effectiveOwnedPaths.len > 0:
+    if registeredOwned.len == 0 and effectiveOwnedPaths.len > 0:
       extraObj["owned_paths"] = %($(%effectiveOwnedPaths))
     if effectiveSealedPaths.len > 0:
       extraObj["sealed_paths"] = %($(%effectiveSealedPaths))

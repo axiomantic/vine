@@ -49,16 +49,18 @@ proc doBraidWeave*(
                  let (outp, code) = execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse --abbrev-ref HEAD")
                  if code == 0: outp.strip() else: "HEAD"
 
+  let cfg = loadVineConfig(startDir = strandDir)
   let effectiveBase = if baseRefParam.len > 0: baseRefParam
                       elif manifest != nil and manifest.hasKey("parent_branch") and manifest["parent_branch"].getStr().len > 0: manifest["parent_branch"].getStr()
                       elif manifest != nil and manifest.hasKey("base_branch") and manifest["base_branch"].getStr().len > 0: manifest["base_branch"].getStr()
                       else:
                         let (pbOut, pbCode) = execCmdEx("git -C " & quoteShell(strandDir) & " config vine.parentBranch")
-                        if pbCode == 0 and pbOut.strip().len > 0: pbOut.strip() else: "main"
+                        if pbCode == 0 and pbOut.strip().len > 0: pbOut.strip()
+                        elif cfg.primaryBranch.len > 0: cfg.primaryBranch
+                        else: "main"
 
   let baseBranch = effectiveBase
   let projectName = resolveProjectName(strandDir, manifest)
-  let cfg = loadVineConfig(startDir = strandDir)
 
   let devBase = getProjectsBaseDir()
   let canonicalRepo = if manifest != nil and manifest.hasKey("canonical_repo") and dirExists(manifest["canonical_repo"].getStr()):
@@ -84,7 +86,7 @@ proc doBraidWeave*(
     errObj["message"] = %("Canonical repository not found for project: " & projectName)
     return (errObj, 1)
 
-  let isEpicToMain = (baseBranch in ["main", "master"] and branch.startsWith("epic/"))
+  let isEpicToMain = ((baseBranch in ["main", "master"] or (cfg.primaryBranch.len > 0 and baseBranch == cfg.primaryBranch)) and branch.startsWith("epic/"))
   let isSkelManifest = manifest != nil and (
     manifest.getOrDefault("is_skeleton").getStr("") == "true" or
     manifest.getOrDefault("is_skeleton").getBool(false)
@@ -119,7 +121,7 @@ proc doBraidWeave*(
         errObj["unwoven_children"] = %unwovenChildren
         return (errObj, ExitGateEpicIntegration)
 
-    # 2. Key 1 merge-tree check against main/master
+    # 2. Key 1 merge-tree check against primary/base branch
     let (mtOut, mtCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " merge-tree --write-tree " & quoteShell(baseBranch) & " " & quoteShell(branch))
     if mtCode != 0:
       var errObj = newJObject()
@@ -129,17 +131,7 @@ proc doBraidWeave*(
     let epicTreeSha = mtOut.strip().splitLines()[0]
 
     if not force:
-      # 3. Forbid UNIMPLEMENTED_CONTRACT in net diff against trunk (excluding markdown docs)
-      let (edOut, edCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " diff -U0 " & quoteShell(baseBranch) & "..." & quoteShell(branch) & " -- . ':(exclude)*.md'")
-      if edCode == 0:
-        for line in edOut.splitLines():
-          if line.startsWith("+") and not line.startsWith("+++") and line.contains("UNIMPLEMENTED_CONTRACT"):
-            var errObj = newJObject()
-            errObj["status"] = %"epic_integration_failed"
-            errObj["message"] = %("Epic Integration Gate failed: UNIMPLEMENTED_CONTRACT stub remains in epic '" & branch & "' diff against '" & baseBranch & "'.")
-            return (errObj, ExitGateEpicIntegration)
-
-      # 4. Run full repository detectTestCommand in an isolated temporary worktree (ignoring scoped overrides)
+      # 3. Materialize merged tree in isolated temporary worktree & load evalDir config
       let evalParent = getTempDir() / ("vine_epic_eval_" & $getCurrentProcessId() & "_" & $getTime().toUnix())
       let evalDir = evalParent / projectName
       createDir(evalParent)
@@ -164,7 +156,9 @@ proc doBraidWeave*(
         errObj["message"] = %("Epic Integration Gate failed: could not create evaluation worktree: " & wtOut.strip())
         return (errObj, ExitGateEpicIntegration)
 
-      for vdir in cfg.vendorDirs:
+      let evalCfg = loadVineConfig(startDir = evalDir)
+      let effVendorDirs = if evalCfg.vendorDirs.len > 0: evalCfg.vendorDirs else: cfg.vendorDirs
+      for vdir in effVendorDirs:
         let srcV = canonicalRepo / vdir
         let dstV = evalDir / vdir
         if dirExists(srcV) and not dirExists(dstV):
@@ -178,25 +172,49 @@ proc doBraidWeave*(
             try: copyDir(srcV, dstV)
             except CatchableError: discard
 
-      let detectedCmd = detectTestCommand(evalDir)
-      let fullTestCmd = if detectedCmd.len > 0: detectedCmd else: cfg.testCommand
+      # 4. Forbid any configured contract marker in net diff against trunk (excluding markdown docs and vine.toml config declarations)
+      let evalMarkers = evalCfg.effectiveContractMarkers()
+      let (edOut, edCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " diff -U0 " & quoteShell(baseBranch) & "..." & quoteShell(branch) & " -- . ':(exclude)*.md' ':(exclude)vine.toml' ':(exclude).vine.toml'")
+      if edCode == 0:
+        for line in edOut.splitLines():
+          if line.startsWith("+") and not line.startsWith("+++"):
+            for marker in evalMarkers:
+              if line.contains(marker):
+                var errObj = newJObject()
+                errObj["status"] = %"epic_integration_failed"
+                errObj["contract_primitives"] = %evalMarkers
+                errObj["message"] = %("Epic Integration Gate failed: contract stub marker '" & marker & "' remains in epic '" & branch & "' diff against '" & baseBranch & "'.")
+                return (errObj, ExitGateEpicIntegration)
+
+      # 5. Execute full test command (evalDir config precedes canonical config precedes detectTestCommand; scoped CLI overrides ignored)
+      let fullTestCmd = if evalCfg.testCommand.len > 0: evalCfg.testCommand
+                        elif cfg.testCommand.len > 0: cfg.testCommand
+                        else: detectTestCommand(evalDir)
       if fullTestCmd.len == 0:
         var errObj = newJObject()
         errObj["status"] = %"epic_integration_failed"
         errObj["message"] = %("Epic Integration Gate failed: no full repository test runner detected for '" & branch & "' (scoped --allow-no-tests / --test-command overrides are ignored when weaving epic -> " & baseBranch & ").")
         return (errObj, ExitGateEpicIntegration)
 
-      let evalTimeout = if cfg.gateTimeout > 0.0: cfg.gateTimeout else: 180.0
+      let evalTimeout = if evalCfg.gateTimeout > 0.0: evalCfg.gateTimeout
+                        elif cfg.gateTimeout > 0.0: cfg.gateTimeout
+                        else: 180.0
       let (tOut, tCode, timedOut, _) = try:
         execCmdExWithTimeout(fullTestCmd, timeoutSec = evalTimeout, workingDir = evalDir)
       except CatchableError as e:
         (e.msg, 1, false, 0.0)
-      if timedOut or tCode != 0 or tOut.contains("UNIMPLEMENTED_CONTRACT"):
+      var foundTestMarker = ""
+      for marker in evalMarkers:
+        if tOut.contains(marker):
+          foundTestMarker = marker
+          break
+      if timedOut or tCode != 0 or foundTestMarker.len > 0:
         var errObj = newJObject()
         errObj["status"] = %"epic_integration_failed"
         errObj["test_command"] = %fullTestCmd
+        errObj["contract_primitives"] = %evalMarkers
         errObj["compiler_output"] = %tOut.strip()
-        errObj["message"] = %("Epic Integration Gate failed (exit " & $tCode & (if timedOut: ", timeout" else: "") & ") running full repository test suite '" & fullTestCmd & "':\n" & tOut.strip())
+        errObj["message"] = %("Epic Integration Gate failed (exit " & $tCode & (if timedOut: ", timeout" else: "") & (if foundTestMarker.len > 0: ", contract marker '" & foundTestMarker & "' found" else: "") & ") running full repository test suite '" & fullTestCmd & "':\n" & tOut.strip())
         return (errObj, ExitGateEpicIntegration)
   else:
     # Step 1: Run Gate check if not already verified green

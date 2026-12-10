@@ -131,8 +131,8 @@ test_command = "nim r --hints:off tests/test_app.nim"
 [contracts]
 build_command = "nim c --hints:off src/app.nim" # inline comment outside quotes
 contract_primitives = [
-  "src/contracts.nim", # first contract
-  "src/types/*.nim",
+  "UNIMPLEMENTED_CONTRACT", # default marker
+  "CUSTOM_CONTRACT_STUB",
 ]
 sealed_paths = [
   "src/contracts.nim",
@@ -151,7 +151,8 @@ worker-sse = "src/sse/*.nim, tests/sse_*.nim"
       check cfg.primaryBranch == "main"
       check cfg.testCommand == "nim r --hints:off tests/test_app.nim"
       check cfg.buildCommand == "nim c --hints:off src/app.nim"
-      check cfg.contractPrimitives == @["src/contracts.nim", "src/types/*.nim"]
+      check cfg.contractPrimitives == @["UNIMPLEMENTED_CONTRACT", "CUSTOM_CONTRACT_STUB"]
+      check cfg.effectiveContractMarkers() == @["UNIMPLEMENTED_CONTRACT", "CUSTOM_CONTRACT_STUB"]
       check cfg.sealedPaths == @["src/contracts.nim", "tests/contract_*.nim"]
       check cfg.ownership.hasKey("worker-auth")
       check cfg.ownership["worker-auth"] == @["src/auth/**", "tests/auth_*.nim"]
@@ -162,12 +163,12 @@ worker-sse = "src/sse/*.nim, tests/sse_*.nim"
       check showRes.code == 0
       let showJson = parseJson(showRes.outStr)
       check showJson["build_command"].getStr() == "nim c --hints:off src/app.nim"
-      check showJson["contract_primitives"] == % @["src/contracts.nim", "src/types/*.nim"]
+      check showJson["contract_primitives"] == % @["UNIMPLEMENTED_CONTRACT", "CUSTOM_CONTRACT_STUB"]
       check showJson["sealed_paths"] == % @["src/contracts.nim", "tests/contract_*.nim"]
       check showJson["ownership"]["worker-auth"] == % @["src/auth/**", "tests/auth_*.nim"]
       check showJson["ownership"]["worker-sse"] == % @["src/sse/*.nim", "tests/sse_*.nim"]
 
-      # Segment boundary and glob overlap safety
+      # Segment boundary, glob overlap, and patternSubset inclusion safety
       check matchPathPattern("src/sse/", "src/sse/stream.nim") == true
       check matchPathPattern("src/sse/", "src/sse_impl/stream.nim") == false
       check matchPathPattern("src/sse/*", "src/sse/nested/stream.nim") == false
@@ -176,6 +177,11 @@ worker-sse = "src/sse/*.nim, tests/sse_*.nim"
       check patternsOverlap("src/auth/**", "src/auth/login.nim") == true
       check patternsOverlap("tests/contract_*.nim", "tests/contract_auth.nim") == true
       check patternsOverlap("tests/contract_*.nim", "tests/unit_auth.nim") == false
+      check patternSubset("src/auth/login.nim", "src/auth/**") == true
+      check patternSubset("src/auth/*.nim", "src/auth/*") == true
+      check patternSubset("src/auth/**", "src/auth/*") == false
+      check patternSubset("src/b/**", "src/a/**") == false
+      check patternSubset("src/sse_impl/*", "src/sse/") == false
 
       # Path containment rejects traversal and external symlinks
       writeFile(repo / "src_file.nim", "let x = 1\n")
@@ -204,12 +210,27 @@ worker-sse = "src/sse/*.nim, tests/sse_*.nim"
       check rPassed.ok == false
       let rSkipped = evaluateSkeletonTestOutput("[SKIPPED] deferred case\n[FAILED] UNIMPLEMENTED_CONTRACT", 1)
       check rSkipped.ok == false
+      let rTapOk = evaluateSkeletonTestOutput("ok 1 - helper passes\nnot ok 2 - UNIMPLEMENTED_CONTRACT", 1)
+      check rTapOk.ok == false
+      let rMultiPartial = evaluateSkeletonTestOutput("[FAILED] UNIMPLEMENTED_CONTRACT\n[FAILED] unrelated nil deref", 1)
+      check rMultiPartial.ok == false
+      let rCustomMarker = evaluateSkeletonTestOutput("[FAILED] CUSTOM_CONTRACT_STUB: verify", 1, @["UNIMPLEMENTED_CONTRACT", "CUSTOM_CONTRACT_STUB"])
+      check rCustomMarker.ok == true
+      let rMultiCovered = evaluateSkeletonTestOutput("[FAILED] UNIMPLEMENTED_CONTRACT\n[FAILED] CUSTOM_CONTRACT_STUB", 1, @["UNIMPLEMENTED_CONTRACT", "CUSTOM_CONTRACT_STUB"])
+      check rMultiCovered.ok == true
       let rValid = evaluateSkeletonTestOutput("[FAILED] UNIMPLEMENTED_CONTRACT: verifyToken", 1)
       check rValid.ok == true
 
       # Full repo Two-Phase --skeleton tests via vine gate --skeleton
       let repo = createRepo("skel-repo")
+      commitFile(repo, "vine.toml", """
+primary_branch = "main"
+
+[contracts]
+contract_primitives = ["UNIMPLEMENTED_CONTRACT", "CUSTOM_CONTRACT_STUB"]
+""", "configure custom contract primitives")
       commitFile(repo, "src/contract_api.nim", "proc verifyToken*(t: string): bool\n", "base placeholder")
+      commitFile(repo, "src/producer_impl.nim", "proc buildImpl*(): string = \"init\"\n", "base producer placeholder")
       commitFile(repo, "tests/contract_test.nim", "discard\n", "base test placeholder")
 
       # Case A: Phase 1 compile error -> ExitGateRedMirage (12) even if test prints UNIMPLEMENTED_CONTRACT
@@ -299,14 +320,52 @@ suite "contract":
       check gOutD["status"].getStr() == "red_mirage"
       check gOutD["skeleton_phase2"].getStr() == "FAIL"
 
-      # Case E: Clean Two-Phase Red-Before-Green passes (exit 0) and seals contract/test hashes in Redis
+      # Case E: Multi-case partial failure (1 UNIMPLEMENTED_CONTRACT + 1 non-contract AssertionDefect) -> ExitGateRedMirage (12)
       commitFile(dirCompile, "tests/contract_test.nim", """
 import std/unittest
 import contract_api
 suite "contract":
   test "verifyToken red contract":
     check verifyToken("abc") == true
-""", "pure red unittest")
+  test "unrelated assertion failure":
+    check 1 == 2
+""", "multi-case partial marker failure")
+      let (gOutMulti, gCodeMulti) = doBraidGate(
+        strandDirParam = dirCompile,
+        baseRefParam = "epic/skel-a",
+        isSkeleton = true,
+        buildCmdParam = "nim c --hints:off -p:src src/contract_api.nim",
+        testCmdParam = "nim r --hints:off -p:src tests/contract_test.nim"
+      )
+      check gCodeMulti == ExitGateRedMirage
+      check gOutMulti["status"].getStr() == "red_mirage"
+      check gOutMulti["skeleton_phase2"].getStr() == "FAIL"
+
+      # Case F: Custom contract_primitive + non-matching --seal rejection + split-contract --seal preservation
+      commitFile(dirCompile, "src/producer_impl.nim", "proc buildImpl*(): string =\n  raise newException(ValueError, \"CUSTOM_CONTRACT_STUB\")\n", "unsealed producer stub")
+      commitFile(dirCompile, "tests/contract_test.nim", """
+import std/unittest
+import contract_api, producer_impl
+suite "contract":
+  test "verifyToken red contract":
+    check verifyToken("abc") == true
+  test "producer stub contract":
+    check buildImpl() == "ok"
+""", "red unittest covering both markers")
+
+      # Unmatched --seal pattern fails ExitGateRedMirage (12)
+      let (gOutNoMatch, gCodeNoMatch) = doBraidGate(
+        strandDirParam = dirCompile,
+        baseRefParam = "epic/skel-a",
+        isSkeleton = true,
+        sealPathsParam = @["src/nonexistent_contract/**"],
+        buildCmdParam = "nim c --hints:off -p:src src/contract_api.nim",
+        testCmdParam = "nim r --hints:off -p:src tests/contract_test.nim"
+      )
+      check gCodeNoMatch == ExitGateRedMirage
+      check gOutNoMatch["status"].getStr() == "red_mirage"
+
+      # Valid split-contract skeleton: seals ONLY explicit --seal targets, NOT unsealed src/producer_impl.nim
       let (gOutE, gCodeE) = doBraidGate(
         strandDirParam = dirCompile,
         baseRefParam = "epic/skel-a",
@@ -318,13 +377,54 @@ suite "contract":
       check gCodeE == 0
       check gOutE["status"].getStr() == "green"
       check gOutE["is_skeleton"].getBool() == true
+      check gOutE["contract_primitives"] == % @["UNIMPLEMENTED_CONTRACT", "CUSTOM_CONTRACT_STUB"]
 
       let sealRes = getEpicSealRedis("skel-repo", "epic/skel-a")
       check sealRes.kind == JObject
       check sealRes["status"].getStr() == "OK"
-      check sealRes["sealed_paths"].len == 2
+      check sealRes["sealed_paths"] == % @["src/contract_api.nim", "tests/contract_test.nim"]
+      check not sealRes["sealed_hashes"].hasKey("src/producer_impl.nim")
       check sealRes["sealed_hashes"]["src/contract_api.nim"].getStr() == sha256(readFile(dirCompile / "src/contract_api.nim"))
       check sealRes["sealed_hashes"]["tests/contract_test.nim"].getStr() == sha256(readFile(dirCompile / "tests/contract_test.nim"))
+
+      # Advance epic/skel-a with skeleton commit and verify subsequent Producer child can edit unsealed src/producer_impl.nim
+      discard gitOk(repo, "fetch " & quoteShell(dirCompile) & " " & quoteShell("strand/" & tidCompile & ":epic/skel-a"))
+      let tidProd = nextId("prod-impl")
+      let (mProd, cProd) = doStrandNew(
+        tidProd, repoDirParam = repo,
+        parentBranch = "epic/skel-a",
+        ownPaths = @["src/producer_impl.nim"]
+      )
+      check cProd == 0
+      let dirProd = mProd["strand_path"].getStr()
+      commitFile(dirProd, "src/producer_impl.nim", "proc buildImpl*(): string = \"implemented\"\n", "implement unsealed producer")
+      let (gProd, codeProd) = doBraidGate(
+        strandDirParam = dirProd,
+        baseRefParam = "epic/skel-a",
+        allowNoChangelog = true,
+        testCmdParam = "nim check --hints:off -p:src src/producer_impl.nim"
+      )
+      check codeProd == 0
+      check gProd["status"].getStr() == "green"
+
+      # Concurrent child mutating sealed src/contract_api.nim STILL fails with ExitGateContractTampered (8)
+      let tidBadContract = nextId("bad-contract")
+      let (mBadC, cBadC) = doStrandNew(
+        tidBadContract, repoDirParam = repo,
+        parentBranch = "epic/skel-a",
+        ownPaths = @["src/contract_api.nim"]
+      )
+      check cBadC == 0
+      let dirBadC = mBadC["strand_path"].getStr()
+      commitFile(dirBadC, "src/contract_api.nim", "proc verifyToken*(t: string): bool = false\n", "tamper sealed contract")
+      let (gBadC, codeBadC) = doBraidGate(
+        strandDirParam = dirBadC,
+        baseRefParam = "epic/skel-a",
+        allowNoChangelog = true,
+        testCmdParam = "nim check --hints:off -p:src src/contract_api.nim"
+      )
+      check codeBadC == ExitGateContractTampered
+      check gBadC["status"].getStr() == "contract_tampered"
 
   test "--own disjointness enforcement at vine new and gate exit 9, segment boundary safety, changelog exemption, and symlink containment":
     sandbox:
@@ -421,6 +521,7 @@ fromcfg = ["src/cfg/**", "tests/cfg_*.nim"]
         check gCodeSym == ExitGateOwnershipViolation
         check gOutSym["status"].getStr() == "ownership_violation"
         check gOutSym["ownership_gate"].getStr() == "FAIL"
+        discard gitOk(dirA, "reset --hard HEAD~1")
 
       # 7. vine.toml [ownership] table key enforcement without explicit --own
       let (_, cCfg) = doStrandNew("fromcfg", repoDirParam = repo, parentBranch = "epic/own")
@@ -435,6 +536,54 @@ fromcfg = ["src/cfg/**", "tests/cfg_*.nim"]
       check gCodeCfg == ExitGateOwnershipViolation
       check gOutCfg["status"].getStr() == "ownership_violation"
       check gOutCfg["ownership_gate"].getStr() == "FAIL"
+
+      # 8. Anti-bypass: worker registered with --own "src/auth/*" CANNOT widen ownership via gate/submit ownPathsParam
+      let (gBypass, codeBypass) = doBraidGate(
+        strandDirParam = dirA, baseRefParam = "epic/own",
+        allowNoChangelog = true,
+        ownPathsParam = @["src/other/**"],
+        testCmdParam = "nim check --hints:off src/auth/mod.nim"
+      )
+      check codeBypass == ExitGateOwnershipViolation
+      check gBypass["status"].getStr() == "ownership_violation"
+      check gBypass["ownership_gate"].getStr() == "FAIL"
+
+      let (subBypass, codeSubBypass) = doStrandSubmit(
+        strandDirParam = dirA,
+        authorParam = "vine-siderite-test",
+        allowNoChangelog = true,
+        ownPathsParam = @["src/*"],
+        testCmdParam = "nim check --hints:off src/auth/mod.nim"
+      )
+      check codeSubBypass == ExitGateOwnershipViolation
+      check subBypass["status"].getStr() == "ownership_violation"
+      check parseJsonStringList(getStrandRedis(tidA), "owned_paths") == @["src/auth/*"]
+
+      # Narrowing subset ownPathsParam IS permitted while keeping pre-registered owned_paths in Redis
+      let (gSub, codeSubOk) = doBraidGate(
+        strandDirParam = dirA, baseRefParam = "epic/own",
+        ownPathsParam = @["src/auth/mod.nim"],
+        testCmdParam = "nim check --hints:off src/auth/mod.nim"
+      )
+      check codeSubOk == 0
+      check gSub["status"].getStr() == "green"
+      check gSub["owned_paths"] == % @["src/auth/*"]
+
+      # 9. Unregistered strand passing ad-hoc --own on gate overlapping active sibling fails ExitGateOwnershipViolation (9)
+      let tidUnreg = nextId("unreg")
+      let (mUnreg, cUnreg) = doStrandNew(tidUnreg, repoDirParam = repo, parentBranch = "epic/own")
+      check cUnreg == 0
+      let dirUnreg = mUnreg["strand_path"].getStr()
+      commitFile(dirUnreg, "src/auth/mod.nim", "proc authOk*(): bool = false\n", "unregistered edit overlapping tidA")
+      let (gOverlapAdhoc, codeOverlapAdhoc) = doBraidGate(
+        strandDirParam = dirUnreg, baseRefParam = "epic/own",
+        allowNoChangelog = true,
+        ownPathsParam = @["src/auth/mod.nim"],
+        testCmdParam = "nim check --hints:off src/auth/mod.nim"
+      )
+      check codeOverlapAdhoc == ExitGateOwnershipViolation
+      check gOverlapAdhoc["status"].getStr() == "ownership_violation"
+      check gOverlapAdhoc["ownership_gate"].getStr() == "FAIL"
 
   test "--seal detects child tampering (exit 8) and parent epic amendment staleness (exit 10 -> clears after vine sync)":
     sandbox:
@@ -711,6 +860,93 @@ suite "app":
       check gitOk(repo, "rev-parse main") == gitOk(repo, "rev-parse epic/greet-feature")
       let epicSealCleared = getEpicSealRedis("epic-repo", "epic/greet-feature")
       check epicSealCleared["needs_full_gate"].getStr() == "0"
+
+  test "Epic-to-trunk honors custom primary_branch = trunk, evalDir vine.toml [verification].test_command, and custom contract_primitives":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+      let repo = testTmpDir / "repos" / "trunk-repo"
+      trackedProjects.add("trunk-repo")
+      createDir(repo)
+      discard gitOk(repo, "init -b trunk")
+      discard gitOk(repo, "config user.email 'vine-test@example.com'")
+      discard gitOk(repo, "config user.name 'Vine Test'")
+      writeFile(repo / "README.md", "# Trunk Repo\n")
+      writeFile(repo / "CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n\n")
+      # Heuristic marker pyproject.toml exists, but vine.toml [verification].test_command MUST take precedence!
+      writeFile(repo / "pyproject.toml", "[project]\nname = \"trunk-repo\"\n")
+      writeFile(repo / "vine.toml", """
+primary_branch = "trunk"
+""")
+      createDir(repo / "src")
+      createDir(repo / "tests")
+      writeFile(repo / "src" / "feature.nim", "proc featureVal*(): string = \"init\"\n")
+      writeFile(repo / "tests" / "custom_suite.nim", """
+import std/unittest
+import feature
+suite "custom":
+  test "feature":
+    check featureVal() == "ready"
+""")
+      discard gitOk(repo, "add -A")
+      discard gitOk(repo, "commit -m 'init trunk'")
+
+      let tidTrunk = nextId("trunk-child")
+      let (mTrunk, cTrunk) = doStrandNew(
+        tidTrunk, repoDirParam = repo,
+        parentBranch = "epic/trunk-feature",
+        ownPaths = @["src/feature.nim"]
+      )
+      check cTrunk == 0
+      check mTrunk["parent_branch"].getStr() == "epic/trunk-feature"
+
+      # Mark child woven so Epic-to-Trunk proceeds cleanly through evalDir config + diff/test checks
+      discard updateGateRedis(tidTrunk, "GATE_PASSED", "tok", "sha", "out")
+      let wTrunkChild = weaveStrandRedis(tidTrunk, "sha", "orch-test", true)
+      check wTrunkChild["status"].getStr() == "OK"
+
+      # Case 1: evalDir adds [verification].test_command & [contracts].contract_primitives on epic/trunk-feature;
+      # custom marker remaining on epic/trunk-feature rejects epic -> trunk with ExitGateEpicIntegration (13)
+      discard gitOk(repo, "checkout epic/trunk-feature")
+      commitFile(repo, "vine.toml", """
+primary_branch = "trunk"
+
+[verification]
+test_command = "nim r --hints:off -p:src tests/custom_suite.nim"
+
+[contracts]
+contract_primitives = ["UNIMPLEMENTED_CONTRACT", "CUSTOM_CONTRACT_STUB"]
+""", "configure evalDir verification and contract primitives on epic")
+      commitFile(repo, "src/feature.nim", "proc featureVal*(): string = \"CUSTOM_CONTRACT_STUB\"\n", "custom marker stub")
+      discard gitOk(repo, "checkout trunk")
+      let (emCustomStub, codeCustomStub) = doBraidWeave(
+        "epic/trunk-feature", baseRefParam = "trunk", strandDirParam = repo,
+        allowNoTests = true, testCmdParam = "true"
+      )
+      check codeCustomStub == ExitGateEpicIntegration
+      check emCustomStub["contract_primitives"] == % @["UNIMPLEMENTED_CONTRACT", "CUSTOM_CONTRACT_STUB"]
+
+      # Case 2: Removing marker while tests/custom_suite.nim still fails rejects with ExitGateEpicIntegration (13) running evalDir test_command (NOT uv run pytest)
+      discard gitOk(repo, "checkout epic/trunk-feature")
+      commitFile(repo, "src/feature.nim", "proc featureVal*(): string = \"not-ready\"\n", "wrong value")
+      discard gitOk(repo, "checkout trunk")
+      let (emFailCustomCmd, codeFailCustomCmd) = doBraidWeave(
+        "epic/trunk-feature", baseRefParam = "trunk", strandDirParam = repo,
+        allowNoTests = true, testCmdParam = "true"
+      )
+      check codeFailCustomCmd == ExitGateEpicIntegration
+      check emFailCustomCmd["test_command"].getStr() == "nim r --hints:off -p:src tests/custom_suite.nim"
+
+      # Case 3: Fixing src/feature.nim passes evalDir's custom test_command and fast-forwards trunk
+      discard gitOk(repo, "checkout epic/trunk-feature")
+      commitFile(repo, "src/feature.nim", "proc featureVal*(): string = \"ready\"\n", "implement ready")
+      discard gitOk(repo, "checkout trunk")
+      let (emPassTrunk, codePassTrunk) = doBraidWeave(
+        "epic/trunk-feature", baseRefParam = "trunk", strandDirParam = repo
+      )
+      check codePassTrunk == 0
+      check emPassTrunk["status"].getStr() == "woven"
+      check emPassTrunk["base_branch"].getStr() == "trunk"
+      check gitOk(repo, "rev-parse trunk") == gitOk(repo, "rev-parse epic/trunk-feature")
 
   test "scripts/strand.lua live Redis compatibility: 6-arg submit, 9-arg create, partial-hash mirroring, and clustered {tag} safety":
     if not isRedisAvailable():

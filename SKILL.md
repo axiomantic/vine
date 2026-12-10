@@ -369,7 +369,7 @@ vine weave <task_id> --base epic/<slug>
 vine weave epic/<slug> --base main
 ```
 - **In-Place Epic Weaving**: When `--base` (e.g., `epic/<slug>`) is not checked out in canonical trunk, `vine weave` verifies ancestry and updates `refs/heads/<base>` via `git fetch . <branch>:<base>` without disrupting `main`. Weaving with a custom `--test-command` or into `epic/*` sets `needs_full_gate = "1"` on the epic.
-- **Epic-to-Main Integration Gate (`ExitGateEpicIntegration = 13`)**: Weaving `epic/*` into `main`/`master` requires all child strands on that epic to be `WOVEN`, forbids `UNIMPLEMENTED_CONTRACT`, ignores scoped `--test-command`/`--allow-no-tests` overrides, and runs the full repository test suite in isolation before fast-forwarding trunk and clearing `needs_full_gate`.
+- **Epic-to-Main Integration Gate (`ExitGateEpicIntegration = 13`)**: Weaving `epic/*` into `main`, `master`, or configured `primary_branch` requires all child strands on that epic to be `WOVEN`, forbids configured `contract_primitives` (`UNIMPLEMENTED_CONTRACT` plus `[contracts].contract_primitives`), ignores scoped `--test-command`/`--allow-no-tests` overrides, and runs the full test suite from the materialized `evalDir` `vine.toml` `[verification].test_command` (or `detectTestCommand`) before fast-forwarding trunk and clearing `needs_full_gate`.
 - **Post-Push CI Verification Timer (Loose Guideline)**: After weaving and pushing (`git push`) to a remote repository where CI is triggered, if your coding harness supports timers/scheduling (e.g. `schedule`), set a periodic timer to check CI status (`gh run list --limit 3`) — defaulting to every **5 minutes** (`DurationSeconds=300` or `CronExpression="*/5 * * * *"`) for a maximum of **12 checks (1 hour total, `MaxIterations=12`)**, cancelling early once CI finishes (pass or fail).
 
 ---
@@ -381,9 +381,9 @@ See [`docs/configuration.md`](docs/configuration.md) for full details on:
 - **`vine.toml`**: Customizing `primary_branch`, `venv_policy` (`prompt`, `auto_yes`, `auto_no`), `vendor_dirs`, semantic `test_command`, `[contracts]` (`build_command`, `contract_primitives`, `sealed_paths`), and `[ownership]` (`<strand-or-role> = ["path/pattern/*", ...]`).
 - **Contract & Epic Gate Exit Codes**:
   - `8` (`ExitGateContractTampered`): Child strand edited/renamed/deleted a sealed file.
-  - `9` (`ExitGateOwnershipViolation`): Child strand modified/renamed/escaped a path outside its disjoint `--own` / `[ownership]` write-set (changelogs exempted).
+  - `9` (`ExitGateOwnershipViolation`): Child strand modified/renamed/escaped a path outside its disjoint `--own` / `[ownership]` write-set (changelogs exempted), attempted to widen pre-registered ownership on `gate`/`submit`, or overlapped an active sibling strand.
   - `10` (`ExitGateStaleContract`): Upstream parent epic contract seal changed since strand creation; run `vine sync` to refresh `intended_merge_base`.
-  - `12` (`ExitGateRedMirage`): Two-Phase `--skeleton` failed Phase 1 compile, compiled/passed vacuously (`exit 0`), omitted `UNIMPLEMENTED_CONTRACT`, or contained passing (`[OK]`/`PASSED`) or skipped (`SKIPPED`) cases.
+  - `12` (`ExitGateRedMirage`): Two-Phase `--skeleton` failed Phase 1 compile, compiled/passed vacuously (`exit 0`), omitted `contract_primitives` markers, matched zero `--seal` targets, had fewer marker hits than failed cases, or contained passing (`[OK]`/`PASSED`/TAP `ok `) or skipped (`SKIPPED`) cases.
   - `13` (`ExitGateEpicIntegration`): Epic-to-Main integration gate failed (unwoven child strands, remaining `UNIMPLEMENTED_CONTRACT`, or full test suite failure).
 - **Redis Strand & Epic Manifest**: Tracks strand lifecycle (`PROVISIONED`, `IN_PROGRESS`, `GATE_EVALUATING`, `CONFLICTED`, `GATE_FAILED`, `GATE_PASSED`, `WOVEN`), `owned_paths`, `sealed_paths`, `build_command`, `custom_test_used`, `intended_merge_base`, and epic seals at `<prefix>epic:<project>:<epic>`.
 

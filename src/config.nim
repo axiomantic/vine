@@ -27,6 +27,13 @@ type
 
   BraidConfig* = VineConfig
 
+proc effectiveContractMarkers*(cfg: VineConfig): seq[string] =
+  result = @["UNIMPLEMENTED_CONTRACT"]
+  for m in cfg.contractPrimitives:
+    let clean = m.strip()
+    if clean.len > 0 and clean notin result:
+      result.add(clean)
+
 proc unquote*(s: string): string =
   let t = s.strip()
   if (t.startsWith("\"") and t.endsWith("\"")) or (t.startsWith("'") and t.endsWith("'")):
@@ -357,6 +364,191 @@ proc patternsOverlap*(patA, patB: string): bool =
     return ans
 
   return solve(0, 0)
+
+proc segSubset*(subSeg, superSeg: string): bool =
+  ## Exact powerset-DFA inclusion check for two single-segment globs: L(subSeg) ⊆ L(superSeg).
+  if superSeg == "*":
+    return true
+  if subSeg == superSeg:
+    return true
+  let m = subSeg.len
+  let n = superSeg.len
+
+  # Collect literal alphabet of superSeg plus one fresh sentinel byte representing arbitrary non-literal chars.
+  var alphabet: seq[char] = @[]
+  for ch in superSeg:
+    if ch notin ['*', '?'] and ch notin alphabet:
+      alphabet.add(ch)
+  var sentinel = '\x01'
+  while sentinel in alphabet or sentinel in ['*', '?']:
+    sentinel = chr((ord(sentinel) + 1) mod 255 + 1)
+  alphabet.add(sentinel)
+
+  proc epsCloseSuper(rawStates: seq[bool]): seq[bool] =
+    result = rawStates
+    var changed = true
+    while changed:
+      changed = false
+      for k in 0 ..< n:
+        if result[k] and superSeg[k] == '*' and not result[k + 1]:
+          result[k + 1] = true
+          changed = true
+
+  proc stepSuper(states: seq[bool], ch: char): seq[bool] =
+    var nextRaw = newSeq[bool](n + 1)
+    for k in 0 ..< n:
+      if not states[k]: continue
+      if superSeg[k] == '*':
+        nextRaw[k] = true
+      elif superSeg[k] == '?':
+        nextRaw[k + 1] = true
+      elif superSeg[k] == ch:
+        nextRaw[k + 1] = true
+    return epsCloseSuper(nextRaw)
+
+  proc stateKey(i: int, st: seq[bool]): string =
+    result = $i & ":"
+    for b in st:
+      result.add(if b: '1' else: '0')
+
+  var initSt = newSeq[bool](n + 1)
+  initSt[0] = true
+  initSt = epsCloseSuper(initSt)
+
+  var queue: seq[tuple[idx: int, st: seq[bool]]] = @[(0, initSt)]
+  var visited = initTable[string, bool]()
+  visited[stateKey(0, initSt)] = true
+  var qHead = 0
+
+  while qHead < queue.len:
+    let cur = queue[qHead]
+    inc qHead
+    if visited.len > 4096:
+      return false
+    if cur.idx == m:
+      if not cur.st[n]:
+        return false
+      continue
+
+    let pCh = subSeg[cur.idx]
+    if pCh == '*':
+      let skipKey = stateKey(cur.idx + 1, cur.st)
+      if not visited.hasKey(skipKey):
+        visited[skipKey] = true
+        queue.add((cur.idx + 1, cur.st))
+      for ch in alphabet:
+        let nextSt = stepSuper(cur.st, ch)
+        let k = stateKey(cur.idx, nextSt)
+        if not visited.hasKey(k):
+          visited[k] = true
+          queue.add((cur.idx, nextSt))
+    elif pCh == '?':
+      for ch in alphabet:
+        let nextSt = stepSuper(cur.st, ch)
+        let k = stateKey(cur.idx + 1, nextSt)
+        if not visited.hasKey(k):
+          visited[k] = true
+          queue.add((cur.idx + 1, nextSt))
+    else:
+      let ch = if pCh in alphabet: pCh else: sentinel
+      let nextSt = stepSuper(cur.st, ch)
+      let k = stateKey(cur.idx + 1, nextSt)
+      if not visited.hasKey(k):
+        visited[k] = true
+        queue.add((cur.idx + 1, nextSt))
+
+  return true
+
+proc patternSubset*(subPat, superPat: string): bool =
+  ## Exact segment-aware powerset inclusion check: L(subPat) ⊆ L(superPat).
+  let tA = tokenizePattern(subPat)
+  let tB = tokenizePattern(superPat)
+  if not tA.ok or not tB.ok:
+    return false
+  let segsA = tA.segs
+  let segsB = tB.segs
+  let m = segsA.len
+  let n = segsB.len
+
+  proc epsCloseB(rawStates: seq[bool]): seq[bool] =
+    result = rawStates
+    var changed = true
+    while changed:
+      changed = false
+      for k in 0 ..< n:
+        if result[k] and segsB[k] == "**" and not result[k + 1]:
+          result[k + 1] = true
+          changed = true
+
+  proc stepBByConcrete(states: seq[bool], sampleSeg: string, forceNonSubsetMiss: bool = false): seq[bool] =
+    var nextRaw = newSeq[bool](n + 1)
+    for k in 0 ..< n:
+      if not states[k]: continue
+      if segsB[k] == "**":
+        nextRaw[k] = true
+      elif forceNonSubsetMiss:
+        if segSubset(sampleSeg, segsB[k]):
+          nextRaw[k + 1] = true
+      else:
+        if segMatch(segsB[k], sampleSeg):
+          nextRaw[k + 1] = true
+    return epsCloseB(nextRaw)
+
+  proc stepBAnyNonStarStar(states: seq[bool], includeStar: bool = true): seq[bool] =
+    var nextRaw = newSeq[bool](n + 1)
+    for k in 0 ..< n:
+      if not states[k]: continue
+      if segsB[k] == "**":
+        nextRaw[k] = true
+      elif includeStar and segsB[k] == "*":
+        nextRaw[k + 1] = true
+    return epsCloseB(nextRaw)
+
+  proc stateKey(i: int, st: seq[bool]): string =
+    result = $i & ":"
+    for b in st:
+      result.add(if b: '1' else: '0')
+
+  var initSt = newSeq[bool](n + 1)
+  initSt[0] = true
+  initSt = epsCloseB(initSt)
+
+  var queue: seq[tuple[idx: int, st: seq[bool]]] = @[(0, initSt)]
+  var visited = initTable[string, bool]()
+  visited[stateKey(0, initSt)] = true
+  var qHead = 0
+
+  while qHead < queue.len:
+    let cur = queue[qHead]
+    inc qHead
+    if visited.len > 4096:
+      return false
+    if cur.idx == m:
+      if not cur.st[n]:
+        return false
+      continue
+
+    let pSeg = segsA[cur.idx]
+    if pSeg == "**":
+      let skipKey = stateKey(cur.idx + 1, cur.st)
+      if not visited.hasKey(skipKey):
+        visited[skipKey] = true
+        queue.add((cur.idx + 1, cur.st))
+      # Worst-case non-wildcard segment misses all literal/single-glob segments in B unless B has ** or *
+      let nextMissStar = stepBAnyNonStarStar(cur.st, includeStar = true)
+      let kMiss = stateKey(cur.idx, nextMissStar)
+      if not visited.hasKey(kMiss):
+        visited[kMiss] = true
+        queue.add((cur.idx, nextMissStar))
+    else:
+      # Worst-case word in L(pSeg): advances k only where segSubset(pSeg, segsB[k]) or ** holds.
+      let nextWorst = stepBByConcrete(cur.st, pSeg, forceNonSubsetMiss = true)
+      let kWorst = stateKey(cur.idx + 1, nextWorst)
+      if not visited.hasKey(kWorst):
+        visited[kWorst] = true
+        queue.add((cur.idx + 1, nextWorst))
+
+  return true
 
 proc isPathInsideRoot(canonRepo, candidateAbs: string): bool =
   let cRepo = canonRepo.replace('\\', '/')

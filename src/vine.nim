@@ -1152,7 +1152,7 @@ vendor_dirs = ["deps", "nimbledeps", "vendor", "node_modules", ".zig-cache"]
 [contracts]
 # Phase 1 build/compile command executed during --skeleton
 # build_command = "nimble build"
-# primitives = ["UNIMPLEMENTED_CONTRACT"]
+# contract_primitives = ["UNIMPLEMENTED_CONTRACT"]
 # sealed_paths = ["src/contracts/**", "tests/contracts/**"]
 
 [ownership]
