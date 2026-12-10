@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.26] - 2026-12-10
+
 ### Added
 - **Two-Phase Red-Before-Green Contract Skeleton Gate (`src/gate.nim`, `src/config.nim`, `src/process.nim`)**: Added `ExitGateRedMirage* = 12` and Two-Phase verification for `--skeleton`: Phase 1 executes `--build-command` / `[contracts].build_command` (or auto-detected compile/typecheck) and rejects non-zero builds; Phase 2 runs tests with `NIMTEST_NO_COLOR=1`, `NIMTEST_OUTPUT_LVL=PRINT_ALL`, and unset `NIMTEST_ABORT_ON_ERROR`, requiring non-zero exit, configured `effectiveContractMarkers` (`UNIMPLEMENTED_CONTRACT` + `[contracts].contract_primitives`), marker coverage >= failed case count, and zero passing (`[OK]`/`PASSED`/TAP `ok `) or skipped (`SKIPPED`) test cases before auto-sealing explicit `--seal` / `[contracts].sealed_paths` targets (or falling back to committed skeleton changes only when no sealed paths are configured).
 - **Disjoint Path Ownership & Contract Sealing Gates (`src/config.nim`, `src/strand.nim`, `src/gate.nim`, `scripts/strand.lua`, `src/redis_client.nim`)**: Added `[contracts]` (`build_command`, `contract_primitives`, `sealed_paths`) and `[ownership]` support in `vine.toml`, CLI flags `--own`, `--seal`, and `--build-command`, segment-aware pattern matching (`matchPathPattern`, `patternsOverlap`, `patternSubset`), anti-bypass validation forbidding widening pre-registered ownership or overlapping active siblings on `vine gate`/`vine submit`, symlink containment checks, `ExitGateContractTampered* = 8`, `ExitGateOwnershipViolation* = 9`, `ExitGateStaleContract* = 10` (cleared via `vine sync` `sync_base`), and `tests/test_contracts_and_gates.nim` registered in `vine.nimble`.
@@ -14,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **Live Parent Diffs, Cross-Prefix Lua Mirroring & Docs Sync (`src/gate.nim`, `scripts/strand.lua`, `src/redis_client.nim`, `src/guide.nim`, `AGENTS.md`, `skills/vine/SKILL.md`, `SKILL.md`, `tests/config.nims`)**: Updated `vine audit inspect` to diff live `<parentBranch>...HEAD` with `owned_paths`/`sealed_paths` telemetry; added cluster-safe non-clustered cross-prefix mirroring with partial-hash hydration in `scripts/strand.lua` alongside `seal_epic`, `get_epic_seal`, `mark_epic_pending`, and `sync_base`; added sibling Tripwire path resolution in `tests/config.nims` and updated Vine guides/docs.
+- **Release `v0.2.26` & Cross-Installed Coordination Guide Sync (`vine.nimble`, `package.json`, `src/vine.nim`, `CHANGELOG.md`, `AGENTS.md`)**:
+  - Bumped `@axiomantic/vine` version from `0.2.25` to `0.2.26` across `vine.nimble`, `package.json`, `src/vine.nim`, and `CHANGELOG.md`.
+  - Synchronized the cross-installed Garden (`[v2.8]`), Rhizo (`[v2.0]`), and Vine (`[v1.8]`) guide blocks in `AGENTS.md` via `rhizo guide install`, `vine guide install`, and `garden guide install`.
 
 ## [0.2.25] - 2026-11-30
 

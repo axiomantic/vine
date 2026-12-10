@@ -1,5 +1,5 @@
 # Package
-version       = "0.2.25"
+version       = "0.2.26"
 author        = "Axiomantic"
 description   = "Zero-Cost Rift CoW Workspaces & Zero-Mirage Git Weaving Engine"
 license       = "MIT"
