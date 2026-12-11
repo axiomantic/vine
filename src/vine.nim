@@ -264,20 +264,20 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
 
     if cmd == "strand" and args.len >= 2 and args[1].toLowerAscii in ["new", "create"]:
       if args.len < 3:
-        stderr.writeLine("Usage: vine strand new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--rift] [--worktree] [--orchestrator <name>] [--created-by <name>]")
+        stderr.writeLine("Usage: vine strand new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--seed <id>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--rift] [--worktree] [--orchestrator <name>] [--created-by <name>]")
         quit(1)
       taskId = args[2]
       i = 3
     else:
       if args.len < 2:
-        stderr.writeLine("Usage: vine new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--rift] [--worktree] [--orchestrator <name>] [--created-by <name>]")
+        stderr.writeLine("Usage: vine new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--seed <id>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--rift] [--worktree] [--orchestrator <name>] [--created-by <name>]")
         quit(1)
       taskId = args[1]
       i = 2
 
     if taskId.len == 0 or taskId.startsWith("-"):
       stderr.writeLine("Error: Invalid task ID: '" & taskId & "'. Task ID cannot be empty or start with '-'.")
-      stderr.writeLine("Usage: vine new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--rift] [--worktree] [--orchestrator <name>] [--created-by <name>]")
+      stderr.writeLine("Usage: vine new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--seed <id>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--rift] [--worktree] [--orchestrator <name>] [--created-by <name>]")
       quit(1)
 
     while i < args.len:
