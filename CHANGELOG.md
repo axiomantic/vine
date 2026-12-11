@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.31] - 2026-12-11
+
 ### Added
 - **Shared Global Journal & Strand Lifecycle Audit Trail (`src/journal.nim`, `src/strand.nim`, `src/gate.nim`, `src/weave.nim`, `tests/test_gate_advanced.nim`)**: Added `getJournalPath*`, `lookupAgentJournalMeta*`, and `appendJournalEvent*` in `src/journal.nim` to best-effort append structured JSONL lifecycle records (`strand_created`, `strand_submitted`, `gate_failed`, `audit_rejected`, `audit_ratified`, `strand_woven`) to `GARDEN_JOURNAL_PATH` / `~/.local/share/garden/journal.jsonl` (guarded under `-d:inProcessTest` unless `GARDEN_JOURNAL_PATH` is set), enrich agent metadata (`harness`, `conversation_id`, `transcript_path`) from Redis agent hashes, and emit `XADD {pfx}journal` and `PUBLISH {pfx}events:monitor` when Redis is available.
 - **Strand Lifecycle Monitor Pub/Sub Events (`scripts/strand.lua`, `tests/test_contracts_and_gates.nim`)**: Added `publish_monitor` helper in `scripts/strand.lua` publishing JSON `{"domain":"strand","action":...,"id":...,"project":...,"state":...}` payloads to `{pfx}events:monitor` on successful `create`, `submit`, `update_gate`, `inspect`, `ratify`, `reject`, `weave`, `prune`, and `sync_base` mutations.
