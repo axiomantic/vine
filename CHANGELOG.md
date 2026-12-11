@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.30] - 2026-12-11
+
 ### Added
 - **Persistent Gate & Key 3 Audit Markdown Reports (`src/gate.nim`, `src/notify.nim`, `tests/test_gate_advanced.nim`)**: Added `sanitizeReportPathSegment*`, `getVineReportDir*`, `writeGateMarkdownReport*`, `nextAuditRound*`, and `writeAuditMarkdownReport*` to persist `gate-latest.md`, round-numbered `audit-round-<N>.md`, and `audit-latest.md` under `/tmp/vine-<project>/<task_id>/` (or `getTempDir()` on Windows), exposing `gate_report_path`, `audit_report_path`, `audit_latest_path`, and `audit_round` in `doBraidGate`, `doStrandSubmit`, `doStrandAudit`, and `notifyStrandEvent` Rhizo payloads.
 
