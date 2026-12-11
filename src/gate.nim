@@ -1784,7 +1784,8 @@ proc doStrandSubmit*(
 proc doStrandAuditInspect*(
   strandDirParam: string = "",
   taskIdParam: string = "",
-  baseRefParam: string = ""
+  baseRefParam: string = "",
+  sinceLastReject: bool = false
 ): tuple[output: JsonNode, exitCode: int] =
   var strandDir = if strandDirParam.len > 0: strandDirParam.normalizedPath else: getCurrentDir()
   var manifest = findStrandManifest(if taskIdParam.len > 0: taskIdParam elif strandDirParam.len > 0: strandDirParam else: strandDir)
@@ -1830,8 +1831,17 @@ proc doStrandAuditInspect*(
   let (diffOut, _) = try: execCmdEx(diffCmd) except CatchableError as e: (e.msg, 1)
 
   # Stamp inspected_tree_sha and inspected_at in Redis
+  var lastRejectedCommit = manifest.getOrDefault("last_rejected_commit").getStr("")
+  var lastRejectionReason = manifest.getOrDefault("last_rejection_reason").getStr(
+    manifest.getOrDefault("rejection_reason").getStr("")
+  )
   if tid.len > 0 and effectiveTreeSha.len > 0:
-    discard inspectStrandRedis(tid, effectiveTreeSha)
+    let inspRes = inspectStrandRedis(tid, effectiveTreeSha)
+    if inspRes != nil and inspRes.kind == JObject and not inspRes.hasKey("error"):
+      if lastRejectedCommit.len == 0:
+        lastRejectedCommit = inspRes.getOrDefault("last_rejected_commit").getStr("")
+      if lastRejectionReason.len == 0:
+        lastRejectionReason = inspRes.getOrDefault("last_rejection_reason").getStr("")
 
   let ownedPaths = parseJsonStringList(manifest, "owned_paths")
   var sealedPaths = parseJsonStringList(manifest, "sealed_paths")
@@ -1865,7 +1875,25 @@ proc doStrandAuditInspect*(
     res["custom_test_used"] = %(ctu.kind == JBool and ctu.getBool or ctu.kind == JString and ctu.getStr == "true")
   res["pillars_count"] = %6
   res["audit_rubric"] = %Key3AuditRubric
-  res["diff"] = %diffOut
+  res["last_rejected_commit"] = %lastRejectedCommit
+  res["last_rejection_reason"] = %lastRejectionReason
+  var effectiveDiff = diffOut
+  if sinceLastReject:
+    res["since_last_reject"] = %true
+    if lastRejectedCommit.len > 0:
+      let deltaCmd =
+        "git -C " & quoteShell(strandDir) & " diff " & quoteShell(lastRejectedCommit & "..HEAD") & " -- . " &
+        quoteShell(":(exclude)*.lock") & " " & quoteShell(":(exclude)*-lock.json") & " " &
+        quoteShell(":(exclude)*.log") & " " & quoteShell(":(exclude).rhizo/*") & " " & quoteShell(":(exclude).garden/*")
+      let (deltaOut, deltaCode) = try: execCmdEx(deltaCmd) except CatchableError as e: (e.msg, 1)
+      if deltaCode == 0:
+        res["delta_diff"] = %deltaOut
+        effectiveDiff = deltaOut
+      else:
+        res["delta_note"] = %("Unable to compute delta diff from last_rejected_commit (" & lastRejectedCommit & "): " & deltaOut.strip())
+    else:
+      res["delta_note"] = %"No prior rejection commit recorded for this strand; showing full diff against base."
+  res["diff"] = %effectiveDiff
   return (res, 0)
 
 proc formatAuditEpochOrStr(node: JsonNode, key: string): string =
@@ -1898,7 +1926,8 @@ proc doStrandAudit*(
   weaveParam: bool = false,
   listenParam: bool = false,
   allowRoleId: bool = false,
-  baseRefParam: string = ""
+  baseRefParam: string = "",
+  sinceLastReject: bool = false
 ): tuple[output: JsonNode, exitCode: int] =
   let normAction = action.toLowerAscii
 
@@ -1938,7 +1967,7 @@ proc doStrandAudit*(
 
   case normAction
   of "inspect":
-    return doStrandAuditInspect(strandDir, tid, baseRefParam)
+    return doStrandAuditInspect(strandDir, tid, baseRefParam, sinceLastReject)
 
   of "status":
     var res = newJObject()
@@ -2017,9 +2046,11 @@ proc doStrandAudit*(
       except CatchableError: discard
 
     let reason = if reasonParam.len > 0: reasonParam else: "Audit failed: defects detected during adversarial review."
+    let (headOut, headCode) = execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse HEAD")
+    let rejectedCommit = if headCode == 0: headOut.strip() else: ""
 
     if tid.len > 0:
-      let rejRes = rejectStrandRedis(tid, auditor, auditor, reason, findings, ticketHash = ticketHash, force = forceParam)
+      let rejRes = rejectStrandRedis(tid, auditor, auditor, reason, findings, ticketHash = ticketHash, force = forceParam, rejectedCommit = rejectedCommit)
       if rejRes != nil and rejRes.kind == JObject and rejRes.hasKey("error"):
         var errObj = newJObject()
         errObj["status"] = %"audit_violation"
@@ -2032,6 +2063,8 @@ proc doStrandAudit*(
     res["author"] = %author
     res["auditor"] = %auditor
     res["rejection_reason"] = %reason
+    res["last_rejection_reason"] = %reason
+    res["last_rejected_commit"] = %rejectedCommit
     if findings.len > 0:
       res["findings"] = %findings
     res["message"] = %"Strand rejected by Adversarial Auditor. Worker must address findings and re-submit."

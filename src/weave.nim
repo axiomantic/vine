@@ -419,8 +419,16 @@ proc doBraidWeave*(
   # Step 5: Auto-harvest matching Garden task seed if .garden exists in canonicalRepo
   let gSeeds = canonicalRepo / ".garden" / "seeds"
   if dirExists(gSeeds):
-    let taskId = if manifest != nil and manifest.hasKey("task_id"): manifest["task_id"].getStr("") else: ""
-    let candidates = [taskId, branch, "seed-" & taskId, "seed-" & branch]
+    let seedId = if manifest != nil and manifest.hasKey("seed_id"): manifest["seed_id"].getStr("").strip() else: ""
+    let taskId = if manifest != nil and manifest.hasKey("task_id"): manifest["task_id"].getStr(manifest.getOrDefault("id").getStr("")).strip() else: ""
+    let resolvedId = if seedId.len > 0: seedId else: taskId
+    var candidates: seq[string] = @[]
+    if resolvedId.len > 0:
+      candidates.add(resolvedId)
+      candidates.add("seed-" & resolvedId)
+    if seedId.len == 0 and branch.len > 0:
+      candidates.add(branch)
+      candidates.add("seed-" & branch)
     for c in candidates:
       if c.len > 0 and fileExists(gSeeds / (c & ".toml")):
         try:
@@ -439,12 +447,13 @@ proc doBraidWeave*(
               replacedUpdated = true
             else:
               updated.add(sl)
+          while updated.len > 0 and updated[^1] == "":
+            updated.setLen(updated.len - 1)
           if not replacedStatus:
             updated.add("status = \"WOVEN\"")
           if not replacedUpdated:
             updated.add("updated_at = \"" & nowIso & "\"")
-          writeFile(gSeeds / (c & ".toml"), updated.join("\n"))
-          discard execCmdEx("garden roadmap --sync --project-dir " & quoteShell(canonicalRepo))
+          writeFile(gSeeds / (c & ".toml"), updated.join("\n") & "\n")
         except CatchableError:
           discard
         break

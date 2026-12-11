@@ -243,6 +243,7 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
       let ownedRaw = if args.len > 15: args[15] else: ""
       let sealedRaw = if args.len > 16: args[16] else: ""
       let buildCommand = if args.len > 17: args[17] else: ""
+      let seedId = if args.len > 18: args[18] else: ""
 
       let ownedParsed = if ownedRaw.len > 0: parseJsonStringList(%*{"p": ownedRaw}, "p") else: @[]
       let sealedParsed = if sealedRaw.len > 0: parseJsonStringList(%*{"p": sealedRaw}, "p") else: @[]
@@ -301,6 +302,7 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
         "owned_paths": ownedJsonStr,
         "sealed_paths": sealedJsonStr,
         "build_command": buildCommand,
+        "seed_id": seedId,
         "custom_test_used": "false",
         "state": "PROVISIONED",
         "status": "PROVISIONED",
@@ -315,6 +317,8 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
         "auditor": "",
         "auditor_pubkey": "",
         "rejection_reason": "",
+        "last_rejection_reason": "",
+        "last_rejected_commit": "",
         "notes": "",
         "audit_ticket_hash": ""
       }
@@ -432,6 +436,7 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
       let notes = if args.len > 4: args[4] else: ""
       let ticketHash = if args.len > 5: args[5] else: ""
       let force = if args.len > 6: (args[6] == "1" or args[6].toLowerAscii == "true") else: false
+      let rejectedCommit = if args.len > 7: args[7] else: ""
 
       if not gFallbackStrands.hasKey(strandId):
         var err = newJObject(); err["error"] = %("Strand '" & strandId & "' does not exist"); return err
@@ -454,6 +459,8 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
       s["auditor"] = %auditorName
       s["auditor_pubkey"] = %auditorPubkey
       s["rejection_reason"] = %reason
+      s["last_rejection_reason"] = %reason
+      s["last_rejected_commit"] = %rejectedCommit
       s["audit_ticket_hash"] = %""
       s["notes"] = %notes
       gFallbackStrands[strandId] = s
@@ -462,6 +469,8 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
       res["id"] = %strandId
       res["state"] = %"REJECTED"
       res["rejection_reason"] = %reason
+      res["last_rejection_reason"] = %reason
+      res["last_rejected_commit"] = %rejectedCommit
       return res
 
     of "weave":
@@ -625,11 +634,15 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
       s["inspected_tree_sha"] = %inspectedTreeSha
       s["inspected_at"] = %(nowEpoch)
       gFallbackStrands[strandId] = s
+      let lastRejectedCommit = s.getOrDefault("last_rejected_commit").getStr("")
+      let lastRejectionReason = s.getOrDefault("last_rejection_reason").getStr(s.getOrDefault("rejection_reason").getStr(""))
       var res = newJObject()
       res["status"] = %"OK"
       res["id"] = %strandId
       res["inspected_tree_sha"] = %inspectedTreeSha
       res["inspected_at"] = %(nowEpoch)
+      res["last_rejected_commit"] = %lastRejectedCommit
+      res["last_rejection_reason"] = %lastRejectionReason
       return res
 
     of "seal_epic":
@@ -753,7 +766,8 @@ proc createStrandRedis*(
   createdBy: string = "",
   ownedPaths: seq[string] = @[],
   sealedPaths: seq[string] = @[],
-  buildCommand: string = ""
+  buildCommand: string = "",
+  seedId: string = ""
 ): JsonNode =
   let effMachine = if machineId.len > 0: machineId else: getMachineId()
   let effParent = if parentBranch.len > 0: parentBranch else: baseBranch
@@ -765,7 +779,7 @@ proc createStrandRedis*(
     strandId, project, strandPath, branch, baseBranch, baseCommit,
     author, authorPubkey, orchestrator, canonicalRepo,
     effMachine, tool, effParent, effMergeBase, effCreatedBy,
-    ownedJson, sealedJson, buildCommand
+    ownedJson, sealedJson, buildCommand, seedId
   ])
 
 proc submitStrandRedis*(
@@ -843,9 +857,10 @@ proc rejectStrandRedis*(
   reason: string,
   notes: string = "",
   ticketHash: string = "",
-  force: bool = false
+  force: bool = false,
+  rejectedCommit: string = ""
 ): JsonNode =
-  return evalStrandLua("reject", [strandId, auditorPubkey, auditorName, reason, notes, ticketHash, if force: "1" else: "0"])
+  return evalStrandLua("reject", [strandId, auditorPubkey, auditorName, reason, notes, ticketHash, if force: "1" else: "0", rejectedCommit])
 
 proc setAuditTicketRedis*(strandId, ticketHash: string, auditorName: string = ""): JsonNode =
   return evalStrandLua("set_audit_ticket", [strandId, ticketHash, auditorName])

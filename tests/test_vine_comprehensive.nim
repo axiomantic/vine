@@ -112,12 +112,16 @@ suite "Vine Comprehensive In-Process Verification Suite (39 Tests)":
     check r2.outStr.contains("Created")
     check fileExists(target)
     let content = readFile(target)
-    check content.contains("<!-- BEGIN VINE GUIDE [v1.8] -->")
+    check GuideVersion == "v1.9"
+    check content.contains("<!-- BEGIN VINE GUIDE [v1.9] -->")
     check content.contains("<!-- END VINE GUIDE -->")
     check content.contains("Vine Workspace & Strand Coordination Guide")
-    check content.contains("Fresh Subagent Per Task (1:1 Subagent & Strand Allocation)")
+    check content.contains("skills/vine/SKILL.md")
+    check content.contains("1:1 Worker Strand Allocation & Fresh Subagent Per Task")
     check content.contains("NEVER reuse a subagent across different tasks")
     check content.contains("rhizo close <name>")
+    check content.contains("Pre-Weave Changelog Invariant")
+    check not content.contains("CCACHE_BASEDIR")
     check content == "# AGENTS.md — Vine Workspace & Strand Guide\n\n" & CanonicalGuideContent & "\n"
     let repoAgents = readFile(initialWorkingDir / "AGENTS.md").replace("\r\n", "\n")
     check repoAgents.contains(CanonicalGuideContent)
@@ -1498,6 +1502,160 @@ test_command = "pytest tests/ -v"
       let rApp3Txt = runVineInProcess(["audit", "approve", taskId, "--auditor", "rhizo-audit-beta", "--evidence", "Verified feature.nim implementation thoroughly"])
       check rApp3Txt.code == 0
       check rApp3Txt.outStr.contains("Already woven into trunk")
+
+  test "40: test_vine_delta_audit_since_last_reject":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+      let repoDir = createRepo("vine_delta_audit")
+      defer: safeRemoveDir(repoDir)
+      commitFile(repoDir, "src/main.nim", "echo \"init\"\n", "Initial commit")
+
+      let taskId = nextTaskId("task-delta-audit")
+      let rNew = runVineInProcess(["new", taskId, "--repo", repoDir, "--branch", "strand/" & taskId, "--worktree"])
+      check rNew.code == 0
+      let strandPath = parseJson(rNew.outStr)["strand_path"].getStr()
+      defer: cleanupStrand(repoDir, strandPath)
+
+      writeFile(strandPath / "src" / "round1_base.nim", "proc r1*(): string = \"round1_only\"\n")
+      writeFile(strandPath / "src" / "main.nim", "import round1_base\necho r1()\n")
+      doAssert gitRun(strandPath, "add src/round1_base.nim src/main.nim").code == 0
+      doAssert gitRun(strandPath, "commit -q -m \"feat: round 1 implementation\"").code == 0
+
+      let (head1Out, head1Code) = gitRun(strandPath, "rev-parse HEAD")
+      check head1Code == 0
+      let round1Sha = head1Out.strip()
+
+      check runVineInProcess(["submit", "--dir", strandPath, "--author", "rhizo-worker-delta", "--allow-no-tests", "--json"]).code == 0
+
+      # Negative control: --since-last-reject before any rejection exists
+      let rInspNoRej = runVineInProcess(["audit", "inspect", taskId, "--since-last-reject", "--json"])
+      check rInspNoRej.code == 0
+      let jNoRej = parseJson(rInspNoRej.outStr)
+      check jNoRej["last_rejected_commit"].getStr() == ""
+      check jNoRej["last_rejection_reason"].getStr() == ""
+      check jNoRej["since_last_reject"].getBool() == true
+      check jNoRej["delta_note"].getStr().contains("No prior rejection commit")
+      check jNoRej["diff"].getStr().contains("round1_only")
+
+      let rInspNoRejTxt = runVineInProcess(["audit", "inspect", taskId, "--since-last-reject"])
+      check rInspNoRejTxt.code == 0
+      check rInspNoRejTxt.outStr.contains("Last Rejected Commit : (none recorded)")
+      check rInspNoRejTxt.outStr.contains("No prior rejection commit")
+
+      # Reject Round 1 and confirm last_rejected_commit & last_rejection_reason are recorded
+      let rejReason = "Handle empty input in src/round1_base.nim"
+      let rRej = runVineInProcess(["audit", "reject", taskId, "--auditor", "rhizo-audit-delta", "--reason", rejReason, "--json"])
+      check rRej.code == 0
+      let jRej = parseJson(rRej.outStr)
+      check jRej["last_rejected_commit"].getStr() == round1Sha
+      check jRej["last_rejection_reason"].getStr() == rejReason
+
+      # Round 2 fix and re-submit (wire round2_fix into existing consumer src/main.nim)
+      writeFile(strandPath / "src" / "round2_fix.nim", "proc r2*(): string = \"round2_delta_fix\"\n")
+      writeFile(strandPath / "src" / "main.nim", "import round1_base, round2_fix\necho r1(), r2()\n")
+      doAssert gitRun(strandPath, "add src/round2_fix.nim src/main.nim").code == 0
+      doAssert gitRun(strandPath, "commit -q -m \"fix: round 2 fix\"").code == 0
+      check runVineInProcess(["submit", "--dir", strandPath, "--author", "rhizo-worker-delta", "--allow-no-tests", "--json"]).code == 0
+
+      # Standard inspect JSON still exposes last_rejected_commit & last_rejection_reason
+      let rInspStd = runVineInProcess(["audit", "inspect", taskId, "--json"])
+      check rInspStd.code == 0
+      let jStd = parseJson(rInspStd.outStr)
+      check jStd["last_rejected_commit"].getStr() == round1Sha
+      check jStd["last_rejection_reason"].getStr() == rejReason
+      check jStd["diff"].getStr().contains("round1_only")
+      check jStd["diff"].getStr().contains("round2_delta_fix")
+
+      # Delta inspect shows only round1Sha..HEAD
+      let rInspDelta = runVineInProcess(["audit", "inspect", taskId, "--since-last-reject", "--json"])
+      check rInspDelta.code == 0
+      let jDelta = parseJson(rInspDelta.outStr)
+      check jDelta["since_last_reject"].getBool() == true
+      check jDelta["last_rejected_commit"].getStr() == round1Sha
+      check jDelta["last_rejection_reason"].getStr() == rejReason
+      check jDelta["diff"].getStr().contains("round2_delta_fix")
+      check not jDelta["diff"].getStr().contains("round1_only")
+
+      let rInspDeltaTxt = runVineInProcess(["audit", "inspect", taskId, "--since-last-reject"])
+      check rInspDeltaTxt.code == 0
+      check rInspDeltaTxt.outStr.contains(round1Sha)
+      check rInspDeltaTxt.outStr.contains(rejReason)
+      check rInspDeltaTxt.outStr.contains("round2_delta_fix")
+
+  test "41: test_vine_seed_strand_linkage_and_weave":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+      let repoDir = createRepo("vine_seed_link")
+      defer: safeRemoveDir(repoDir)
+
+      let roadmapSentinel = "# Roadmap\n\nKEEP_UNTOUCHED\n"
+      let seedExplicitPath = repoDir / ".garden" / "seeds" / "seed-alpha.toml"
+      let taskFallbackId = nextTaskId("task-seed-fb")
+      let seedFallbackPath = repoDir / ".garden" / "seeds" / (taskFallbackId & ".toml")
+      commitFile(repoDir, "ROADMAP.md", roadmapSentinel, "chore: add roadmap")
+      createDir(repoDir / ".garden" / "seeds")
+      writeFile(seedExplicitPath, "id = \"seed-alpha\"\ntitle = \"Alpha Seed\"\nstatus = \"IN_PROGRESS\"\nupdated_at = \"2026-01-01T00:00:00Z\"\n")
+      writeFile(seedFallbackPath, "id = \"" & taskFallbackId & "\"\ntitle = \"Fallback Seed\"\nstatus = \"IN_PROGRESS\"\nupdated_at = \"2026-01-01T00:00:00Z\"\n")
+      commitFile(repoDir, "src/main.nim", "echo \"seed init\"\n", "chore: add main")
+
+      # 1. Explicit --seed linkage
+      let taskExplicit = nextTaskId("task-seed-exp")
+      let rNew1 = runVineInProcess(["new", taskExplicit, "--repo", repoDir, "--seed", "seed-alpha", "--worktree"])
+      check rNew1.code == 0
+      let jNew1 = parseJson(rNew1.outStr)
+      check jNew1["seed_id"].getStr() == "seed-alpha"
+      let strand1 = jNew1["strand_path"].getStr()
+      defer: cleanupStrand(repoDir, strand1)
+
+      let fetched1 = getStrandRedis(taskExplicit)
+      check fetched1["seed_id"].getStr() == "seed-alpha"
+      let rList = runVineInProcess(["list", "--repo", repoDir, "--json"])
+      check rList.code == 0
+      var foundSeedInList = false
+      for s in parseJson(rList.outStr)["strands"]:
+        if s.getOrDefault("task_id").getStr("") == taskExplicit:
+          check s["seed_id"].getStr() == "seed-alpha"
+          foundSeedInList = true
+      check foundSeedInList
+
+      writeFile(strand1 / "src" / "alpha_mod.nim", "proc alpha*(): string = \"ok\"\n")
+      writeFile(strand1 / "src" / "main.nim", "import alpha_mod\necho alpha()\n")
+      doAssert gitRun(strand1, "add src/alpha_mod.nim src/main.nim").code == 0
+      doAssert gitRun(strand1, "commit -q -m \"feat: alpha\"").code == 0
+      check runVineInProcess(["submit", "--dir", strand1, "--author", "rhizo-worker-seed1", "--allow-no-tests", "--json"]).code == 0
+      check runVineInProcess(["audit", "inspect", taskExplicit, "--json"]).code == 0
+      check runVineInProcess(["audit", "approve", taskExplicit, "--auditor", "rhizo-audit-seed1", "--evidence", "Verified src/alpha_mod.nim and src/main.nim", "--json"]).code == 0
+
+      setCurrentDir(repoDir)
+      let rWeave1 = runVineInProcess(["weave", taskExplicit])
+      check rWeave1.code == 0
+      let seed1After = readFile(seedExplicitPath)
+      check seed1After.contains("status = \"WOVEN\"")
+      check not seed1After.contains("2026-01-01T00:00:00Z")
+      check seed1After.contains("updated_at = \"20")
+      check readFile(repoDir / "ROADMAP.md") == roadmapSentinel
+
+      # 2. Fallback to task_id when --seed is omitted
+      let rNew2 = runVineInProcess(["new", taskFallbackId, "--repo", repoDir, "--worktree"])
+      check rNew2.code == 0
+      let strand2 = parseJson(rNew2.outStr)["strand_path"].getStr()
+      defer: cleanupStrand(repoDir, strand2)
+
+      writeFile(strand2 / "src" / "beta_mod.nim", "proc beta*(): string = \"ok\"\n")
+      writeFile(strand2 / "src" / "main.nim", "import alpha_mod, beta_mod\necho alpha(), beta()\n")
+      doAssert gitRun(strand2, "add src/beta_mod.nim src/main.nim").code == 0
+      doAssert gitRun(strand2, "commit -q -m \"feat: beta\"").code == 0
+      check runVineInProcess(["submit", "--dir", strand2, "--author", "rhizo-worker-seed2", "--allow-no-tests", "--json"]).code == 0
+      check runVineInProcess(["audit", "inspect", taskFallbackId, "--json"]).code == 0
+      check runVineInProcess(["audit", "approve", taskFallbackId, "--auditor", "rhizo-audit-seed2", "--evidence", "Verified src/beta_mod.nim and src/main.nim", "--json"]).code == 0
+
+      setCurrentDir(repoDir)
+      let rWeave2 = runVineInProcess(["weave", taskFallbackId])
+      check rWeave2.code == 0
+      let seed2After = readFile(seedFallbackPath)
+      check seed2After.contains("status = \"WOVEN\"")
+      check not seed2After.contains("2026-01-01T00:00:00Z")
+      check readFile(repoDir / "ROADMAP.md") == roadmapSentinel
 
   test "99: cleanup test workspaces and Redis keys":
     cleanupTestEnvironment()

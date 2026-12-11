@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Inter-Round Delta Audit (`scripts/strand.lua`, `src/redis_client.nim`, `src/gate.nim`, `src/vine.nim`, `tests/test_vine_comprehensive.nim`)**: Added `last_rejected_commit` (captured from strand `HEAD` on `vine audit reject`) and `last_rejection_reason` persistence in Redis and offline fallback; added `vine audit inspect --since-last-reject` to surface the prior rejection reason, commit SHA, and `git diff <last_rejected_commit>..HEAD` (with a clear message when no prior rejection exists) and exposed `last_rejected_commit` / `last_rejection_reason` in `vine audit inspect --json`.
+- **Seed ↔ Strand Linkage (`src/vine.nim`, `src/strand.nim`, `scripts/strand.lua`, `src/redis_client.nim`, `src/weave.nim`, `tests/test_vine_comprehensive.nim`)**: Added `--seed <id>` on `vine new`/`create`/`strand` stored as `seed_id` on the strand hash and returned in `create`/`get`/`list`; updated `vine weave` to resolve `seed_id` (falling back to `task_id`) against `<canonical_repo>/.garden/seeds/<id>.toml` and update `status = "WOVEN"` and `updated_at` without modifying `ROADMAP.md`.
+
+### Changed
+- **Drop Windows CI & Release Targets (`ci.yml`, `release.yml`, `README.md`)**: Removed `windows-latest` / `build-windows` jobs from CI and release workflows and documented macOS/Linux CI support (Windows untested / community best-effort) in `README.md`.
+- **Tighten & Layer-Scope `AGENTS.md` Guide (`src/guide.nim`, `AGENTS.md`, `tests/test_vine_comprehensive.nim`)**: Bumped `GuideVersion*` to `v1.9`, trimmed duplicated Rhizo/shell boilerplate into a concise Vine-scoped guide pointing to `skills/vine/SKILL.md`, and updated `AGENTS.md`.
+
 ## [0.2.30] - 2026-12-11
 
 ### Added
@@ -280,13 +288,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Pre-Weave Changelog Gate (`src/gate.nim`, `src/config.nim`, `src/vine.nim`)**:
   - Gated changelog verification in `vine gate` (and `vine weave`): detects repository changelog files (`CHANGELOG.md`, `changelog.md`, `CHANGES.md`, etc.).
-  - Enforces that any strand with changes must modify the changelog under the `## [Unreleased]` section (or equivalent).
+  - Enforces that any strand with changes must modify the changelog under the `## [Unreleased]
+
+### Added
+- **Inter-Round Delta Audit (`scripts/strand.lua`, `src/redis_client.nim`, `src/gate.nim`, `src/vine.nim`, `tests/test_vine_comprehensive.nim`)**: Added `last_rejected_commit` (captured from strand `HEAD` on `vine audit reject`) and `last_rejection_reason` persistence in Redis and offline fallback; added `vine audit inspect --since-last-reject` to surface the prior rejection reason, commit SHA, and `git diff <last_rejected_commit>..HEAD` (with a clear message when no prior rejection exists) and exposed `last_rejected_commit` / `last_rejection_reason` in `vine audit inspect --json`.
+- **Seed ↔ Strand Linkage (`src/vine.nim`, `src/strand.nim`, `scripts/strand.lua`, `src/redis_client.nim`, `src/weave.nim`, `tests/test_vine_comprehensive.nim`)**: Added `--seed <id>` on `vine new`/`create`/`strand` stored as `seed_id` on the strand hash and returned in `create`/`get`/`list`; updated `vine weave` to resolve `seed_id` (falling back to `task_id`) against `<canonical_repo>/.garden/seeds/<id>.toml` and update `status = "WOVEN"` and `updated_at` without modifying `ROADMAP.md`.
+
+### Changed
+- **Drop Windows CI & Release Targets (`ci.yml`, `release.yml`, `README.md`)**: Removed `windows-latest` / `build-windows` jobs from CI and release workflows and documented macOS/Linux CI support (Windows untested / community best-effort) in `README.md`.
+- **Tighten & Layer-Scope `AGENTS.md` Guide (`src/guide.nim`, `AGENTS.md`, `tests/test_vine_comprehensive.nim`)**: Bumped `GuideVersion*` to `v1.9`, trimmed duplicated Rhizo/shell boilerplate into a concise Vine-scoped guide pointing to `skills/vine/SKILL.md`, and updated `AGENTS.md`.` section (or equivalent).
   - Rejects missing changelog modifications with dedicated exit code `5` (`ExitGateChangelogViolation` / `GATE_CHANGELOG_VIOLATION`).
   - Added `--allow-no-changelog` CLI flag, `allow_no_changelog` config option in `vine.toml`, and `VINE_ALLOW_NO_CHANGELOG` environment variable to bypass checks when changes are internal or test-only.
-  - Added `--ensure-unreleased` flag to `vine gate` to automatically scaffold `## [Unreleased]` if missing.
+  - Added `--ensure-unreleased` flag to `vine gate` to automatically scaffold `## [Unreleased]
+
+### Added
+- **Inter-Round Delta Audit (`scripts/strand.lua`, `src/redis_client.nim`, `src/gate.nim`, `src/vine.nim`, `tests/test_vine_comprehensive.nim`)**: Added `last_rejected_commit` (captured from strand `HEAD` on `vine audit reject`) and `last_rejection_reason` persistence in Redis and offline fallback; added `vine audit inspect --since-last-reject` to surface the prior rejection reason, commit SHA, and `git diff <last_rejected_commit>..HEAD` (with a clear message when no prior rejection exists) and exposed `last_rejected_commit` / `last_rejection_reason` in `vine audit inspect --json`.
+- **Seed ↔ Strand Linkage (`src/vine.nim`, `src/strand.nim`, `scripts/strand.lua`, `src/redis_client.nim`, `src/weave.nim`, `tests/test_vine_comprehensive.nim`)**: Added `--seed <id>` on `vine new`/`create`/`strand` stored as `seed_id` on the strand hash and returned in `create`/`get`/`list`; updated `vine weave` to resolve `seed_id` (falling back to `task_id`) against `<canonical_repo>/.garden/seeds/<id>.toml` and update `status = "WOVEN"` and `updated_at` without modifying `ROADMAP.md`.
+
+### Changed
+- **Drop Windows CI & Release Targets (`ci.yml`, `release.yml`, `README.md`)**: Removed `windows-latest` / `build-windows` jobs from CI and release workflows and documented macOS/Linux CI support (Windows untested / community best-effort) in `README.md`.
+- **Tighten & Layer-Scope `AGENTS.md` Guide (`src/guide.nim`, `AGENTS.md`, `tests/test_vine_comprehensive.nim`)**: Bumped `GuideVersion*` to `v1.9`, trimmed duplicated Rhizo/shell boilerplate into a concise Vine-scoped guide pointing to `skills/vine/SKILL.md`, and updated `AGENTS.md`.` if missing.
 - **First-Class `vine changelog` Subcommand (`src/gate.nim`, `src/vine.nim`)**:
-  - `vine changelog [entry]`: Appends bulleted changelog entries under target section (defaults to `## [Unreleased]`, configurable via `--section <name>`).
-  - `--ensure-unreleased`: Scaffolds `## [Unreleased]` before the first version heading if not already present.
+  - `vine changelog [entry]`: Appends bulleted changelog entries under target section (defaults to `## [Unreleased]
+
+### Added
+- **Inter-Round Delta Audit (`scripts/strand.lua`, `src/redis_client.nim`, `src/gate.nim`, `src/vine.nim`, `tests/test_vine_comprehensive.nim`)**: Added `last_rejected_commit` (captured from strand `HEAD` on `vine audit reject`) and `last_rejection_reason` persistence in Redis and offline fallback; added `vine audit inspect --since-last-reject` to surface the prior rejection reason, commit SHA, and `git diff <last_rejected_commit>..HEAD` (with a clear message when no prior rejection exists) and exposed `last_rejected_commit` / `last_rejection_reason` in `vine audit inspect --json`.
+- **Seed ↔ Strand Linkage (`src/vine.nim`, `src/strand.nim`, `scripts/strand.lua`, `src/redis_client.nim`, `src/weave.nim`, `tests/test_vine_comprehensive.nim`)**: Added `--seed <id>` on `vine new`/`create`/`strand` stored as `seed_id` on the strand hash and returned in `create`/`get`/`list`; updated `vine weave` to resolve `seed_id` (falling back to `task_id`) against `<canonical_repo>/.garden/seeds/<id>.toml` and update `status = "WOVEN"` and `updated_at` without modifying `ROADMAP.md`.
+
+### Changed
+- **Drop Windows CI & Release Targets (`ci.yml`, `release.yml`, `README.md`)**: Removed `windows-latest` / `build-windows` jobs from CI and release workflows and documented macOS/Linux CI support (Windows untested / community best-effort) in `README.md`.
+- **Tighten & Layer-Scope `AGENTS.md` Guide (`src/guide.nim`, `AGENTS.md`, `tests/test_vine_comprehensive.nim`)**: Bumped `GuideVersion*` to `v1.9`, trimmed duplicated Rhizo/shell boilerplate into a concise Vine-scoped guide pointing to `skills/vine/SKILL.md`, and updated `AGENTS.md`.`, configurable via `--section <name>`).
+  - `--ensure-unreleased`: Scaffolds `## [Unreleased]
+
+### Added
+- **Inter-Round Delta Audit (`scripts/strand.lua`, `src/redis_client.nim`, `src/gate.nim`, `src/vine.nim`, `tests/test_vine_comprehensive.nim`)**: Added `last_rejected_commit` (captured from strand `HEAD` on `vine audit reject`) and `last_rejection_reason` persistence in Redis and offline fallback; added `vine audit inspect --since-last-reject` to surface the prior rejection reason, commit SHA, and `git diff <last_rejected_commit>..HEAD` (with a clear message when no prior rejection exists) and exposed `last_rejected_commit` / `last_rejection_reason` in `vine audit inspect --json`.
+- **Seed ↔ Strand Linkage (`src/vine.nim`, `src/strand.nim`, `scripts/strand.lua`, `src/redis_client.nim`, `src/weave.nim`, `tests/test_vine_comprehensive.nim`)**: Added `--seed <id>` on `vine new`/`create`/`strand` stored as `seed_id` on the strand hash and returned in `create`/`get`/`list`; updated `vine weave` to resolve `seed_id` (falling back to `task_id`) against `<canonical_repo>/.garden/seeds/<id>.toml` and update `status = "WOVEN"` and `updated_at` without modifying `ROADMAP.md`.
+
+### Changed
+- **Drop Windows CI & Release Targets (`ci.yml`, `release.yml`, `README.md`)**: Removed `windows-latest` / `build-windows` jobs from CI and release workflows and documented macOS/Linux CI support (Windows untested / community best-effort) in `README.md`.
+- **Tighten & Layer-Scope `AGENTS.md` Guide (`src/guide.nim`, `AGENTS.md`, `tests/test_vine_comprehensive.nim`)**: Bumped `GuideVersion*` to `v1.9`, trimmed duplicated Rhizo/shell boilerplate into a concise Vine-scoped guide pointing to `skills/vine/SKILL.md`, and updated `AGENTS.md`.` before the first version heading if not already present.
   - `--check`: Validates whether the changelog exists, has an unreleased section, and is modified in git diff.
 - **Vine Guide v1.7 (`src/guide.nim`)**:
   - Codified the Pre-Weave Changelog Invariant in Section 1 and Section 4 of the canonical guide.

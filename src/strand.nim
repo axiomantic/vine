@@ -68,7 +68,8 @@ proc doStrandNew*(
   createdByParam: string = "",
   ownPaths: seq[string] = @[],
   sealPaths: seq[string] = @[],
-  buildCmdParam: string = ""
+  buildCmdParam: string = "",
+  seedIdParam: string = ""
 ): tuple[manifest: JsonNode, exitCode: int] =
   if taskId.len == 0 or taskId.startsWith("-"):
     var errObj = newJObject()
@@ -359,7 +360,8 @@ proc doStrandNew*(
     createdBy = effectiveCreatedBy,
     ownedPaths = effectiveOwnPaths,
     sealedPaths = effectiveSealPaths,
-    buildCommand = effectiveBuildCmd
+    buildCommand = effectiveBuildCmd,
+    seedId = seedIdParam
   )
   if createRes != nil and createRes.kind == JObject and createRes.hasKey("error"):
     let errText = createRes["error"].getStr("Redis strand registration failed")
@@ -406,6 +408,8 @@ proc doStrandNew*(
     res["sealed_paths"] = %effectiveSealPaths
   if effectiveBuildCmd.len > 0:
     res["build_command"] = %effectiveBuildCmd
+  if seedIdParam.len > 0:
+    res["seed_id"] = %seedIdParam
   return (res, 0)
 
 proc doStrandList*(repoDirParam: string = "", includeAll: bool = false, includeWoven: bool = false): JsonNode =

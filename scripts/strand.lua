@@ -392,6 +392,7 @@ end
 -- ARGV[18]: owned_paths (optional JSON array or comma-separated)
 -- ARGV[19]: sealed_paths (optional JSON array or comma-separated)
 -- ARGV[20]: build_command (optional)
+-- ARGV[21]: seed_id (optional)
 --------------------------------------------------------------------------------
 if action == "create" then
     local strand_id = string.lower(ARGV[3] or "")
@@ -428,6 +429,7 @@ if action == "create" then
     local owned_raw = ARGV[18] or ""
     local sealed_raw = ARGV[19] or ""
     local build_command = ARGV[20] or ""
+    local seed_id = ARGV[21] or ""
 
     local owned_list, owned_err = parse_pattern_list(owned_raw)
     if not owned_list then
@@ -510,6 +512,7 @@ if action == "create" then
         "owned_paths", owned_json,
         "sealed_paths", sealed_json,
         "build_command", build_command,
+        "seed_id", seed_id,
         "custom_test_used", "false",
         "state", "PROVISIONED",
         "status", "PROVISIONED",
@@ -524,6 +527,8 @@ if action == "create" then
         "auditor", "",
         "auditor_pubkey", "",
         "rejection_reason", "",
+        "last_rejection_reason", "",
+        "last_rejected_commit", "",
         "notes", "",
         "audit_ticket_hash", ""
     )
@@ -561,6 +566,7 @@ if action == "create" then
         owned_paths = owned_json,
         sealed_paths = sealed_json,
         build_command = build_command,
+        seed_id = seed_id,
         created_at = now
     })
 
@@ -853,6 +859,7 @@ elseif action == "reject" then
     local notes = ARGV[7] or ""
     local ticket_hash = ARGV[8] or ""
     local force = (ARGV[9] == "1" or string.lower(ARGV[9] or "") == "true")
+    local rejected_commit = ARGV[10] or ""
 
     sync_alt_ticket_hashes(strand_id, auditor_name)
 
@@ -882,6 +889,8 @@ elseif action == "reject" then
         "auditor", auditor_name,
         "auditor_pubkey", auditor_pubkey,
         "rejection_reason", reason,
+        "last_rejection_reason", reason,
+        "last_rejected_commit", rejected_commit,
         "audit_ticket_hash", "",
         "notes", notes
     )
@@ -895,6 +904,8 @@ elseif action == "reject" then
         auditor = auditor_name,
         auditor_pubkey = auditor_pubkey,
         rejection_reason = reason,
+        last_rejection_reason = reason,
+        last_rejected_commit = rejected_commit,
         audit_ticket_hash = "",
         notes = notes
     }, nil)
@@ -906,7 +917,9 @@ elseif action == "reject" then
         lifecycle_state = "REJECTED",
         rejected_at = now,
         auditor = auditor_name,
-        rejection_reason = reason
+        rejection_reason = reason,
+        last_rejection_reason = reason,
+        last_rejected_commit = rejected_commit
     })
 
 --------------------------------------------------------------------------------
@@ -1330,11 +1343,17 @@ elseif action == "inspect" then
         inspected_at = tostring(now)
     }, nil)
 
+    local prev_rej = redis.call('HMGET', strand_key, "last_rejected_commit", "last_rejection_reason", "rejection_reason")
+    local last_rejected_commit = prev_rej[1] or ""
+    local last_rejection_reason = non_empty(prev_rej[2], prev_rej[3] or "")
+
     return cjson.encode({
         status = "OK",
         id = strand_id,
         inspected_tree_sha = inspected_tree_sha,
-        inspected_at = now
+        inspected_at = now,
+        last_rejected_commit = last_rejected_commit,
+        last_rejection_reason = last_rejection_reason
     })
 
 --------------------------------------------------------------------------------

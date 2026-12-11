@@ -19,13 +19,13 @@ proc printHelp*() =
   echo "Vine v" & Version & " — Sub-Second Rift Workspaces & Zero-Mirage Git Weaving"
   echo ""
   echo "Usage:"
-  echo "  vine new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--rift] [--worktree]"
+  echo "  vine new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--seed <id>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--rift] [--worktree]"
   echo "  vine list [--repo <path>] [--all]"
   echo "  vine status [task_id|path] [--dir <path>] [--json]"
   echo "  vine collisions [--repo <path>] [--json]"
   echo "  vine gate [branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--submit] [--author <name>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--timeout <sec>] [--skip-tests] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--skeleton] [--ensure-unreleased] [--test-command <cmd>] [--json] [-- <command...>]"
   echo "  vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <name>] [--commit <msg>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--skeleton] [--listen] [--timeout <sec>] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--test-command <cmd>] [--no-notify] [--json]"
-  echo "  vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--auditor <name>] [--ticket <hex>] [--evidence <text>] [--reason <text>] [--notes <text>] [--findings <file>] [--dir <path>] [--force] [--listen] [--no-notify] [--json]"
+  echo "  vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--auditor <name>] [--ticket <hex>] [--evidence <text>] [--reason <text>] [--notes <text>] [--findings <file>] [--since-last-reject] [--dir <path>] [--force] [--listen] [--no-notify] [--json]"
   echo "  vine sync [--dir <path>] [--base <ref>] [--parent <ref>] [--rebase]"
   echo "  vine weave [branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--force] [--allow-no-tests] [--allow-no-changelog] [--allow-unaudited] [--test-command <cmd>] [--no-notify]"
   echo "  vine changelog [entry] [--dir <path>] [--section <sec>] [--ensure-unreleased] [--check]"
@@ -51,9 +51,9 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
   case cmd
   of "new", "create", "strand":
     if args.len > 0 and args[0].toLowerAscii in ["new", "create"]:
-      echo "Usage: vine strand new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--rift] [--worktree] [--worker <agent_id>] [--orchestrator <name>] [--created-by <name>]"
+      echo "Usage: vine strand new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--seed <id>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--rift] [--worktree] [--worker <agent_id>] [--orchestrator <name>] [--created-by <name>]"
     else:
-      echo "Usage: vine new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--rift] [--worktree] [--worker <agent_id>] [--orchestrator <name>] [--created-by <name>]"
+      echo "Usage: vine new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--seed <id>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--rift] [--worktree] [--worker <agent_id>] [--orchestrator <name>] [--created-by <name>]"
     echo ""
     echo "Options:"
     echo "  --task, --name           Task ID identifier"
@@ -61,6 +61,7 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --branch, -b <name>      Branch name for strand"
     echo "  --base <ref>             Base Git reference (default: HEAD)"
     echo "  --parent, --from <ref>   Explicit parent branch (auto-creates epic/* from primary_branch)"
+    echo "  --seed <id>              Linked Garden seed ID (.garden/seeds/<id>.toml)"
     echo "  --own <paths>            Owned relative path/glob write-set (comma-separated or repeatable)"
     echo "  --seal <paths>           Sealed contract relative path/glob (comma-separated or repeatable)"
     echo "  --build-command <cmd>    Phase 1 compile/typecheck command for contract skeletons"
@@ -141,7 +142,7 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --json                   Output submission result as JSON"
     return true
   of "audit":
-    echo "Usage: vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--auditor <agent_id>] [--ticket <hex>] [--evidence <text>] [--notes <text>] [--reason <text>] [--findings <file>] [--dir <path>] [--allow-role-id] [--no-notify] [--json]"
+    echo "Usage: vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--auditor <agent_id>] [--ticket <hex>] [--evidence <text>] [--notes <text>] [--reason <text>] [--findings <file>] [--since-last-reject] [--dir <path>] [--allow-role-id] [--no-notify] [--json]"
     echo ""
     echo "Options:"
     echo "  --task, --task-id        Target task ID"
@@ -155,6 +156,7 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --force                  Bypass delivery ticket verification (reject only; banned on approve)"
     echo "  --listen, -l             Arm single-shot rhizo listener after audit completion"
     echo "  --findings <file>        Path to audit findings file"
+    echo "  --since-last-reject      Diff against previous rejection commit on inspect"
     echo "  --dir, -d <path>         Path to strand directory"
     echo "  --no-notify              Silence Redis notifications"
     echo "  --json                   Output audit result as JSON"
@@ -255,6 +257,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     var ownPaths: seq[string] = @[]
     var sealPaths: seq[string] = @[]
     var buildCmd = ""
+    var seedId = ""
     var forceRift = false
     var forceWorktree = false
     var i = 1
@@ -301,6 +304,9 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a == "--build-command" and i + 1 < args.len:
         buildCmd = args[i+1]; inc i
       elif a.startsWith("--build-command="): buildCmd = a[16..^1]
+      elif a == "--seed" and i + 1 < args.len:
+        seedId = args[i+1]; inc i
+      elif a.startsWith("--seed="): seedId = a[7..^1]
       elif (a in ["--worker", "--author", "--agent", "--agent-id", "--id"]) and i + 1 < args.len:
         workerName = args[i+1]; inc i
       elif a.startsWith("--worker="): workerName = a[9..^1]
@@ -323,10 +329,10 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a == "--worktree": forceWorktree = true
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine new")
-        stderr.writeLine("Valid options: --task (--task-id, --name), --repo (-r), --branch (-b), --base, --parent (--from), --own, --seal, --build-command, --worker (--author, --agent, --agent-id, --id), --orchestrator, --created-by, --rift, --worktree")
+        stderr.writeLine("Valid options: --task (--task-id, --name), --repo (-r), --branch (-b), --base, --parent (--from), --seed, --own, --seal, --build-command, --worker (--author, --agent, --agent-id, --id), --orchestrator, --created-by, --rift, --worktree")
         quit(2)
       inc i
-    let (res, code) = doStrandNew(taskId, repoDir, branch, baseRef, forceRift, forceWorktree, parentBranch, workerName, orchName, createdBy, ownPaths, sealPaths, buildCmd)
+    let (res, code) = doStrandNew(taskId, repoDir, branch, baseRef, forceRift, forceWorktree, parentBranch, workerName, orchName, createdBy, ownPaths, sealPaths, buildCmd, seedId)
     if code != 0:
       stderr.writeLine(pretty(res))
       quit(code)
@@ -768,6 +774,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     var weave = false
     var noNotify = false
     var allowRoleId = false
+    var sinceLastReject = false
     var jsonOut = false
     var i = 2
     while i < args.len:
@@ -818,6 +825,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a.startsWith("--evidence="): evidence = a[11..^1]
       elif a.startsWith("--notes="): evidence = a[8..^1]
       elif a == "--no-notify": noNotify = true
+      elif a == "--since-last-reject": sinceLastReject = true
       elif a == "--json": jsonOut = true
       elif not a.startsWith("-"):
         if target.len == 0 and strandDir.len == 0:
@@ -836,7 +844,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         elif subaction == "reject":
           stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --auditor (--agent, --agent-id, --id), --ticket (--token), --reason (--notes, --findings), --dir (-d), --listen (-l), --allow-role-id, --force (-f), --json")
         else:
-          stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --dir (-d), --json")
+          stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --dir (-d), --since-last-reject, --json")
         quit(2)
       inc i
 
@@ -855,23 +863,37 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       weaveParam = weave,
       listenParam = false,
       allowRoleId = allowRoleId,
-      baseRefParam = baseRef
+      baseRefParam = baseRef,
+      sinceLastReject = sinceLastReject
     )
     if jsonOut:
       echo pretty(res)
     else:
       if code == 0:
         if subaction == "inspect":
+          if res.getOrDefault("since_last_reject").getBool(false):
+            let prevSha = res.getOrDefault("last_rejected_commit").getStr("")
+            let prevReason = res.getOrDefault("last_rejection_reason").getStr("")
+            echo "[DELTA AUDIT] Comparing against last rejection commit"
+            echo "  Last Rejected Commit : " & (if prevSha.len > 0: prevSha else: "(none recorded)")
+            echo "  Last Rejection Reason: " & (if prevReason.len > 0: prevReason else: "(none recorded)")
+            if res.hasKey("delta_note"):
+              echo "  Note                 : " & res["delta_note"].getStr("")
+            echo "--------------------------------------------------------------------------------"
           let diffText = res.getOrDefault("diff").getStr("")
           if diffText.strip().len > 0:
             echo diffText
           else:
-            echo "(no diff against base)"
+            echo (if res.getOrDefault("since_last_reject").getBool(false) and res.getOrDefault("last_rejected_commit").getStr("").len > 0: "(no changes since last rejection commit)" else: "(no diff against base)")
           echo "================================================================================"
           echo "[INSPECTED] Strand diff inspected for Key 3 Adversarial Audit!"
           echo "  Task ID           : " & res{"task_id"}.getStr("")
           echo "  Inspected Tree SHA: " & res{"inspected_tree_sha"}.getStr("")
           echo "  Base Reference    : " & res{"base_ref"}.getStr("")
+          if res.getOrDefault("last_rejected_commit").getStr("").len > 0:
+            echo "  Last Rejected SHA : " & res{"last_rejected_commit"}.getStr("")
+          if res.getOrDefault("last_rejection_reason").getStr("").len > 0:
+            echo "  Last Reject Reason: " & res{"last_rejection_reason"}.getStr("")
           if res.hasKey("owned_paths") and res["owned_paths"].kind == JArray and res["owned_paths"].len > 0:
             var opList: seq[string] = @[]
             for p in res["owned_paths"]: opList.add(p.getStr())

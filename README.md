@@ -44,6 +44,9 @@ However, Vine is designed from the ground up to pair seamlessly with **Rhizo** a
 
 ## Installation
 
+> [!NOTE]
+> **Platform Support**: Vine is built and CI-tested on **macOS** and **Linux**. Windows is untested and community best-effort.
+
 ### 1. For AI Coding Assistants (Recommended)
 
 Install the skills globally (`-g`) across all your coding assistants (Claude Code, Antigravity, Cursor, Codex, OpenCode, etc.):
