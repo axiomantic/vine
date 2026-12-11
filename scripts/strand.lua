@@ -70,6 +70,10 @@ local function update_strand_state(strand_id, old_state, new_state, project)
     update_strand_state_for_prefix(prefix, strand_id, old_state, new_state, project)
 end
 
+local function publish_monitor(action, strand_id, project, state)
+    redis.call("PUBLISH", prefix .. "events:monitor", cjson.encode({ domain = "strand", action = action, id = strand_id, project = project or "", state = state or "" }))
+end
+
 local function copy_hash(src_key, dst_key)
     local raw = redis.call('HGETALL', src_key)
     if #raw > 0 then
@@ -548,6 +552,8 @@ if action == "create" then
         mirror_strand_full(prefix, "rhizo:", strand_id)
     end
 
+    publish_monitor("create", strand_id, project, "PROVISIONED")
+
     return cjson.encode({
         status = "OK",
         id = strand_id,
@@ -674,6 +680,7 @@ elseif action == "submit" then
 
     update_strand_state(strand_id, old_state, "SUBMITTED", project)
     mirror_strand_fields(strand_id, old_state, "SUBMITTED", project, mirror_fields, {"last_gate_error"})
+    publish_monitor("submit", strand_id, project, "SUBMITTED")
 
     return cjson.encode({
         status = "OK",
@@ -814,6 +821,7 @@ elseif action == "ratify" then
         audit_ticket_hash = "",
         notes = notes
     }, nil)
+    publish_monitor("ratify", strand_id, project, "RATIFIED")
 
     return cjson.encode({
         status = "OK",
@@ -909,6 +917,7 @@ elseif action == "reject" then
         audit_ticket_hash = "",
         notes = notes
     }, nil)
+    publish_monitor("reject", strand_id, project, "REJECTED")
 
     return cjson.encode({
         status = "OK",
@@ -985,6 +994,7 @@ elseif action == "weave" then
             woven_by = by_agent
         }, nil)
     end
+    publish_monitor("weave", strand_id, project, "WOVEN")
 
     return cjson.encode({
         status = "OK",
@@ -1214,6 +1224,7 @@ elseif action == "update_gate" then
 
     update_strand_state(strand_id, old_state, new_state, project)
     mirror_strand_fields(strand_id, old_state, new_state, project, mirror_fields, del_fields)
+    publish_monitor("update_gate", strand_id, project, new_state)
 
     return cjson.encode({
         status = "OK",
@@ -1235,7 +1246,7 @@ elseif action == "prune" or action == "delete" then
     local function prune_for_prefix(pfx)
         local sk = pfx .. "strand:" .. strand_id
         if redis.call('EXISTS', sk) == 0 then
-            return false
+            return false, ""
         end
         local meta = redis.call('HMGET', sk, "state", "project", "strand_path", "machine_id")
         local old_state = meta[1] or ""
@@ -1256,10 +1267,10 @@ elseif action == "prune" or action == "delete" then
             redis.call('HDEL', pfx .. "strands:by_path", old_path)
         end
         redis.call('DEL', sk)
-        return true
+        return true, project
     end
 
-    local found = prune_for_prefix(prefix)
+    local found, pruned_project = prune_for_prefix(prefix)
     if mirror_to_vine then
         prune_for_prefix("vine:")
     elseif mirror_to_rhizo then
@@ -1269,6 +1280,8 @@ elseif action == "prune" or action == "delete" then
     if not found then
         return cjson.encode({ status = "NOT_FOUND", id = strand_id })
     end
+
+    publish_monitor("prune", strand_id, pruned_project, "PRUNED")
 
     return cjson.encode({
         status = "OK",
@@ -1343,9 +1356,12 @@ elseif action == "inspect" then
         inspected_at = tostring(now)
     }, nil)
 
-    local prev_rej = redis.call('HMGET', strand_key, "last_rejected_commit", "last_rejection_reason", "rejection_reason")
+    local prev_rej = redis.call('HMGET', strand_key, "last_rejected_commit", "last_rejection_reason", "rejection_reason", "state", "project")
     local last_rejected_commit = prev_rej[1] or ""
     local last_rejection_reason = non_empty(prev_rej[2], prev_rej[3] or "")
+    local cur_state = prev_rej[4] or ""
+    local project = prev_rej[5] or ""
+    publish_monitor("inspect", strand_id, project, cur_state)
 
     return cjson.encode({
         status = "OK",
@@ -1606,6 +1622,7 @@ elseif action == "sync_base" then
         eff_new_state = new_state
     end
     mirror_strand_fields(strand_id, old_state, eff_new_state, project, mirror_fields, nil)
+    publish_monitor("sync_base", strand_id, project, eff_new_state or old_state)
 
     return cjson.encode({
         status = "OK",

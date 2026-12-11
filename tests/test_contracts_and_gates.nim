@@ -2,7 +2,7 @@
 # disjoint path ownership (--own), contract sealing (--seal), epic branch lifecycle,
 # in-place epic weaving, and the Epic-to-Main integration gate.
 
-import std/[unittest, os, osproc, strutils, json, tables, times]
+import std/[unittest, os, osproc, strutils, json, tables, times, net]
 import tripwire
 import tripwire/plugins/osproc as nfos
 import config, redis_client, gate, strand, weave, crypto, test_helpers
@@ -1040,4 +1040,102 @@ contract_primitives = ["UNIMPLEMENTED_CONTRACT", "CUSTOM_CONTRACT_STUB"]
       cleanupRedisKeyPattern(rhizoCompatPrefix & "*")
       cleanupRedisKeyPattern(customPrefix & "*")
       cleanupRedisKeyPattern(clusterPrefix & "*")
+
+  test "scripts/strand.lua monitor pub/sub emits events:monitor JSON on create, reject, and weave":
+    if not isRedisAvailable():
+      skip()
+    else:
+      let cfg = loadRedisConfig()
+      let monPrefix = "test_mon_cg_" & $getCurrentProcessId() & ":"
+      let monChannel = monPrefix & "events:monitor"
+      let monId = nextId("lua-mon")
+      var subSock = newSocket()
+      defer:
+        try: subSock.close()
+        except CatchableError: discard
+        cleanupRedisKeyPattern(monPrefix & "*")
+      subSock.connect(cfg.host, cfg.port, cfg.timeoutMs)
+      if cfg.password.len > 0:
+        subSock.send(formatRespCommand(["AUTH", cfg.password]))
+        discard subSock.readRespResponse(cfg.timeoutMs)
+      subSock.send(formatRespCommand(["SUBSCRIBE", monChannel]))
+      let subAck = subSock.readRespResponse(cfg.timeoutMs)
+      check subAck != nil
+      check subAck.kind == JArray
+      check subAck.len == 3
+      check subAck[0].getStr() == "subscribe"
+
+      proc readMonitorEvent(s: Socket, chan: string, timeoutMs: int): JsonNode =
+        let msg = s.readRespResponse(timeoutMs)
+        check msg != nil
+        check msg.kind == JArray
+        check msg.len == 3
+        check msg[0].getStr() == "message"
+        check msg[1].getStr() == chan
+        if msg[2].kind == JString:
+          return parseJson(msg[2].getStr())
+        return msg[2]
+
+      let cRes = executeRawRedis([
+        "EVAL", strandLuaScript, "0", monPrefix, "create",
+        monId, "mon-proj", "/tmp/mon", "strand/" & monId, "main", "deadbeef", "worker-m", "worker-m", "orch-m"
+      ])
+      check cRes != nil and cRes.kind == JObject
+      check cRes["status"].getStr() == "OK"
+      let evCreate = readMonitorEvent(subSock, monChannel, cfg.timeoutMs)
+      check evCreate == %*{
+        "domain": "strand",
+        "action": "create",
+        "id": monId,
+        "project": "mon-proj",
+        "state": "PROVISIONED"
+      }
+
+      let s1Res = executeRawRedis([
+        "EVAL", strandLuaScript, "0", monPrefix, "submit",
+        monId, "gate-m1", "worker-m", "worker-m", "tree-m1", "head-m1"
+      ])
+      check s1Res != nil and s1Res.kind == JObject
+      check s1Res["status"].getStr() == "OK"
+      let evSub1 = readMonitorEvent(subSock, monChannel, cfg.timeoutMs)
+      check evSub1["action"].getStr() == "submit"
+
+      let rejRes = executeRawRedis([
+        "EVAL", strandLuaScript, "0", monPrefix, "reject",
+        monId, "auditor-m", "auditor-m", "needs fix", "notes", "", "1", "deadbeef"
+      ])
+      check rejRes != nil and rejRes.kind == JObject
+      check rejRes["status"].getStr() == "OK"
+      let evReject = readMonitorEvent(subSock, monChannel, cfg.timeoutMs)
+      check evReject == %*{
+        "domain": "strand",
+        "action": "reject",
+        "id": monId,
+        "project": "mon-proj",
+        "state": "REJECTED"
+      }
+
+      let s2Res = executeRawRedis([
+        "EVAL", strandLuaScript, "0", monPrefix, "submit",
+        monId, "gate-m2", "worker-m", "worker-m", "tree-m2", "head-m2"
+      ])
+      check s2Res != nil and s2Res.kind == JObject
+      check s2Res["status"].getStr() == "OK"
+      let evSub2 = readMonitorEvent(subSock, monChannel, cfg.timeoutMs)
+      check evSub2["action"].getStr() == "submit"
+
+      let wRes = executeRawRedis([
+        "EVAL", strandLuaScript, "0", monPrefix, "weave",
+        monId, "merge-m1", "orch-m", "1"
+      ])
+      check wRes != nil and wRes.kind == JObject
+      check wRes["status"].getStr() == "OK"
+      let evWeave = readMonitorEvent(subSock, monChannel, cfg.timeoutMs)
+      check evWeave == %*{
+        "domain": "strand",
+        "action": "weave",
+        "id": monId,
+        "project": "mon-proj",
+        "state": "WOVEN"
+      }
 teardownSuite()
