@@ -97,6 +97,132 @@ proc sendRhizoMulticast*(project: string, subject: string, bodyJson: string, sen
   let (_, code) = execCmdEx(cmd)
   return code == 0
 
+proc buildStrandNotificationPayload*(
+  manifest: JsonNode,
+  event: string,
+  details: JsonNode = nil
+): tuple[subject: string, payload: JsonNode, project, author, auditor, orchestrator, createdBy: string] =
+  let taskId = if manifest != nil and manifest.hasKey("task_id"): manifest["task_id"].getStr("")
+               elif details != nil and details.hasKey("task_id"): details["task_id"].getStr("")
+               else: "unknown-task"
+
+  var project = if manifest != nil and manifest.hasKey("project"): manifest["project"].getStr("")
+                elif details != nil and details.hasKey("project"): details["project"].getStr("")
+                else: ""
+  if project.len == 0:
+    project = "vine"
+
+  let strandPath = if manifest != nil and manifest.hasKey("strand_path"): manifest["strand_path"].getStr("")
+                   elif details != nil and details.hasKey("strand_path"): details["strand_path"].getStr("")
+                   else: ""
+
+  let branch = if manifest != nil and manifest.hasKey("branch"): manifest["branch"].getStr("")
+               elif details != nil and details.hasKey("branch"): details["branch"].getStr("")
+               else: ""
+
+  let baseBranch = if manifest != nil and manifest.hasKey("base_branch"): manifest["base_branch"].getStr("main")
+                   elif details != nil and details.hasKey("base_branch"): details["base_branch"].getStr("main")
+                   else: "main"
+
+  let author = if manifest != nil and manifest.hasKey("author"): manifest["author"].getStr("")
+               elif manifest != nil and manifest.hasKey("worker"): manifest["worker"].getStr("")
+               elif manifest != nil and manifest.hasKey("worker_name"): manifest["worker_name"].getStr("")
+               elif details != nil and details.hasKey("author"): details["author"].getStr("")
+               else: ""
+
+  let auditor = if manifest != nil and manifest.hasKey("auditor"): manifest["auditor"].getStr("")
+                elif details != nil and details.hasKey("auditor"): details["auditor"].getStr("")
+                else: ""
+
+  let orchestrator = if manifest != nil and manifest.hasKey("orchestrator"): manifest["orchestrator"].getStr("")
+                     elif manifest != nil and manifest.hasKey("orch_name"): manifest["orch_name"].getStr("")
+                     elif details != nil and details.hasKey("orchestrator"): details["orchestrator"].getStr("")
+                     else: ""
+
+  let createdBy = if manifest != nil and manifest.hasKey("created_by"): manifest["created_by"].getStr("")
+                  elif details != nil and details.hasKey("created_by"): details["created_by"].getStr("")
+                  else: ""
+
+  let gateToken = if manifest != nil and manifest.hasKey("gate_token"): manifest["gate_token"].getStr("")
+                  elif details != nil and details.hasKey("gate_token"): details["gate_token"].getStr("")
+                  else: ""
+
+  let mergeTreeSha = if manifest != nil and manifest.hasKey("merge_tree_sha"): manifest["merge_tree_sha"].getStr("")
+                     elif details != nil and details.hasKey("merge_tree_sha"): details["merge_tree_sha"].getStr("")
+                     else: ""
+
+  let auditToken = if manifest != nil and manifest.hasKey("audit_token"): manifest["audit_token"].getStr("")
+                   elif details != nil and details.hasKey("audit_token"): details["audit_token"].getStr("")
+                   else: ""
+
+  var subject = ""
+  var payload = newJObject()
+  payload["event"] = %event
+  payload["task_id"] = %taskId
+  payload["project"] = %project
+  if strandPath.len > 0: payload["strand_path"] = %strandPath
+  if branch.len > 0: payload["branch"] = %branch
+  if baseBranch.len > 0: payload["base_branch"] = %baseBranch
+  if author.len > 0: payload["author"] = %author
+  if createdBy.len > 0: payload["created_by"] = %createdBy
+
+  case event
+  of "STRAND_SUBMITTED":
+    subject = "STRAND_SUBMITTED: " & taskId & " (Keys 1 & 2 Passed)"
+    payload["status"] = %"READY_FOR_AUDIT"
+    if orchestrator.len > 0: payload["orchestrator"] = %orchestrator
+    if createdBy.len > 0: payload["created_by"] = %createdBy
+    if gateToken.len > 0: payload["gate_token"] = %gateToken
+    if mergeTreeSha.len > 0: payload["merge_tree_sha"] = %mergeTreeSha
+    if details != nil and details.hasKey("gate_report_path") and details["gate_report_path"].getStr("").len > 0:
+      payload["gate_report_path"] = details["gate_report_path"]
+
+  of "AUDIT_RATIFIED":
+    subject = "AUDIT_RATIFIED: " & taskId & " (Key 3 Gate Passed)"
+    payload["status"] = %"AUDIT_RATIFIED"
+    if auditor.len > 0: payload["auditor"] = %auditor
+    if auditToken.len > 0: payload["audit_token"] = %auditToken
+    if gateToken.len > 0: payload["gate_token"] = %gateToken
+    if mergeTreeSha.len > 0: payload["merge_tree_sha"] = %mergeTreeSha
+
+  of "AUDIT_REJECTED":
+    subject = "AUDIT_REJECTED: " & taskId & " (Rework Required)"
+    payload["status"] = %"AUDIT_REJECTED"
+    if auditor.len > 0: payload["auditor"] = %auditor
+    let reason = if details != nil and details.hasKey("rejection_reason"): details["rejection_reason"].getStr("")
+                 elif manifest != nil and manifest.hasKey("rejection_reason"): manifest["rejection_reason"].getStr("")
+                 else: "Defects detected during adversarial review."
+    payload["reason"] = %reason
+    let findings = if details != nil and details.hasKey("findings"): details["findings"].getStr("")
+                   elif manifest != nil and manifest.hasKey("findings"): manifest["findings"].getStr("")
+                   else: ""
+    if findings.len > 0: payload["findings"] = %findings
+
+  of "STRAND_WOVEN":
+    subject = "STRAND_WOVEN: " & taskId & " (Trunk Integration Complete)"
+    payload["status"] = %"WOVEN"
+    let canonicalRepo = if details != nil and details.hasKey("canonical_repo"): details["canonical_repo"].getStr("")
+                        elif manifest != nil and manifest.hasKey("canonical_repo"): manifest["canonical_repo"].getStr("")
+                        else: ""
+    if canonicalRepo.len > 0: payload["canonical_repo"] = %canonicalRepo
+    if auditor.len > 0: payload["auditor"] = %auditor
+
+  else:
+    subject = "STRAND_EVENT: " & taskId & " (" & event & ")"
+    payload["status"] = %(if manifest != nil and manifest.hasKey("status"): manifest["status"].getStr("") else: event)
+
+  if event in ["AUDIT_RATIFIED", "AUDIT_REJECTED"]:
+    if details != nil:
+      for key in ["audit_report_path", "audit_latest_path", "audit_round"]:
+        if details.hasKey(key):
+          payload[key] = details[key]
+    if details != nil and details.hasKey("gate_report_path") and details["gate_report_path"].getStr("").len > 0:
+      payload["gate_report_path"] = details["gate_report_path"]
+    elif manifest != nil and manifest.hasKey("gate_report_path") and manifest["gate_report_path"].getStr("").len > 0:
+      payload["gate_report_path"] = manifest["gate_report_path"]
+
+  return (subject, payload, project, author, auditor, orchestrator, createdBy)
+
 proc notifyStrandEvent*(
   manifest: JsonNode,
   event: string,
@@ -116,112 +242,14 @@ proc notifyStrandEvent*(
     return res
 
   try:
-    let taskId = if manifest != nil and manifest.hasKey("task_id"): manifest["task_id"].getStr("")
-                 elif details != nil and details.hasKey("task_id"): details["task_id"].getStr("")
-                 else: "unknown-task"
-
-    var project = if manifest != nil and manifest.hasKey("project"): manifest["project"].getStr("")
-                  elif details != nil and details.hasKey("project"): details["project"].getStr("")
-                  else: ""
-    if project.len == 0:
-      project = "vine"
-
-    let strandPath = if manifest != nil and manifest.hasKey("strand_path"): manifest["strand_path"].getStr("")
-                     elif details != nil and details.hasKey("strand_path"): details["strand_path"].getStr("")
-                     else: ""
-
-    let branch = if manifest != nil and manifest.hasKey("branch"): manifest["branch"].getStr("")
-                 elif details != nil and details.hasKey("branch"): details["branch"].getStr("")
-                 else: ""
-
-    let baseBranch = if manifest != nil and manifest.hasKey("base_branch"): manifest["base_branch"].getStr("main")
-                     elif details != nil and details.hasKey("base_branch"): details["base_branch"].getStr("main")
-                     else: "main"
-
-    var author = if manifest != nil and manifest.hasKey("author"): manifest["author"].getStr("")
-                 elif manifest != nil and manifest.hasKey("worker"): manifest["worker"].getStr("")
-                 elif manifest != nil and manifest.hasKey("worker_name"): manifest["worker_name"].getStr("")
-                 elif details != nil and details.hasKey("author"): details["author"].getStr("")
-                 else: ""
-
-    var auditor = if manifest != nil and manifest.hasKey("auditor"): manifest["auditor"].getStr("")
-                  elif details != nil and details.hasKey("auditor"): details["auditor"].getStr("")
-                  else: ""
-
-    var orchestrator = if manifest != nil and manifest.hasKey("orchestrator"): manifest["orchestrator"].getStr("")
-                       elif manifest != nil and manifest.hasKey("orch_name"): manifest["orch_name"].getStr("")
-                       elif details != nil and details.hasKey("orchestrator"): details["orchestrator"].getStr("")
-                       else: ""
-
-    var createdBy = if manifest != nil and manifest.hasKey("created_by"): manifest["created_by"].getStr("")
-                    elif details != nil and details.hasKey("created_by"): details["created_by"].getStr("")
-                    else: ""
-
-    let gateToken = if manifest != nil and manifest.hasKey("gate_token"): manifest["gate_token"].getStr("")
-                    elif details != nil and details.hasKey("gate_token"): details["gate_token"].getStr("")
-                    else: ""
-
-    let mergeTreeSha = if manifest != nil and manifest.hasKey("merge_tree_sha"): manifest["merge_tree_sha"].getStr("")
-                       elif details != nil and details.hasKey("merge_tree_sha"): details["merge_tree_sha"].getStr("")
-                       else: ""
-
-    let auditToken = if manifest != nil and manifest.hasKey("audit_token"): manifest["audit_token"].getStr("")
-                     elif details != nil and details.hasKey("audit_token"): details["audit_token"].getStr("")
-                     else: ""
-
-    var subject = ""
-    var payload = newJObject()
-    payload["event"] = %event
-    payload["task_id"] = %taskId
-    payload["project"] = %project
-    if strandPath.len > 0: payload["strand_path"] = %strandPath
-    if branch.len > 0: payload["branch"] = %branch
-    if baseBranch.len > 0: payload["base_branch"] = %baseBranch
-    if author.len > 0: payload["author"] = %author
-    if createdBy.len > 0: payload["created_by"] = %createdBy
-
-    case event
-    of "STRAND_SUBMITTED":
-      subject = "STRAND_SUBMITTED: " & taskId & " (Keys 1 & 2 Passed)"
-      payload["status"] = %"READY_FOR_AUDIT"
-      if orchestrator.len > 0: payload["orchestrator"] = %orchestrator
-      if createdBy.len > 0: payload["created_by"] = %createdBy
-      if gateToken.len > 0: payload["gate_token"] = %gateToken
-      if mergeTreeSha.len > 0: payload["merge_tree_sha"] = %mergeTreeSha
-
-    of "AUDIT_RATIFIED":
-      subject = "AUDIT_RATIFIED: " & taskId & " (Key 3 Gate Passed)"
-      payload["status"] = %"AUDIT_RATIFIED"
-      if auditor.len > 0: payload["auditor"] = %auditor
-      if auditToken.len > 0: payload["audit_token"] = %auditToken
-      if gateToken.len > 0: payload["gate_token"] = %gateToken
-      if mergeTreeSha.len > 0: payload["merge_tree_sha"] = %mergeTreeSha
-
-    of "AUDIT_REJECTED":
-      subject = "AUDIT_REJECTED: " & taskId & " (Rework Required)"
-      payload["status"] = %"AUDIT_REJECTED"
-      if auditor.len > 0: payload["auditor"] = %auditor
-      let reason = if details != nil and details.hasKey("rejection_reason"): details["rejection_reason"].getStr("")
-                   elif manifest != nil and manifest.hasKey("rejection_reason"): manifest["rejection_reason"].getStr("")
-                   else: "Defects detected during adversarial review."
-      payload["reason"] = %reason
-      let findings = if details != nil and details.hasKey("findings"): details["findings"].getStr("")
-                     elif manifest != nil and manifest.hasKey("findings"): manifest["findings"].getStr("")
-                     else: ""
-      if findings.len > 0: payload["findings"] = %findings
-
-    of "STRAND_WOVEN":
-      subject = "STRAND_WOVEN: " & taskId & " (Trunk Integration Complete)"
-      payload["status"] = %"WOVEN"
-      let canonicalRepo = if details != nil and details.hasKey("canonical_repo"): details["canonical_repo"].getStr("")
-                          elif manifest != nil and manifest.hasKey("canonical_repo"): manifest["canonical_repo"].getStr("")
-                          else: ""
-      if canonicalRepo.len > 0: payload["canonical_repo"] = %canonicalRepo
-      if auditor.len > 0: payload["auditor"] = %auditor
-
-    else:
-      subject = "STRAND_EVENT: " & taskId & " (" & event & ")"
-      payload["status"] = %(if manifest != nil and manifest.hasKey("status"): manifest["status"].getStr("") else: event)
+    let msg = buildStrandNotificationPayload(manifest, event, details)
+    let subject = msg.subject
+    let payload = msg.payload
+    let project = msg.project
+    let author = msg.author
+    let auditor = msg.auditor
+    let orchestrator = msg.orchestrator
+    let createdBy = msg.createdBy
 
     let sender = if author.len > 0: author
                  elif auditor.len > 0: auditor

@@ -567,6 +567,242 @@ proc matchesSealedContentHash*(content, expectedHash: string): bool =
     return true
   return false
 
+proc sanitizeReportPathSegment*(s: string, fallback: string): string =
+  let trimmed = s.strip()
+  if trimmed.len == 0 or trimmed in [".", ".."]:
+    return fallback
+  var cleaned = newStringOfCap(trimmed.len)
+  for c in trimmed:
+    if c in {'A'..'Z', 'a'..'z', '0'..'9', '-', '_', '.'}:
+      cleaned.add(c)
+    else:
+      cleaned.add('_')
+  while ".." in cleaned:
+    cleaned = cleaned.replace("..", "_")
+  if cleaned.strip(chars = {'.', '_'}).len == 0 or cleaned in [".", ".."]:
+    return fallback
+  return cleaned
+
+proc getVineReportDir*(project, taskId: string): string =
+  let base = if dirExists("/tmp"): "/tmp" else: getTempDir()
+  return base / ("vine-" & sanitizeReportPathSegment(project, "vine")) / sanitizeReportPathSegment(taskId, "strand")
+
+proc formatGateField(node: JsonNode, key: string, defaultVal: string = "(none)"): string =
+  if node == nil or not node.hasKey(key):
+    return defaultVal
+  let v = node[key]
+  case v.kind
+  of JString:
+    let s = v.getStr("").strip()
+    return if s.len > 0: s else: defaultVal
+  of JFloat:
+    return formatFloat(v.getFloat(), ffDecimal, 2)
+  of JInt:
+    return $v.getInt()
+  of JBool:
+    return $v.getBool()
+  else:
+    let s = $v
+    return if s.len > 0: s else: defaultVal
+
+proc resolveField(primary, fallback: JsonNode, key: string, defaultVal: string = "(none)"): string =
+  let p = formatGateField(primary, key, "")
+  if p.len > 0: return p
+  let f = formatGateField(fallback, key, "")
+  if f.len > 0: return f
+  return defaultVal
+
+proc writeGateMarkdownReport*(
+  project: string,
+  taskId: string,
+  gateRes: JsonNode,
+  capturedOutput: string = ""
+): string =
+  let effProject = if project.len > 0: project else: "vine"
+  let effTaskId = if taskId.len > 0: taskId else: "strand"
+  let reportDir = getVineReportDir(effProject, effTaskId)
+  try:
+    createDir(reportDir)
+  except CatchableError:
+    return ""
+
+  let reportPath = reportDir / "gate-latest.md"
+  let key1Status = formatGateField(gateRes, "key1_mechanical", "")
+  let mergeTreeSha = formatGateField(gateRes, "merge_tree_sha", "")
+  let key1Display = if key1Status.len > 0 and mergeTreeSha.len > 0:
+                      key1Status & " (" & mergeTreeSha & ")"
+                    elif mergeTreeSha.len > 0:
+                      mergeTreeSha
+                    elif key1Status.len > 0:
+                      key1Status
+                    else:
+                      "(none)"
+
+  var durationParts: seq[string] = @[]
+  if gateRes != nil and gateRes.hasKey("test_duration_ms"):
+    durationParts.add("test: " & formatFloat(gateRes["test_duration_ms"].getFloat(), ffDecimal, 2))
+  if gateRes != nil and gateRes.hasKey("build_duration_ms"):
+    durationParts.add("build: " & formatFloat(gateRes["build_duration_ms"].getFloat(), ffDecimal, 2))
+  if gateRes != nil and gateRes.hasKey("mechanical_gate_ms"):
+    durationParts.add("mechanical: " & formatFloat(gateRes["mechanical_gate_ms"].getFloat(), ffDecimal, 2))
+  let durationDisplay = if durationParts.len > 0: durationParts.join(", ") else: "(none)"
+
+  var outBody = ""
+  if gateRes != nil:
+    if gateRes.hasKey("forensic_envelope") and gateRes["forensic_envelope"].getStr("").strip().len > 0:
+      outBody = gateRes["forensic_envelope"].getStr("").strip()
+    elif gateRes.hasKey("compiler_output") and gateRes["compiler_output"].getStr("").strip().len > 0:
+      outBody = gateRes["compiler_output"].getStr("").strip()
+  if outBody.len == 0 and capturedOutput.strip().len > 0:
+    outBody = capturedOutput.strip()
+  if outBody.len == 0 and gateRes != nil:
+    for errKey in ["ownership_error", "contract_error", "stale_contract_error",
+                   "two_point_diff_error", "changelog_error", "red_mirage_error", "error"]:
+      if gateRes.hasKey(errKey) and gateRes[errKey].getStr("").strip().len > 0:
+        outBody = gateRes[errKey].getStr("").strip()
+        break
+    if outBody.len == 0 and gateRes.hasKey("conflicts") and gateRes["conflicts"].kind == JArray and gateRes["conflicts"].len > 0:
+      var conflictLines: seq[string] = @[]
+      for item in gateRes["conflicts"]:
+        conflictLines.add(item.getStr(""))
+      outBody = conflictLines.join("\n").strip()
+  if outBody.len == 0:
+    outBody = "(none)"
+
+  let fence = if outBody.contains("```"): "````" else: "```"
+  let content = [
+    "# Vine Gate Report: " & effTaskId,
+    "",
+    "- **Project**: " & effProject,
+    "- **Task ID**: " & effTaskId,
+    "- **Strand Path**: " & formatGateField(gateRes, "strand_path"),
+    "- **Branch**: " & formatGateField(gateRes, "branch"),
+    "- **Base Ref**: " & formatGateField(gateRes, "base_ref"),
+    "- **Status**: " & formatGateField(gateRes, "status"),
+    "- **Key 1 (Merge-Tree SHA)**: " & key1Display,
+    "- **Two-Point Diff**: " & formatGateField(gateRes, "two_point_diff"),
+    "- **Key 2 (Semantic)**: " & formatGateField(gateRes, "key2_semantic"),
+    "- **Test Command**: " & formatGateField(gateRes, "test_command"),
+    "- **Duration (ms)**: " & durationDisplay,
+    "- **Gate Token**: " & formatGateField(gateRes, "gate_token"),
+    "",
+    "## Captured Output",
+    "",
+    fence,
+    outBody,
+    fence,
+    ""
+  ].join("\n")
+
+  try:
+    writeFile(reportPath, content)
+  except CatchableError:
+    return ""
+  return reportPath
+
+proc nextAuditRound*(reportDir: string): int =
+  if not dirExists(reportDir):
+    return 1
+  var maxRound = 0
+  for kind, path in walkDir(reportDir):
+    if kind != pcFile:
+      continue
+    let fn = extractFilename(path)
+    if fn.startsWith("audit-round-") and fn.endsWith(".md"):
+      let numStr = fn["audit-round-".len ..< fn.len - ".md".len]
+      if numStr.len == 0:
+        continue
+      var allDigits = true
+      for c in numStr:
+        if c notin {'0'..'9'}:
+          allDigits = false
+          break
+      if allDigits:
+        try:
+          let r = parseInt(numStr)
+          if r > maxRound:
+            maxRound = r
+        except CatchableError:
+          discard
+  return maxRound + 1
+
+proc writeAuditMarkdownReport*(
+  project: string,
+  taskId: string,
+  strandDir: string,
+  auditRes: JsonNode,
+  manifest: JsonNode = nil
+): tuple[roundPath, latestPath: string, roundNum: int] =
+  let effProject = if project.len > 0: project else: "vine"
+  let effTaskId = if taskId.len > 0: taskId else: strandDir.splitPath.tail
+  let reportDir = getVineReportDir(effProject, effTaskId)
+  try:
+    createDir(reportDir)
+  except CatchableError:
+    return ("", "", 0)
+
+  let roundNum = nextAuditRound(reportDir)
+  let roundPath = reportDir / ("audit-round-" & $roundNum & ".md")
+  let latestPath = reportDir / "audit-latest.md"
+
+  let status = formatGateField(auditRes, "status", "")
+  let isRatified = status == "audit_ratified"
+  let verdict = if isRatified: "AUDIT_RATIFIED"
+                elif status == "audit_rejected": "AUDIT_REJECTED"
+                else: status.toUpperAscii
+
+  let author = resolveField(auditRes, manifest, "author")
+  let auditor = resolveField(auditRes, manifest, "auditor")
+  let mergeTreeSha = resolveField(auditRes, manifest, "merge_tree_sha")
+  let gateToken = resolveField(auditRes, manifest, "gate_token")
+  let auditToken = formatGateField(auditRes, "audit_token", "")
+
+  var lines = @[
+    "# Vine Key 3 Audit Report (Round " & $roundNum & "): " & effTaskId,
+    "",
+    "- **Project**: " & effProject,
+    "- **Task ID**: " & effTaskId,
+    "- **Strand Path**: " & strandDir,
+    "- **Author**: " & author,
+    "- **Auditor**: " & auditor,
+    "- **Verdict**: " & verdict,
+    "- **Merge-Tree SHA**: " & mergeTreeSha,
+    "- **Gate Token**: " & gateToken
+  ]
+  if isRatified and auditToken.len > 0:
+    lines.add("- **Audit Token**: " & auditToken)
+  lines.add("")
+  lines.add("## Verdict Details")
+  lines.add("")
+  if verdict == "AUDIT_REJECTED":
+    let reason = resolveField(auditRes, manifest, "rejection_reason", "(none)")
+    lines.add(reason)
+    let findings = formatGateField(auditRes, "findings", "")
+    if findings.len > 0:
+      lines.add("")
+      lines.add("### Findings")
+      lines.add("")
+      lines.add(findings)
+  else:
+    let evidence = formatGateField(auditRes, "evidence", "(none)")
+    lines.add(evidence)
+  lines.add("")
+
+  let content = lines.join("\n")
+  try:
+    writeFile(roundPath, content)
+    writeFile(latestPath, content)
+  except CatchableError:
+    return ("", "", 0)
+  return (roundPath, latestPath, roundNum)
+
+proc attachAuditReport(res: JsonNode, project, taskId, strandDir: string, manifest: JsonNode) =
+  let report = writeAuditMarkdownReport(project, taskId, strandDir, res, manifest)
+  if report.roundPath.len > 0:
+    res["audit_report_path"] = %report.roundPath
+    res["audit_latest_path"] = %report.latestPath
+    res["audit_round"] = %report.roundNum
+
 proc doBraidGate*(
   branchParam: string = "",
   baseRefParam: string = "HEAD",
@@ -652,6 +888,14 @@ proc doBraidGate*(
   res["base_ref"] = %baseRef
   res["strand_path"] = %strandDir
 
+  var testOutput = ""
+  let reportTaskId = if strandTaskId.len > 0: strandTaskId else: strandDir.splitPath.tail
+  proc finishGate(outRes: JsonNode, code: int): tuple[output: JsonNode, exitCode: int] =
+    let reportPath = writeGateMarkdownReport(projectName, reportTaskId, outRes, testOutput)
+    if reportPath.len > 0:
+      outRes["gate_report_path"] = %reportPath
+    return (outRes, code)
+
   # --- KEY 1: In-Memory Mechanical Conflict Gate ---
   let t0 = getTime().toUnixFloat()
   let cmd = "git -C " & quoteShell(strandDir) & " merge-tree --write-tree " & quoteShell(baseRef) & " " & quoteShell(branch)
@@ -675,7 +919,7 @@ proc doBraidGate*(
     if strandTaskId.len > 0:
       discard updateGateRedis(strandTaskId, "CONFLICTED")
 
-    return (res, 1)
+    return finishGate(res, 1)
 
   let treeSha = mtOut.strip().splitLines()[0]
   res["key1_mechanical"] = %"PASS"
@@ -696,7 +940,7 @@ proc doBraidGate*(
     res["ownership_error"] = %changes.err
     if strandTaskId.len > 0:
       recordGateFailure(strandTaskId, priorState, changes.err)
-    return (res, ExitGateOwnershipViolation)
+    return finishGate(res, ExitGateOwnershipViolation)
 
   # Normalize authoritative owned_paths and sealed_paths
   let manifestOwned = parseJsonStringList(manifest, "owned_paths")
@@ -713,7 +957,7 @@ proc doBraidGate*(
       res["ownership_error"] = %("Invalid registered ownership pattern: " & regParsed.err)
       if strandTaskId.len > 0:
         recordGateFailure(strandTaskId, priorState, res["ownership_error"].getStr())
-      return (res, ExitGateOwnershipViolation)
+      return finishGate(res, ExitGateOwnershipViolation)
     effectiveOwnedPaths = regParsed.patterns
     if ownPathsParam.len > 0:
       let reqParsed = parsePatternList(strandDir, ownPathsParam)
@@ -724,7 +968,7 @@ proc doBraidGate*(
         res["ownership_error"] = %("Invalid ownership pattern: " & reqParsed.err)
         if strandTaskId.len > 0:
           recordGateFailure(strandTaskId, priorState, res["ownership_error"].getStr())
-        return (res, ExitGateOwnershipViolation)
+        return finishGate(res, ExitGateOwnershipViolation)
       for reqPat in reqParsed.patterns:
         var covered = false
         for regPat in regParsed.patterns:
@@ -738,7 +982,7 @@ proc doBraidGate*(
           res["ownership_error"] = %("Ownership Bypass Violation: Requested --own pattern '" & reqPat & "' is not covered by pre-registered ownership [" & regParsed.patterns.join(", ") & "].")
           if strandTaskId.len > 0:
             recordGateFailure(strandTaskId, priorState, res["ownership_error"].getStr())
-          return (res, ExitGateOwnershipViolation)
+          return finishGate(res, ExitGateOwnershipViolation)
   elif ownPathsParam.len > 0:
     let reqParsed = parsePatternList(strandDir, ownPathsParam)
     if not reqParsed.ok:
@@ -748,7 +992,7 @@ proc doBraidGate*(
       res["ownership_error"] = %("Invalid ownership pattern: " & reqParsed.err)
       if strandTaskId.len > 0:
         recordGateFailure(strandTaskId, priorState, res["ownership_error"].getStr())
-      return (res, ExitGateOwnershipViolation)
+      return finishGate(res, ExitGateOwnershipViolation)
     effectiveOwnedPaths = reqParsed.patterns
 
     let canonicalRepoDir = if manifest != nil and manifest.hasKey("canonical_repo"): manifest["canonical_repo"].getStr("")
@@ -768,7 +1012,7 @@ proc doBraidGate*(
         res["ownership_error"] = %("Ownership Check Failed: Cannot verify sibling strands in Redis: " & redisList["error"].getStr())
         if strandTaskId.len > 0:
           recordGateFailure(strandTaskId, priorState, res["ownership_error"].getStr())
-        return (res, ExitGateOwnershipViolation)
+        return finishGate(res, ExitGateOwnershipViolation)
       if redisList.hasKey("strands") and redisList["strands"].kind == JArray:
         for s in redisList["strands"]:
           let sid = s.getOrDefault("id").getStr(s.getOrDefault("task_id").getStr("")).toLowerAscii
@@ -791,7 +1035,7 @@ proc doBraidGate*(
                 res["ownership_error"] = %("Ownership Conflict Violation: Ad-hoc --own '" & p1 & "' overlaps active sibling strand '" & sid & "' ('" & p2 & "') on '" & effectiveEpic & "'.")
                 if strandTaskId.len > 0:
                   recordGateFailure(strandTaskId, priorState, res["ownership_error"].getStr())
-                return (res, ExitGateOwnershipViolation)
+                return finishGate(res, ExitGateOwnershipViolation)
 
   let manifestSealed = parseJsonStringList(manifest, "sealed_paths")
   let explicitSealParsed = parsePatternList(strandDir, sealPathsParam & manifestSealed & cfg.sealedPaths)
@@ -799,7 +1043,7 @@ proc doBraidGate*(
     res["status"] = %"error"
     res["clean"] = %false
     res["error"] = %("Invalid sealed pattern: " & explicitSealParsed.err)
-    return (res, ExitGateFailure)
+    return finishGate(res, ExitGateFailure)
   var effectiveSealedPaths = explicitSealParsed.patterns
 
   if not isSkeleton:
@@ -811,7 +1055,7 @@ proc doBraidGate*(
           res["status"] = %"error"
           res["clean"] = %false
           res["error"] = %("Failed to query epic contract seal from Redis: " & epicSealResp["error"].getStr())
-          return (res, ExitGateFailure)
+          return finishGate(res, ExitGateFailure)
       elif epicSealResp.getOrDefault("status").getStr("") == "OK":
         let epicPaths = parseJsonStringList(epicSealResp, "sealed_paths")
         for ep in epicPaths:
@@ -843,7 +1087,7 @@ proc doBraidGate*(
         res["contract_error"] = %("Contract Tampering Violation: Sealed contract file '" & p & "' cannot be modified, renamed, deleted, or symlinked in a non-skeleton strand.")
         if strandTaskId.len > 0:
           recordGateFailure(strandTaskId, priorState, res["contract_error"].getStr())
-        return (res, ExitGateContractTampered)
+        return finishGate(res, ExitGateContractTampered)
 
     # Check 2: Stale Contract (ExitGateStaleContract = 10)
     for sealedRel, expectedHash in epicHashes:
@@ -856,7 +1100,7 @@ proc doBraidGate*(
         res["stale_contract_error"] = %("Stale Contract Violation: Sealed contract '" & sealedRel & "' failed containment check. Run 'vine sync' inside the strand.")
         if strandTaskId.len > 0:
           recordGateFailure(strandTaskId, priorState, res["stale_contract_error"].getStr())
-        return (res, ExitGateStaleContract)
+        return finishGate(res, ExitGateStaleContract)
       let fullSealed = strandDir / sealedRel
       if not fileExists(fullSealed):
         res["status"] = %"stale_contract"
@@ -865,7 +1109,7 @@ proc doBraidGate*(
         res["stale_contract_error"] = %("Stale Contract Violation: Sealed contract '" & sealedRel & "' is missing from strand working tree vs epic seal on '" & effectiveEpic & "'. Run 'vine sync' inside the strand.")
         if strandTaskId.len > 0:
           recordGateFailure(strandTaskId, priorState, res["stale_contract_error"].getStr())
-        return (res, ExitGateStaleContract)
+        return finishGate(res, ExitGateStaleContract)
       let rawSealed = readFile(fullSealed)
       let liveHash = sha256(rawSealed)
       if not matchesSealedContentHash(rawSealed, expectedHash):
@@ -875,7 +1119,7 @@ proc doBraidGate*(
         res["stale_contract_error"] = %("Stale Contract Violation: Sealed contract '" & sealedRel & "' hash (" & liveHash & ") differs from live Redis epic seal (" & expectedHash & ") on '" & effectiveEpic & "'. Run 'vine sync' inside the strand.")
         if strandTaskId.len > 0:
           recordGateFailure(strandTaskId, priorState, res["stale_contract_error"].getStr())
-        return (res, ExitGateStaleContract)
+        return finishGate(res, ExitGateStaleContract)
 
   # Check 3: Disjoint Write-Set Ownership (ExitGateOwnershipViolation = 9)
   if effectiveOwnedPaths.len > 0:
@@ -899,7 +1143,7 @@ proc doBraidGate*(
       res["ownership_error"] = %("Ownership Violation: File(s) outside strand owned_paths [" & effectiveOwnedPaths.join(", ") & "]: " & outOfScope.join(", "))
       if strandTaskId.len > 0:
         recordGateFailure(strandTaskId, priorState, res["ownership_error"].getStr())
-      return (res, ExitGateOwnershipViolation)
+      return finishGate(res, ExitGateOwnershipViolation)
     res["ownership_gate"] = %"PASS"
 
   # --- TWO-POINT DIFF & CONSUMER CALL-SITE VERIFICATION ---
@@ -946,7 +1190,7 @@ proc doBraidGate*(
           res["two_point_diff_error"] = %"Two-Point Diff Violation: 100% of changes are in tests/. Deliverable must include production capability in application source files (src/, bin/, etc.)."
           if strandTaskId.len > 0:
             recordGateFailure(strandTaskId, priorState, res["two_point_diff_error"].getStr())
-          return (res, 3)
+          return finishGate(res, 3)
 
         # Invariant 2: Newly introduced capabilities must have a consumer call-site in application source files
         for newCap in newCapabilities:
@@ -987,7 +1231,7 @@ proc doBraidGate*(
               "' lacks a consumer call-site in application source files (src/, bin/, etc.). Shelfware without production caller is prohibited.")
             if strandTaskId.len > 0:
               recordGateFailure(strandTaskId, priorState, res["two_point_diff_error"].getStr())
-            return (res, 3)
+            return finishGate(res, 3)
 
         res["two_point_diff"] = %"PASS"
 
@@ -1013,7 +1257,7 @@ proc doBraidGate*(
               "', but this strand diff does not include a changelog update. Record your deliverable under the '## [Unreleased]' section (or run 'vine changelog \"<entry>\"' or pass --allow-no-changelog).")
             if strandTaskId.len > 0:
               recordGateFailure(strandTaskId, priorState, res["changelog_error"].getStr())
-            return (res, ExitGateChangelogViolation)
+            return finishGate(res, ExitGateChangelogViolation)
 
           let changelogFullPath = strandDir / changelogFile
           if fileExists(changelogFullPath):
@@ -1031,7 +1275,7 @@ proc doBraidGate*(
                   "' is modified in strand, but is missing an '## [Unreleased]' section. Add or run 'vine changelog --ensure-unreleased'.")
                 if strandTaskId.len > 0:
                   recordGateFailure(strandTaskId, priorState, res["changelog_error"].getStr())
-                return (res, ExitGateChangelogViolation)
+                return finishGate(res, ExitGateChangelogViolation)
             else:
               res["changelog_gate"] = %"PASS"
         else:
@@ -1050,7 +1294,6 @@ proc doBraidGate*(
   discard cfg.allowDefeatDevices
 
   # --- KEY 2: Live Compiler & Test Suite Gate (Anti-Green Mirage) ---
-  var testOutput = ""
   let manifestBuildCmd = if manifest != nil and manifest.hasKey("build_command"): manifest["build_command"].getStr() else: ""
   let effectiveBuildCmd = if buildCmdParam.len > 0: buildCmdParam
                           elif manifestBuildCmd.len > 0: manifestBuildCmd
@@ -1087,7 +1330,7 @@ proc doBraidGate*(
         res["red_mirage_error"] = %errDetail
         if strandTaskId.len > 0:
           recordGateFailure(strandTaskId, priorState, errDetail)
-        return (res, ExitGateRedMirage)
+        return finishGate(res, ExitGateRedMirage)
       res["skeleton_phase1"] = %"PASS"
     else:
       res["skeleton_phase1"] = %"SKIPPED (no build command detected)"
@@ -1102,7 +1345,7 @@ proc doBraidGate*(
       res["red_mirage_error"] = %errDetail
       if strandTaskId.len > 0:
         recordGateFailure(strandTaskId, priorState, errDetail)
-      return (res, ExitGateRedMirage)
+      return finishGate(res, ExitGateRedMirage)
 
     res["test_command"] = %testCmd
     let (tOut, tCode, timedOut, elapsedSec) = try:
@@ -1143,7 +1386,7 @@ proc doBraidGate*(
         extraObj["timed_out_command"] = %testCmd
         extraObj["timeout_elapsed_sec"] = %elapsedSec
         discard updateGateRedis(strandTaskId, "GATE_TIMEOUT", extraJson = $extraObj)
-      return (res, EXIT_GATE_TIMEOUT)
+      return finishGate(res, EXIT_GATE_TIMEOUT)
 
     let skelEval = evaluateSkeletonTestOutput(tOut, tCode, effContractMarkers)
     testOutput = skelEval.cleanOut
@@ -1157,7 +1400,7 @@ proc doBraidGate*(
       res["red_mirage_error"] = %skelEval.err
       if strandTaskId.len > 0:
         recordGateFailure(strandTaskId, priorState, errMsg)
-      return (res, ExitGateRedMirage)
+      return finishGate(res, ExitGateRedMirage)
 
     res["skeleton_phase2"] = %"PASS (RED_VERIFIED)"
     res["key2_semantic"] = %"PASS (skeleton: Phase 1 compile green + Phase 2 contract red)"
@@ -1190,7 +1433,7 @@ proc doBraidGate*(
         res["red_mirage_error"] = %errMsg
         if strandTaskId.len > 0:
           recordGateFailure(strandTaskId, priorState, errMsg)
-        return (res, ExitGateRedMirage)
+        return finishGate(res, ExitGateRedMirage)
     else:
       for entry in changes.committedEntries:
         if entry.status != 'D' and not isChangelogRelPath(entry.path) and not isEphemeralMetadataPath(entry.path):
@@ -1205,7 +1448,7 @@ proc doBraidGate*(
         res["status"] = %"error"
         res["clean"] = %false
         res["error"] = %("Invalid sealed contract target '" & sf & "': " & (if chk.err.len > 0: chk.err else: "symlinks cannot be sealed"))
-        return (res, ExitGateFailure)
+        return finishGate(res, ExitGateFailure)
       let fullSf = strandDir / sf
       if fileExists(fullSf):
         hashesObj[sf] = %sha256(readFile(fullSf))
@@ -1217,7 +1460,7 @@ proc doBraidGate*(
       res["status"] = %"error"
       res["clean"] = %false
       res["error"] = %("Failed to record epic contract seal in Redis: " & sealRes["error"].getStr())
-      return (res, ExitGateFailure)
+      return finishGate(res, ExitGateFailure)
     res["epic"] = %effectiveEpic
     res["sealed_paths"] = %finalSealedPaths
     res["sealed_hashes"] = hashesObj
@@ -1260,7 +1503,7 @@ proc doBraidGate*(
           extraObj["timeout_elapsed_sec"] = %elapsedSec
           discard updateGateRedis(strandTaskId, "GATE_TIMEOUT", extraJson = $extraObj)
 
-        return (res, EXIT_GATE_TIMEOUT)
+        return finishGate(res, EXIT_GATE_TIMEOUT)
 
       if tCode != 0:
         res["status"] = %"semantic_failure"
@@ -1271,7 +1514,7 @@ proc doBraidGate*(
         if strandTaskId.len > 0:
           recordGateFailure(strandTaskId, priorState, res["compiler_output"].getStr())
 
-        return (res, 2)
+        return finishGate(res, 2)
       else:
         res["key2_semantic"] = %"PASS"
     elif allowNoTests:
@@ -1286,7 +1529,7 @@ proc doBraidGate*(
       if strandTaskId.len > 0:
         recordGateFailure(strandTaskId, priorState, res["compiler_output"].getStr())
 
-      return (res, 2)
+      return finishGate(res, 2)
   else:
     if allowNoTests:
       res["key2_semantic"] = %"SKIPPED (requested)"
@@ -1298,7 +1541,7 @@ proc doBraidGate*(
       res["compiler_output"] = %"Zero tests executed: --skip-tests was provided without --allow-no-tests. Gate failed to prevent Green Mirage."
       if strandTaskId.len > 0:
         recordGateFailure(strandTaskId, priorState, res["compiler_output"].getStr())
-      return (res, 2)
+      return finishGate(res, 2)
 
   # Both Keys and Two-Point Diff Passed!
   if isSkeleton:
@@ -1317,6 +1560,7 @@ proc doBraidGate*(
   let customTestUsed = (testCmdParam.len > 0)
   if strandTaskId.len > 0:
     var extraObj = newJObject()
+    extraObj["gate_report_path"] = %(getVineReportDir(projectName, reportTaskId) / "gate-latest.md")
     if isSkeleton:
       extraObj["is_skeleton"] = %"true"
     if customTestUsed:
@@ -1337,19 +1581,19 @@ proc doBraidGate*(
         var errObj = newJObject()
         errObj["status"] = %"error"
         errObj["error"] = %"Error: Missing required --author <agent_id>. Usage: vine submit --author <your-agent-id> [--commit \"<msg>\"]"
-        return (errObj, 1)
+        return finishGate(errObj, 1)
       let (vOk, vErr) = validateAgentId(effAuthor, allowRoleId)
       if not vOk:
         var errObj = newJObject()
         errObj["status"] = %"error"
         errObj["error"] = %vErr
-        return (errObj, 1)
+        return finishGate(errObj, 1)
       let subResp = submitStrandRedis(strandTaskId, gateToken, effAuthor, effAuthor, treeSha, isSkeleton = isSkeleton, customTestUsed = customTestUsed, buildCommand = effectiveBuildCmd)
       if subResp != nil and subResp.kind == JObject and subResp.hasKey("error"):
         var errObj = newJObject()
         errObj["status"] = %"error"
         errObj["error"] = subResp["error"]
-        return (errObj, 1)
+        return finishGate(errObj, 1)
       if extraObj.len > 0:
         discard updateGateRedis(strandTaskId, "SUBMITTED", gateToken, treeSha, testOutputHash, extraJson = $extraObj)
       res["status"] = %"ready_for_audit"
@@ -1366,17 +1610,17 @@ proc doBraidGate*(
       var errObj = newJObject()
       errObj["status"] = %"error"
       errObj["error"] = %"Error: Missing required --author <agent_id>. Usage: vine submit --author <your-agent-id> [--commit \"<msg>\"]"
-      return (errObj, 1)
+      return finishGate(errObj, 1)
     let (vOk, vErr) = validateAgentId(effAuthor, allowRoleId)
     if not vOk:
       var errObj = newJObject()
       errObj["status"] = %"error"
       errObj["error"] = %vErr
-      return (errObj, 1)
+      return finishGate(errObj, 1)
     res["status"] = %"ready_for_audit"
     res["author"] = %effAuthor
 
-  return (res, 0)
+  return finishGate(res, 0)
 
 proc getMergeTreeSha*(strandDir: string, baseRef: string, branch: string = "HEAD"): string =
   let cmd = "git -C " & quoteShell(strandDir) & " merge-tree --write-tree " & quoteShell(baseRef) & " " & quoteShell(branch)
@@ -1523,6 +1767,8 @@ proc doStrandSubmit*(
     res["auto_committed"] = %true
     if autoCommitSha.len > 0:
       res["commit"] = %autoCommitSha
+  if gateRes.hasKey("gate_report_path"):
+    res["gate_report_path"] = gateRes["gate_report_path"]
 
   let notifyRes = notifyStrandEvent(manifest, "STRAND_SUBMITTED", res, noNotify)
   if notifyRes != nil:
@@ -1688,6 +1934,7 @@ proc doStrandAudit*(
     let updated = getStrandRedis(tid)
     if updated != nil and updated.kind == JObject:
       manifest = updated
+  let effProject = resolveProjectName(strandDir, manifest)
 
   case normAction
   of "inspect":
@@ -1788,15 +2035,12 @@ proc doStrandAudit*(
     if findings.len > 0:
       res["findings"] = %findings
     res["message"] = %"Strand rejected by Adversarial Auditor. Worker must address findings and re-submit."
+    attachAuditReport(res, effProject, tid, strandDir, manifest)
     let notifyRes = notifyStrandEvent(manifest, "AUDIT_REJECTED", res, noNotify)
     if notifyRes != nil:
       res["notification"] = notifyRes
 
     if listenParam:
-      let effProject = if manifest != nil and manifest.hasKey("project") and manifest["project"].getStr.len > 0:
-                         manifest["project"].getStr
-                       else:
-                         "vine"
       let lCode = runRhizoListen(auditor, effProject)
       res["listen_exit_code"] = %lCode
       return (res, lCode)
@@ -1995,6 +2239,7 @@ proc doStrandAudit*(
     res["evidence"] = %effEvidence
     res["notes"] = %effEvidence
     res["message"] = %"Key 3 Pre-Weave Adversarial Audit ratified. Strand is cleared for trunk weaving."
+    attachAuditReport(res, effProject, tid, strandDir, manifest)
     let notifyRes = notifyStrandEvent(manifest, "AUDIT_RATIFIED", res, noNotify)
     if notifyRes != nil:
       res["notification"] = notifyRes
@@ -2012,10 +2257,6 @@ proc doStrandAudit*(
         return (errObj, 1)
 
     if listenParam:
-      let effProject = if manifest != nil and manifest.hasKey("project") and manifest["project"].getStr.len > 0:
-                         manifest["project"].getStr
-                       else:
-                         "vine"
       let lCode = runRhizoListen(auditor, effProject)
       res["listen_exit_code"] = %lCode
       return (res, lCode)

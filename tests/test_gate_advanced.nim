@@ -5,7 +5,7 @@
 import tripwire
 import tripwire/plugins/osproc as nfos
 import std/[os, osproc, strutils, json, tables, unittest]
-import strand, gate, weave, guide, config, crypto, process
+import strand, gate, weave, guide, config, crypto, process, redis_client
 import ./test_helpers
 
 var testRepoCounter = 0
@@ -428,4 +428,190 @@ suite "Vine Advanced Two-Key Gate & Timeout Rail Suite":
       check res.timedOut == false
       check res.exitCode == 0
       check res.output.replace("\r\n", "\n").strip() == "first\nsecond"
+
+  test "sanitizeReportPathSegment escapes traversal inputs and falls back safely":
+    check sanitizeReportPathSegment("../../etc", "strand") == "____etc"
+    check not sanitizeReportPathSegment("../../etc", "strand").contains("..")
+    check not sanitizeReportPathSegment("../../etc", "strand").contains("/")
+    check not sanitizeReportPathSegment("..\\..\\etc", "strand").contains("\\")
+    check sanitizeReportPathSegment("..", "strand") == "strand"
+    check sanitizeReportPathSegment(".", "vine") == "vine"
+    check sanitizeReportPathSegment("", "vine") == "vine"
+    check sanitizeReportPathSegment("   ", "vine") == "vine"
+    check sanitizeReportPathSegment("///", "vine") == "vine"
+    check sanitizeReportPathSegment("vine-0.2.29_rc1", "vine") == "vine-0.2.29_rc1"
+
+    let rDir = getVineReportDir("../proj", "..")
+    let expectedBase = if dirExists("/tmp"): "/tmp" else: getTempDir()
+    check rDir == expectedBase / "vine-__proj" / "strand"
+
+  test "Gate and Key 3 Audit Markdown reports persist across submit, failure, reject, and ratify rounds":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+
+      let repo = createTestGitRepo("vine_md_reports")
+      defer:
+        try: setCurrentDir(initialWorkingDir)
+        except CatchableError: discard
+        removeDir(repo)
+
+      when defined(windows):
+        writeFile(repo / "vine.toml", "[verification]\ntest_command = \"cmd /c echo GATE_TEST_MARKER_OK && exit /b 0\"\n")
+      else:
+        writeFile(repo / "vine.toml", "[verification]\ntest_command = \"sh -c 'echo GATE_TEST_MARKER_OK && exit 0'\"\n")
+      createDir(repo / "src")
+      writeFile(repo / "src" / "main.nim", "echo \"main\"\n")
+      gitRun(repo, "add vine.toml src/main.nim")
+      gitRun(repo, "commit -q -m \"Initial app code\"")
+
+      let taskId = "task-md-reports-" & $getCurrentProcessId()
+      let (sRes, sCode) = doStrandNew(
+        taskId = taskId,
+        repoDirParam = repo,
+        branchParam = "strand/" & taskId,
+        forceWorktree = true
+      )
+      check sCode == 0
+      let strandPath = sRes["strand_path"].getStr()
+      let projName = resolveProjectName(strandPath)
+      let reportDir = getVineReportDir(projName, taskId)
+      defer:
+        discard pruneStrandRedis(taskId)
+        cleanupStrand(repo, strandPath)
+        removeDir(reportDir.parentDir())
+
+      # Provider + Consumer + Test
+      writeFile(strandPath / "src" / "reporter.nim", "proc report*(): string = \"ok\"\n")
+      writeFile(strandPath / "src" / "main.nim", "import reporter\necho report()\n")
+      createDir(strandPath / "tests")
+      writeFile(strandPath / "tests" / "test_reporter.nim", "import ../src/reporter\n")
+      gitRun(strandPath, "add src/reporter.nim src/main.nim tests/test_reporter.nim")
+      gitRun(strandPath, "commit -q -m \"feat: add reporter\"")
+
+      # 1. Failing doBraidGate writes gate-latest.md with failure status and error output
+      let failCmd = when defined(windows): "cmd /c echo GATE_SEMANTIC_BOOM && exit /b 1"
+                    else: "sh -c 'echo GATE_SEMANTIC_BOOM && exit 1'"
+      let (failRes, failCode) = doBraidGate(
+        branchParam = "strand/" & taskId,
+        baseRefParam = "main",
+        strandDirParam = strandPath,
+        testCmdParam = failCmd,
+        allowNoChangelog = true
+      )
+      check failCode == 2
+      check failRes["status"].getStr() == "semantic_failure"
+      check failRes.hasKey("gate_report_path")
+      let failReportPath = failRes["gate_report_path"].getStr()
+      check failReportPath == reportDir / "gate-latest.md"
+      check fileExists(failReportPath)
+      let failMd = readFile(failReportPath)
+      check failMd.contains("# Vine Gate Report: " & taskId)
+      check failMd.contains("- **Status**: semantic_failure")
+      check failMd.contains("GATE_SEMANTIC_BOOM")
+
+      # 2. Passing doStrandSubmit writes gate-latest.md and returns gate_report_path
+      let (subRes1, subCode1) = doStrandSubmit(
+        strandDirParam = strandPath,
+        authorParam = "vine-worker-test",
+        allowNoChangelog = true,
+        noNotify = true
+      )
+      check subCode1 == 0
+      check subRes1["status"].getStr() == "ready_for_audit"
+      check subRes1.hasKey("gate_report_path")
+      let gateReportPath = subRes1["gate_report_path"].getStr()
+      check gateReportPath == reportDir / "gate-latest.md"
+      check fileExists(gateReportPath)
+      let passMd = readFile(gateReportPath)
+      check passMd.contains("# Vine Gate Report: " & taskId)
+      check passMd.contains("- **Task ID**: " & taskId)
+      check passMd.contains("- **Test Command**: ")
+      check not passMd.contains("- **Test Command**: (none)")
+      let capIdx = passMd.find("## Captured Output")
+      check capIdx >= 0
+      check passMd[capIdx .. ^1].contains("GATE_TEST_MARKER_OK")
+      check passMd.contains(subRes1["gate_token"].getStr())
+
+      # Verify non-integer filenames are ignored by nextAuditRound
+      writeFile(reportDir / "audit-round-foo.md", "ignored\n")
+      writeFile(reportDir / "audit-round--9.md", "ignored\n")
+      check nextAuditRound(reportDir) == 1
+
+      # 3. Round 1 rejection writes audit-round-1.md and audit-latest.md
+      let rejReason = "Missing edge-case assertion in src/reporter.nim"
+      let (rejRes, rejCode) = doStrandAudit(
+        action = "reject",
+        strandDirParam = strandPath,
+        auditorParam = "vine-auditor-test",
+        reasonParam = rejReason,
+        noNotify = true
+      )
+      check rejCode == 0
+      check rejRes["status"].getStr() == "audit_rejected"
+      check rejRes["audit_round"].getInt() == 1
+      let round1Path = rejRes["audit_report_path"].getStr()
+      let latestPath = rejRes["audit_latest_path"].getStr()
+      check round1Path.endsWith("audit-round-1.md")
+      check latestPath.endsWith("audit-latest.md")
+      check fileExists(round1Path)
+      check fileExists(latestPath)
+      let round1Md = readFile(round1Path)
+      check round1Md.contains("# Vine Key 3 Audit Report (Round 1): " & taskId)
+      check round1Md.contains("- **Verdict**: AUDIT_REJECTED")
+      check round1Md.contains(rejReason)
+      check readFile(latestPath) == round1Md
+
+      # 4. Rework, resubmit, inspect, and Round 2 ratification
+      writeFile(strandPath / "src" / "reporter.nim", "proc report*(): string = \"ok-v2\"\n")
+      gitRun(strandPath, "add src/reporter.nim")
+      gitRun(strandPath, "commit -q -m \"fix: refine reporter\"")
+
+      let (subRes2, subCode2) = doStrandSubmit(
+        strandDirParam = strandPath,
+        authorParam = "vine-worker-test",
+        allowNoChangelog = true,
+        noNotify = true
+      )
+      check subCode2 == 0
+
+      let (_, inspCode) = doStrandAuditInspect(strandDirParam = strandPath, taskIdParam = taskId)
+      check inspCode == 0
+
+      let ratEvidence = "Verified src/reporter.nim:report and tests/test_reporter.nim against Key 3."
+      let (appRes, appCode) = doStrandAudit(
+        action = "approve",
+        strandDirParam = strandPath,
+        auditorParam = "vine-auditor-test",
+        evidenceParam = ratEvidence,
+        noNotify = true
+      )
+      check appCode == 0
+      check appRes["status"].getStr() == "audit_ratified"
+      check appRes["audit_round"].getInt() == 2
+      let round2Path = appRes["audit_report_path"].getStr()
+      check round2Path.endsWith("audit-round-2.md")
+      check appRes["audit_latest_path"].getStr() == latestPath
+      check fileExists(round2Path)
+      let round2Md = readFile(round2Path)
+      check round2Md.contains("# Vine Key 3 Audit Report (Round 2): " & taskId)
+      check round2Md.contains("- **Verdict**: AUDIT_RATIFIED")
+      check round2Md.contains("- **Audit Token**: " & appRes["audit_token"].getStr())
+      check round2Md.contains(ratEvidence)
+      check readFile(latestPath) == round2Md
+
+      # 5. Notification payloads carry gate and audit report fields
+      let subMsg = buildStrandNotificationPayload(findStrandManifest(strandPath), "STRAND_SUBMITTED", subRes2)
+      check subMsg.payload["gate_report_path"].getStr() == subRes2["gate_report_path"].getStr()
+
+      let rejMsg = buildStrandNotificationPayload(%*{"task_id": taskId, "project": projName, "gate_report_path": gateReportPath}, "AUDIT_REJECTED", rejRes)
+      check rejMsg.payload["audit_report_path"].getStr() == round1Path
+      check rejMsg.payload["audit_latest_path"].getStr() == latestPath
+      check rejMsg.payload["audit_round"].getInt() == 1
+      check rejMsg.payload["gate_report_path"].getStr() == gateReportPath
+
+      let appMsg = buildStrandNotificationPayload(findStrandManifest(strandPath), "AUDIT_RATIFIED", appRes)
+      check appMsg.payload["audit_report_path"].getStr() == round2Path
+      check appMsg.payload["audit_latest_path"].getStr() == latestPath
+      check appMsg.payload["audit_round"].getInt() == 2
+      check appMsg.payload["gate_report_path"].getStr() == subRes2["gate_report_path"].getStr()
 
