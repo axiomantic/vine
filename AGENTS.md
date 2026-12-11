@@ -2,143 +2,83 @@
 
 This repository guide establishes the runtime invariants, directory hygiene, and coordination protocols for AI coding agents operating across projects.
 
-<!-- BEGIN RHIZO GUIDE [v2.0] -->
+<!-- BEGIN RHIZO GUIDE [v2.1] -->
 <!-- DO NOT EDIT DIRECTLY: Managed by `rhizo guide install` -->
 
 ## Rhizo Multi-Agent Coordination Guide
 
-This repository utilizes **Rhizo** for inter-assistant communication, distributed locking, and synchronized task queues over Redis/Valkey.
+This repository uses **Rhizo** for inter-assistant messaging, distributed locking, and synchronized task queues over Redis/Valkey. For full CLI recipes, wire protocol details, and optional System 1 semantic routing, see [skills/rhizo/SKILL.md](skills/rhizo/SKILL.md).
 
-### 0. Self-Bootstrapping Prerequisite
-All multi-agent coordination requires `rhizo` and `rift`:
+### 0. Prerequisite
 ```bash
-npm install -g @axiomantic/rhizo rift-snapshot
+npm install -g @axiomantic/rhizo   # or prefix with npx -y @axiomantic/rhizo
 ```
-*(In restricted environments: prefix with `npx -y @axiomantic/rhizo` or `npx -y rift-snapshot`).*
 
 ### 1. Invariants & Identity
 <INVARIANT>
-Identity Allocation: Agent identity must be unique and collision-free. Run 'rhizo name' to acquire an atomically reserved unique codename (held in Redis for 10 minutes). Coding harness subshells do not preserve environment variables across tool turns. Record the literal name output from 'rhizo name' (e.g. 'rhizo-sequoia') in your reasoning context and pass it explicitly in all subsequent commands: 'rhizo open <name>', 'rhizo listen <name>'.
+Identity Allocation: Run `rhizo name` to reserve a collision-free codename (10-minute Redis hold). Subshells do not preserve env vars across turns, so record the literal name (e.g. `rhizo-sequoia`) and pass it explicitly in subsequent commands (`rhizo open <name>`, `rhizo listen <name>`).
 </INVARIANT>
 
 <INVARIANT>
-Single-Orchestrator Mutual Exclusion via Leader Leases: Every project has at most ONE active Orchestrator. When assuming or claiming the orchestrator role for a project, the candidate session MUST acquire the distributed leader lease:
-```bash
-rhizo leader acquire orchestrator:<project> --agent <name> --lease 7200
-```
-If the command outputs 'HELD:<incumbent>' (or status is active under another leader), an active orchestrator is already leading the cluster for <project>. The incoming session MUST NOT usurp leadership, force-kill the incumbent, or issue conflicting directives. It must stand by, coordinate as a peer worker, or notify the operator. When the orchestrator voluntarily steps down or completes the mission, it must run 'rhizo leader resign orchestrator:<project> --agent <name>'.
+Single-Orchestrator Mutual Exclusion via Leader Leases: Acquire `rhizo leader acquire orchestrator:<project> --agent <name> --lease 7200` before leading a project. If `HELD:<incumbent>` is returned, do not usurp leadership or issue conflicting directives; coordinate as a peer or notify the operator. Resign via `rhizo leader resign orchestrator:<project> --agent <name>` when done.
 </INVARIANT>
 
 <INVARIANT>
-Deprecation of Aliases in Favor of Sovereign Handles & Capability Tags: Legacy aliases ('rhizo alias') are deprecated. Swarms must not rely on mutable alias redirections or static role names. Every session operates under its sovereign unique codename (allocated via 'rhizo name') and advertises its capabilities dynamically via tags (e.g. 'rhizo tag add orchestrator', 'rhizo tag add lead'). Multicast and routing target capability tags directly (e.g. '@orchestrator', '@<project>') or elect dynamic leaders via 'rhizo leader status orchestrator:<project>'.
+Sovereign Handles & Capability Tags: Legacy `rhizo alias` is deprecated. Operate under your `rhizo name` handle and advertise capabilities via `rhizo tag add <tag>`; route to capability tags (`@orchestrator`, `@<project>`) or elect leaders via `rhizo leader status orchestrator:<project>`.
 </INVARIANT>
 
 <INVARIANT>
-Unbootstrapped Session Identity: If a session was NOT explicitly bootstrapped with an identity in its conversation history (via a Garden bootstrap prompt card, an explicit operator assignment, or prior 'rhizo open <name>' in that same conversation), it MUST NEVER guess, adopt, or assume an existing identity from 'rhizo who --json' or static role files. If the operator commands '/rhizo listen' without arguments in an unbootstrapped session, the session MUST either:
-1. Run 'rhizo name' to allocate a fresh unique identity, followed by 'rhizo open <name>', OR
-2. Ask the operator via 'ask_question' which persona or role this window represents.
-Never assume you are the orchestrator or an existing active worker simply because those names appear in the project directory.
+Unbootstrapped Session Identity: Never guess or adopt an existing identity from `rhizo who --json` or static files. On unbootstrapped `/rhizo listen`, either allocate a fresh identity (`rhizo name` then `rhizo open <name>`) or ask the operator via `ask_question`.
 </INVARIANT>
 
 <INVARIANT>
-Capability-Aware Worker Execution & Subagent Policy: First check 'rhizo who --all --json' and attach to active standing project or unassigned pool top-level/'tmux' workers when available (attaching to existing active workers in 'rhizo who --all --json' applies to standing top-level windows / 'tmux' sessions, NEVER to recycling completed task subagents). On cold starts or when spawning subagent workers, execution mode matches harness visibility and direct chat interactivity:
-1. Drillable Persistent Subagents (Default on Antigravity IDE & OpenCode Desktop): Persistent child sessions where the operator can click in and chat interactively (e.g., Antigravity 'invoke_subagent' + 'send_message' with clickable 'conversation://<id>' links, or OpenCode Desktop child sessions) are valid swarm workers when they follow the full worker procedure (fresh subagent + unique 'rhizo name' + 'rhizo open <name>', explicit '--agent <name>', isolated 1:1 Vine strand, 'vine submit', independent Key 3 audit by a separate fresh auditor subagent, and 'rhizo close <name>' on completion).
-2. Automated 'tmux' Panes (Codex CLI in tmux / opt-in CLI): CLI sessions spawned in 'tmux' panes wired to 'rhizo listen' and prompt cards.
-3. Top-Level Prompt Card Sessions (Default on Codex Desktop & non-tmux CLI): Independent interactive windows bootstrapped via Garden 10-backtick prompt cards.
-Opaque, non-interactive CLI subagents (such as headless 'Task' jobs that cannot be drilled into or steered) are STRICTLY PROHIBITED as cluster swarm workers.
-</INVARIANT>
-
-<INVARIANT>
-Fresh Subagent Per Task Invariant (Zero Cross-Task Reuse — Context Hygiene): In subagent orchestration mode ('subagents'), subagents ('invoke_subagent' on Antigravity IDE / child sessions on OpenCode Desktop) are strictly 1:1 per task (or per single-strand Key 3 audit) and MUST NEVER be reused across different tasks or across different Key 3 strand audits (saves context and prevents attention degradation). Always spawn a fresh subagent with a fresh 'rhizo name' for every new task and every Key 3 audit; restrict 'send_message' strictly to same-task follow-ups (e.g., mid-task clarification or a Key 3 Delta Re-Pump on that exact rejected strand), and run 'rhizo close <name>' once the strand is woven or the audit concludes. Attaching to existing active workers in 'rhizo who --all --json' applies ONLY to standing top-level windows / 'tmux' sessions, NEVER to recycling completed task subagents.
+Capability-Aware Execution & Fresh Subagent Per Task (Zero Cross-Task Reuse): Inspect `rhizo who --all --json` first and attach to active standing project or unassigned pool top-level / `tmux` workers when available (attaching applies ONLY to standing top-level windows / `tmux` sessions, NEVER to recycling completed task subagents). When spawning drillable persistent subagents (Antigravity `invoke_subagent` + `send_message` with `conversation://<id>`, or OpenCode Desktop child sessions), keep each subagent strictly 1:1 per task: spawn a fresh subagent with a fresh `rhizo name` + `rhizo open <name>`, restrict `send_message` to same-task follow-ups, and run `rhizo close <name>` on completion. Opaque non-interactive CLI subagents (headless `Task` tools) are prohibited as cluster workers.
 </INVARIANT>
 
 <FORBIDDEN>
-Zero Dirty Commits: Never stage or commit coordination metadata (*.lock, .rhizo.*) into Git. Keep all agent state in ~/.gitignore_global.
+Zero Dirty Commits: Never stage or commit coordination metadata (`*.lock`, `.rhizo.*`) into Git; keep local agent state in `~/.gitignore_global`.
 </FORBIDDEN>
 
 ### 2. Listener Discipline & Anti-Token-Thrash
 <CRITICAL>
-Always run 'rhizo listen <agent>' with zero timeout (infinite wait). Bounded timeouts cause empty LLM turn wakeups that exhaust token budgets. Never execute 'rhizo listen &' or redirect output ('> /dev/null').
+Single-Shot Zero-Timeout Listener: Always run `rhizo listen <agent>` with zero timeout (infinite wait). Never run `rhizo listen &`, redirect output (`> /dev/null`), spawn background daemons inside subagents, or wrap `rhizo listen` in `while true` / `until` loops. Each `rhizo listen` must be a single-shot foreground command that exits on message delivery.
 </CRITICAL>
 
 <FORBIDDEN>
-Never Hijack or Kill Another Session's Active Listener: When 'rhizo listen <agent>' fails with "Error: Listener already active for agent ... (PID X)", an agent MUST NEVER kill that PID, run 'kill <pid>', or pass '--force' unless the agent has verified in its own conversation history that this agent name was explicitly opened and running in THIS session. In 'rhizo who', 'status: STALE' only indicates that no messages have been routed recently; it does NOT mean the blocking listener process in another window is dead or orphaned. Killing listener PIDs from other windows corrupts the cluster, severs peer communication, and hijacks sovereign sessions.
+Never Hijack Another Session's Listener: If `rhizo listen <agent>` fails with `Listener already active for agent ... (PID X)`, NEVER `kill <pid>` or pass `--force` unless this exact session opened that listener. `status: STALE` in `rhizo who` means no recent messages were routed, not that the listener process is dead.
 </FORBIDDEN>
 
+### 3. Task Claiming, Fencing & Case-Insensitive Coordination
 <INVARIANT>
-No Double-Daemons: If an ad-hoc subagent is explicitly requested by the operator for a one-off inspection, 'rhizo listen' inside that subagent must run as a synchronous blocking foreground command that exits on message receipt. Never spawn background daemons inside subagents.
+Leases & Fencing Tokens: Negotiate leases when claiming tasks (`rhizo claim <queue> --lease <sec>` or `rhizo task claim <id> --lease <sec>`), acquire monotonic fencing tokens before modifying shared resources (`rhizo lock <resource> --fencing`), and `rhizo ack` only after verification. Agent names, tags (`@tag`), queues (`queue:<name>`), locks (`lock:<name>`), channels, and tasks are normalized case-insensitively. System 1 routing (`rhizo enqueue --route`) is strictly optional; all core primitives require zero ML models or route configs.
 </INVARIANT>
 
-<FORBIDDEN>
-Never Wrap 'rhizo listen' in a Bash Loop: Never execute 'while true; do rhizo listen; done' or 'until rhizo listen'. Coding harnesses and parent agents only receive output and wake up when the tool execution TERMINATES. An infinite loop inside a single command prevents the process from returning, trapping the message payload inside an unmonitored subshell log and hanging the parent task forever. Each 'rhizo listen' must be a single-shot execution that exits on delivery; re-arming is the orchestrator's job in a separate task or subsequent turn.
-</FORBIDDEN>
-
-### 3. Task Claiming & Fencing
+### 4. Delegation Precedence & Operator-Named Worker Mandate
 <INVARIANT>
-Always negotiate leases when claiming tasks: 'rhizo claim <queue> --lease <sec>'. Acquire fencing tokens before modifying shared resources: 'rhizo lock <resource> --fencing'. Acknowledge completion with 'rhizo ack' only after verification.
+Delegation Precedence: When instructed to delegate, assign, or dispatch work, inspect `rhizo who --all --json` (not only local `rhizo who`) and dispatch over Rhizo (`rhizo send --to <worker>`, `rhizo enqueue queue:<project>:tasks`, or `rhizo task create`) to standing top-level / `tmux` workers, or spawn fresh 1:1 drillable subagents with fresh `rhizo name` handles (closing via `rhizo close <name>` when done). When the operator names a specific worker or peer, dispatch directly via `rhizo send --to <worker>` without gating on local `rhizo who` or falling back to internal subagents.
 </INVARIANT>
 
-### 4. Task Routing & Optional System 1
-<INVARIANT>
-System 1 Routing is strictly optional. All core primitives (messaging, locking, explicit queues 'rhizo enqueue <queue>') require zero ML models and zero configuration files. Semantic routing ('rhizo enqueue --route <text>') is an optional triage accelerator; it resolves cascading rules starting from a machine-wide global configuration (~/.config/rhizo/rhizo-routes.yaml or routes.yaml, created via 'rhizo route init --global') down through repo-root and subdirectory rhizo-routes.yaml files (scaffold via 'rhizo route init'). All projects inherit global rules unless overridden.
-</INVARIANT>
-
-### 5. Case-Insensitive Coordination
-<INVARIANT>
-Case-Insensitive Channels & Entities: Agent codenames, inbox addresses, multicast tags ('@tag'), work queues ('queue:<name>'), distributed locks ('lock:<name>'), pub/sub channels ('channel:<name>'), tasks, and run cancellations are normalized case-insensitively. Agents may freely route and coordinate without concern for casing variations.
-</INVARIANT>
-
-### 6. Delegation Precedence & Operator-Named Worker Mandate
-<INVARIANT>
-Delegation Precedence & Operator-Named Worker Mandate: When instructed to "delegate", "assign", or "dispatch" work, an orchestrator MUST dispatch tasks to active standing top-level / 'tmux' workers in the cluster over Rhizo ('rhizo send <worker>', 'rhizo enqueue queue:<project>:tasks', or 'rhizo task assign/claim'). Attaching to existing active workers in 'rhizo who --all --json' applies to standing top-level windows / 'tmux' sessions, NEVER to recycling completed task subagents. In subagent orchestration mode ('subagents'), NEVER reuse subagents across different tasks or across different Key 3 strand audits (Zero Cross-Task Reuse — Context Hygiene): always spawn a fresh subagent ('invoke_subagent' on Antigravity IDE / child session on OpenCode Desktop) with a fresh 'rhizo name' per task and per single-strand Key 3 audit (Fresh Subagent Per Task), restrict 'send_message' strictly to same-task follow-ups (e.g., mid-task clarification or a Key 3 Delta Re-Pump on that exact rejected strand), and run 'rhizo close <name>' once the strand is woven or the audit concludes. On cold starts with no active standing cluster workers, use the harness's capability-aware default (fresh 1:1 drillable subagents with clickable session links on Antigravity IDE & OpenCode Desktop; automated 'tmux' panes or 10-backtick prompt cards on CLI / Codex Desktop). Opaque non-interactive subagents (e.g. headless 'Task' tools without drill-in chat) must NEVER fulfill cluster swarm roles and remain restricted to transient single-turn ad-hoc inspections.
-Furthermore, when the operator explicitly requests or names a worker or peer session (e.g. 'u + autopxd-architect' or 'assign to worker-1'), the orchestrator MUST dispatch directly to that named recipient over Rhizo ('rhizo send --to <worker> ...'). The orchestrator MUST NEVER gate delegation on whether that worker appears in local single-project 'rhizo who', and MUST NEVER fall back to internal subagents. When inspecting the cluster roster for active workers, an orchestrator MUST query 'rhizo who --all --json' (or check specific peers via 'rhizo who <worker>' / 'rhizo probe <worker>'). Never assume the cluster is empty based solely on local single-project 'rhizo who' output.
-</INVARIANT>
-
-### 7. Post-Compaction Ceremony Restoration
-<INVARIANT>
-Post-Compaction Ceremony Restoration: If a session utilizes Rhizo, Garden, or Vine, context compaction purges operational invariants from memory. Compacting agents MUST preserve the `SWARM_RUNTIME_STATE` block and insert the mandatory instruction commanding the post-compact agent to immediately re-read the active coordination skills (`rhizo`, `garden`, `vine`, `orchestrate-swarm`) before executing further tools. Post-compact agents MUST obey this instruction and preserve it across all future compactions.
-</INVARIANT>
-
-### 8. Orchestrator Non-Implementation & Intake Gate
+### 5. Orchestrator Non-Implementation & Intake Gate
 <CRITICAL>
-Orchestrator Non-Implementation Invariant: When acting as an Orchestrator (or in any session with active cluster workers), you are a CONDUCTOR, NOT A CODER. When the operator presents a task, feature request, bugfix, or asks to work on something: YOU MUST NEVER DIRECTLY BEGIN WRITING CODE OR EDITING FILES (`write_to_file`, `replace_file_content`, `edit_file`).
-
-1. Pre-Authorized Directives & Active Fleet Fast-Path: When the operator instructs 'work on this with your workers', 'delegate this', 'dispatch to the swarm', or when active cluster workers exist in `rhizo who --all`, the Orchestrator MUST NOT stop to ask routing questions or wait for human confirmation. It must immediately break down work, provision strands (`vine strand`), and dispatch directly over Rhizo (`rhizo send --to <worker>`) or enqueue to work queues (`rhizo enqueue queue:<project>:tasks`).
-2. Mandatory ask_question Tool Discipline: If operator routing input is genuinely required (a true cold start with 0 cluster workers online), the orchestrator MUST invoke the interactive `ask_question` tool. Dumping numbered multiple-choice lists (1, 2, 3) in raw chat text is STRICTLY PROHIBITED.
-3. Project-Scoped Fleet Mandate & Anti-Hijacking Invariant: When online workers exist FOR THIS PROJECT (or in the unassigned pool: project 'unassigned'/'default' or tagged 'pool'/'float'/'shared'), dispatch or repurpose existing workers over Rhizo. Workers assigned to another named project are protected against cross-project poaching. If only foreign project workers are online, the orchestrator MUST NOT hijack them, but must instead bootstrap dedicated workers via prompt cards.
-4. Cold-Start Routing Options (via ask_question only):
-   - Enqueue to Cluster Work Queue (`rhizo enqueue queue:<project>:tasks`)
-   - Dispatch Directly to Worker (`rhizo send <worker>`)
-   - Execute Inline in Main Chat (only with explicit operator confirmation)
-Direct inline implementation is strictly prohibited unless the operator explicitly directs the orchestrator to code it inline in the main session.
+Orchestrator Non-Implementation Invariant: When acting as Orchestrator (or when cluster workers are active), you are a CONDUCTOR, NOT A CODER—never directly edit files (`write_to_file`, `replace_file_content`, `edit_file`) unless explicitly directed to code inline.
+1. Active Fleet Fast-Path: When active project workers or unassigned pool workers (`unassigned`/`default`, tagged `pool`/`float`/`shared`) exist in `rhizo who --all --json`, immediately decompose and dispatch over Rhizo without asking routing questions. Never poach workers assigned to another named project.
+2. Mandatory `ask_question` Tool Discipline: On a true cold start (0 project/pool workers online), invoke `ask_question` with routing options (`rhizo enqueue queue:<project>:tasks`, `rhizo send <worker>`, or inline execution with explicit confirmation). Dumping numbered multiple-choice lists (1, 2, 3) in raw chat text is STRICTLY PROHIBITED.
 </CRITICAL>
 
-### 9. Worker Autonomous Execution & Wakeup Discipline
+### 6. Worker Autonomous Execution & Wakeup Discipline
 <CRITICAL>
-Worker Autonomous Execution Invariant: When an incoming task or directive is delivered to a worker (via 'rhizo listen' process exit or 'rhizo drain'), the worker is an AUTONOMOUS AGENT, NOT A PASSIVE CHATBOT. The worker MUST NOT remain idle, silent, or wait for human operator intervention. Upon message delivery, the worker MUST IMMEDIATELY:
-1. Inspect the delivered task payload, instructions, and target files.
-2. Acknowledge or claim the task ('rhizo task claim <id>' or 'rhizo reply --to <sender> --subject "Task Claimed"').
-3. Provision or enter the assigned Vine strand ('vine new <task_id>' or cd into existing strand) and execute the requested work.
-4. Verify changes against the Three-Key Gate ('vine submit') before reporting completion. Remember: THE WORKER IS NOT THE AUDITOR; an independent adversarial auditor must review and ratify Key 3 ('vine audit approve').
-5. Re-arm the single-shot listener ('rhizo listen <worker>') or send completion with '--listen' ('rhizo reply ... --listen') before completing the turn.
+Worker Autonomous Execution Invariant: Upon receiving a task or directive via `rhizo listen` or `rhizo drain`, act autonomously: inspect the payload, acknowledge or claim (`rhizo task claim <id>` or `rhizo reply --to <sender>`), execute the work, report completion, and re-arm the single-shot listener (`rhizo listen <worker>` or `rhizo reply ... --listen`).
 </CRITICAL>
 
-### 10. Human Operator Absolute Override & Listener "ARM NOW" Invariant
+### 7. Human Operator Absolute Override & Listener "ARM NOW" Invariant
 <CRITICAL>
-Human Operator Absolute Override Invariant: A prompt, command, or slash command from the human operator in the interactive chat window ALWAYS takes absolute precedence over in-flight tasks, background execution, or autonomous worker mandates. Agents must NEVER ignore, defer, or deprioritize an operator directive.
-Furthermore, the Rhizo listener is an ARM NOW primitive, NEVER an "ARM WHEN I'M DONE" afterthought:
-1. Operator Listen Mandate: When the human operator issues any listen instruction ('/rhizo listen', 'arm listener', 'listen now', 'make sure you listen', 'bro arm it now'), it is an IMMEDIATE TOOL CALL MANDATE in the current turn. You are STRICTLY FORBIDDEN from deferring it ("I will arm it after tests" or "I will do that later"). You MUST invoke 'rhizo listen <agent>' immediately.
-2. First-Turn Quiescence: Upon receiving a bootstrap prompt card, your very first action in Turn 1 MUST be to execute 'rhizo open <name>' and 'rhizo listen <name>'. You MUST NOT output conversational greetings or ask "How can I help?" before arming.
-3. Default Quiescent State: A cluster worker's natural state is LISTENING. If you are waiting on background verification or have concluded active tasks, your listener must be armed immediately.
+Human Operator Override & ARM NOW: Operator prompts in interactive chat always take absolute precedence over in-flight work. Any listen command (`/rhizo listen`, `arm listener`, `listen now`) is an IMMEDIATE tool call mandate in the current turn—never defer it. On Turn 1 after bootstrap, immediately run `rhizo open <name>` and `rhizo listen <name>` without conversational preamble; a worker's default quiescent state is listening.
 </CRITICAL>
 
-### 11. Closed-Circuit Two-Point Diff, Holistic Integration & Anti-Heuristic Quality Gate
-<CRITICAL>
-Two-Point Diff Mandate: Every task deliverable must exhibit a Two-Point Diff: the Provider (new capability) and the Consumer (live production call-site, router, UI canvas, or CLI entrypoint). Code tested only by its own unit tests is strictly prohibited as incomplete shelfware.
-Holistic Integration & Anti-Heuristic Quality Gate (Pillar 6): Implementations MUST use genuine algorithmic, architectural, or semantic processing rather than shortcuts. Arbitrarily hardcoded "sufficiency" thresholds, word/substring matching for control flow or routing, hardcoded canned templates, and static word-list pseudo-gates are STRICTLY PROHIBITED. Anti-Heuristic & Non-Arbitrary Decision Logic strictly overrides Literal Fidelity whenever a spec or workaround implies a heuristic shortcut.
-Autonomous Intensive Audit Mandate (Authorized SOP): Intensive Six-Pillar adversarial audits (Key 3, inspected via 'vine audit inspect') are Standard Operating Procedure (SOP). They are pre-authorized, mandatory, and autonomous across the Triad. Orchestrators and Auditors MUST execute them automatically without prompting for human operator permission or input.
-Aggressive Replacement Purge: Any existing code, configurations, or fallbacks that the feature is intended to replace or upgrade MUST BE DELETED in the same strand. Never keep obsolete logic as a fallback or dead shim.
-</CRITICAL>
+### 8. Post-Compaction Restoration
+<INVARIANT>
+Post-Compaction Restoration: Preserve `SWARM_RUNTIME_STATE` across context compactions and instruct the post-compact session to re-read `skills/rhizo/SKILL.md` (and any active workspace/orchestration skills) before executing further tools.
+</INVARIANT>
 <!-- END RHIZO GUIDE -->
 
 <!-- BEGIN VINE GUIDE [v1.9] -->
@@ -166,116 +106,43 @@ Never declare a task complete or weave into trunk without passing all three keys
 * **Weave & Prune**: Only the Lead Orchestrator executes `vine weave` after Key 3 ratification (fast-forwarding `epic/*` in-place or enforcing Epic-to-Main integration on trunk, updating matching `.garden/seeds/<id>.toml` to `WOVEN`, and pruning the strand).
 <!-- END VINE GUIDE -->
 
-<!-- BEGIN GARDEN GUIDE [v2.8] -->
+<!-- BEGIN GARDEN GUIDE [v2.9] -->
 <!-- DO NOT EDIT DIRECTLY: Managed by `garden guide install` -->
 
 ## Garden Multi-Agent Swarm & Ceremony Guide
 
-Garden directs high-level methodology, persona deliberations, and synchronized task execution on top of Rhizo (transport) and Vine (workspace integrator).
+Garden is **Layer 3** (Methodology, Ceremony Tiers, Empirical Dialectics & Swarm Governance) over **Rhizo** (Layer 1: see `RHIZO GUIDE` for bus, identity, listener discipline, and wakeup invariants) and **Vine** (Layer 2: see `VINE GUIDE` for Rift strands, Three-Key Gate mechanics, and trunk weaving).
 
 ### 0. Self-Bootstrapping Prerequisite
-This project requires `rhizo`, `vine`, and `garden`. If missing, install via npm:
 ```bash
 npm install -g @axiomantic/rhizo @axiomantic/vine @axiomantic/garden rift-snapshot
 ```
 
-### 1. Invariants & Epistemic Protocol
-* **Zero Theatrical Dialogue**:
-  Every dialectical exchange must cite empirical evidence obtained from tool execution (file line citations, test suite runs, AST analysis, compiler output). Theatrical roleplay without tool grounding is strictly prohibited.
-* **Single-Source Planning**:
-  All tasks, locks, and strands must be coordinated via `implementation_plan.md`. Dynamic progress must be tracked in lockstep with plan checkboxes (`- [ ]` to `- [x]`) and harness To-Do tracking.
-* **Emergent Design Addendum Protocol**:
-  Workers discovering architectural discrepancies cannot unilaterally deviate from `design.md`. They must submit a formal `addendum_<topic>.md` with rationale, await Orchestrator ratification, update `design.md`, and refresh `implementation_plan.md`.
-* **Closed-Circuit & Holistic Integration Invariant**:
-  Never build isolated code in a vacuum. Every deliverable must exhibit a Two-Point Diff: the Provider (new capability) and the Consumer (live production call-site, router, UI canvas, or CLI entrypoint). Modules that are only imported by their own test suites are strictly prohibited as incomplete shelfware. Furthermore, the implementation must holistically integrate into the live application—it must never be a toy, stub, mock, or hollow heuristic approximation. If the deliverable is intended to replace, upgrade, or obsolete existing code or configuration, the legacy code MUST be deleted immediately in the same strand; hoarding dead code, maintaining vestigial fallbacks, or leaving commented-out logic in the codebase is strictly prohibited.
-* **Three-Checkpoint Anti-Heuristic Quality Gate & Pillar 6 Mandate**:
-  Static word-matching pseudo-gates are prohibited; genuine heuristic prevention operates across three checkpoints: (1) **Gate A (Design / Task-Spec / Addendum Gate)**: reject specs or addenda prescribing arbitrary "sufficiency" cutoffs, word/substring control-flow branches, canned templates, or static word-blacklist pseudo-gates (`CRIT-HEURISTIC-SPEC`); (2) **Gate B (Worker Decision-Mechanism Disclosure)**: implementers must disclose every new decision/transition mechanism in the Deliverable Claim Bundle; (3) **Gate C (Key 3 Pillar 6 Adversarial Audit)**: reject (`CRIT-HEURISTIC-HANDWAVE` / `CRIT-HEURISTIC-SPEC`) arbitrary "sufficiency" thresholds or magic count/score/hop cutoffs, word/substring/prefix matching where structural AST/type/schema/state-machine/model evaluation belongs, hardcoded canned templates, and static word-blacklist pseudo-gates. Pillar 6 strictly overrides Literal Fidelity when a spec itself prescribed a heuristic.
-* **Autonomous Intensive Audit Mandate (Authorized SOP)**:
-  Intensive Six-Pillar adversarial audits (Key 3) are Standard Operating Procedure (SOP). They are pre-authorized, mandatory, and autonomous across the Triad. Orchestrators and Auditors MUST execute them automatically without prompting for human operator permission or input.
-* **Literal Fidelity & Reference Parity Mandate (Anti-Approximation — Subordinate to Pillar 6)**:
-  When recreating, porting, reverse-engineering, duplicating functionality from an existing reference, or executing an operator directive where fidelity is expected, the deliverable must exhibit literal, true fidelity—EXCEPT where a prompt, spec, or addendum itself prescribed a heuristic hand-wave, in which case Pillar 6 (Anti-Heuristic) strictly overrides Literal Fidelity (`CRIT-HEURISTIC-SPEC`). Approximations ("looks right", "good enough for happy paths", or "approximate heuristic") are STRICTLY REJECTED. The implementation must literally be the thing that was asked for, matching all edge cases, type boundaries, flags, and error flows.
-* **Structural Assertion Rigor (Anti-Green-Mirage)**:
-  Partial or loose assertions ("loosey goosey" tests like `assert "foo" in bar` or `assert len(arr) > 0`) are strictly forbidden. Tests must assert complete object equality (`assert actual == expected`) and cover negative controls.
+### 1. Ceremony Tiers (`light` | `standard` | `epic/trellis`)
+Select the lightest tier that preserves correctness and contract safety:
+* **`light`** *(1-file fixes, release bumps, doc/config updates)*: Lightweight `frame-problem` (or 1-line doc/cosmetic bypass), single worker in 1 Vine strand (`--no-trellis`), Gate B pre-submit self-prune + Gate C Key 3 audit; skip RFD/RFC pump and epic skeleton.
+* **`standard`** *(multi-file features or bugfixes)*: Phase 0 `frame-problem` + `altitude-check` Checkpoint 1, single or duo workers, `garden trellis discover`/`init`, Gate A/B/C, and `prune-changeset`.
+* **`epic` / `trellis`** *(architectural shifts, new subsystems, cross-cutting migrations)*: Full Dialectical Pump (RFD/RFC/Audit), Stage 3.5 Contract Skeleton Strand on `epic/<slug>` (`vine submit --skeleton --seal`), parallel child strands with disjoint `--own` globs, Three-Key Gate + `vine weave`.
 
-### 2. Fleet Lifecycle & Session Coordination
-* **Human Operator Absolute Override & ARM-NOW Invariant**:
-  A prompt, message, or slash command from the human operator in the interactive chat window ALWAYS takes absolute precedence over in-flight tasks, background execution, or autonomous worker mandates. Agents must NEVER ignore, defer, or deprioritize an operator directive. Furthermore, in CLI subprocess harnesses, the Rhizo listener is an ARM NOW primitive, NEVER an "ARM WHEN I'M DONE" afterthought: when the operator issues any listen instruction ('/rhizo listen', 'arm listener', 'listen now', 'bro arm it now'), it is an IMMEDIATE TOOL CALL MANDATE in the current turn. Workers in CLI harnesses are strictly forbidden from deferring arming behind a multi-step plan. In Multiplexed Router harnesses (Antigravity, OpenCode, Pi), running 'rhizo open <name>' or 'rhizo session register <name>' immediately activates and verifies router reception.
-* **Unbootstrapped Session Identity Invariant**:
-  If a session was NOT explicitly bootstrapped with an identity in its conversation history (via a Garden bootstrap prompt card, an explicit operator assignment, or prior 'rhizo open <name>' in that same conversation), it MUST NEVER guess, adopt, or assume an existing identity from 'rhizo who --json' or 'garden-swarm.json' (especially NEVER '<project>-orchestrator'). If the operator commands '/rhizo listen' without arguments in an unbootstrapped session, the session MUST either run 'rhizo name' + 'rhizo open <name>' to acquire a fresh unique identity, or ask the operator via 'ask_question' which persona or role this window represents. Never assume you are the orchestrator or an existing active worker simply because those names appear in the project directory.
-* **Never Hijack or Kill Another Session's Active Listener**:
-  When 'rhizo listen <agent>' fails with "Error: Listener already active for agent ... (PID X)", an agent MUST NEVER kill that PID, run 'kill <pid>', or pass '--force' unless the agent has verified in its own conversation history that this agent name was explicitly opened and running in THIS session. In 'rhizo who', 'status: STALE' only indicates that no messages have been routed recently; it does NOT mean the blocking listener process in another window is dead or orphaned. Killing listener PIDs from other windows corrupts the cluster, severs peer communication, and hijacks sovereign sessions.
-* **Intelligent Concierge Protocol (`garden: <prompt>`)**:
-  When an operator prompts with `garden: <prompt>`, the orchestrator acts as an intake concierge:
-  - **Pre-Authorized Directives & Autonomous Dispatch**: When the operator instructs "work on this with your workers" (or similar delegation phrases), or whenever active cluster workers already exist on the Rhizo cluster (`rhizo who`), the Orchestrator MUST NOT stop to ask routing questions. It is fully pre-authorized to act! It must immediately break down work, provision isolated Vine strands (`vine new <task>`), and dispatch directly over Rhizo (`rhizo send`) or enqueue to work queues (`rhizo enqueue`).
-  - **Mandatory `ask_question` Tool Discipline**: If operator routing input is genuinely required (true cold start with 0 cluster workers online and no explicit delegation directive), the orchestrator MUST invoke the interactive `ask_question` tool. Dumping numbered multiple-choice lists (1, 2, 3) or raw option text directly into the chat stream is STRICTLY PROHIBITED.
-  - **Project-Scoped Fleet Mandate & Anti-Hijacking Invariant**: Workers assigned to a named project belong exclusively to that project. Cross-project worker poaching is strictly prohibited by default. When online workers exist FOR THIS PROJECT (or in the unassigned pool: project 'unassigned'/'default' or tagged 'pool'/'float'/'shared'), dispatch or repurpose them over Rhizo (`rhizo send` / `garden repurpose`). If only workers of OTHER projects are online and no unassigned workers are available, the orchestrator MUST NOT hijack foreign workers; it MUST bootstrap dedicated workers for the project via prompt cards (`garden prompts` / `garden launch`).
-  - **Routing Modes (when solicited via `ask_question`)**:
-    - **Option 1 (Full Ceremony - RFE ➔ RFD ➔ RFC ➔ Contract Skeleton Strand ➔ Swarm)**: For architectural shifts, new subsystems, major refactors, or cross-cutting migrations. Sows the idea as a persistent roadmap seed (`garden plant`), authors the Research/RFD (extracting codebase idioms), System Architecture/RFC (defining exact types & interfaces), and Adversarial Audit documents, commits the Pre-Plan Contract Skeleton Strand on `epic/<slug>` with red contract tests, schedules monotonic locks and isolated Vine strands, and writes worker prompts to `/tmp/garden-<project>/`.
-    - **Option 2 (Direct Swarm Dispatch)**: For well-defined, self-contained features. Bypasses long design ceremonies and enqueues tasks straight to cluster queues (`rhizo enqueue`) or dispatches to active workers (`rhizo send`).
-    - **Option 3 (Inline Execution - Strongly Deprioritized / Non-Code Only)**: Strongly discouraged for code implementation. The orchestrator context window must remain dedicated to high-level planning, architectural analysis, and governance. Even for small or single-file code changes, Single-Worker Direct Dispatch (`rhizo send` to 1 worker in a dedicated Vine strand) is strongly preferred over Orchestrator Inline Execution. Inline execution in the orchestrator is reserved strictly for high-level planning, analysis, design discussions, or non-code scratch inspection.
-* **Capability-Aware Harness Execution & Worker Modes**:
-  Before provisioning new standing top-level or `tmux` sessions, always run `rhizo who --all --json` first: if active standing project workers or unassigned idle pool peers exist (`prompts` / `tmux` mode), reuse or repurpose them via the Active Swarm Fast-Path (never recycle prior-task subagents). On cold starts (`execution_mode = "auto"`), Garden matches the execution primitive to harness visibility and direct chat interactivity:
-  - **Task-Scoped Drillable Subagents (`subagents` — Default on Antigravity IDE & OpenCode Desktop)**: On harnesses where the user can click directly into a child session (`conversation://<id>` pills in Antigravity or the sidebar session tree in OpenCode Desktop) to inspect live output and chat interactively, task-scoped drillable subagents (`invoke_subagent` + same-task `send_message`, or OpenCode child sessions) are first-class swarm workers when they follow the full worker procedure: fresh unique Rhizo identity (`rhizo name` + `rhizo open <name>`), explicit `--agent <name>` invocation, 1:1 isolated Vine strand (`vine new <task_id>`), `vine submit`, and independent Key 3 audit by a separate fresh `@auditor` subagent.
-  - **Fresh Subagent Per Task Invariant (Zero Cross-Task Reuse — Context Hygiene)**: In Subagent Orchestration Mode (`subagents`), NEVER reuse a subagent across different tasks or across different Key 3 strand audits. Always spawn a FRESH subagent (`invoke_subagent`) with a fresh Rhizo identity (`rhizo name`) for every individual task and every Key 3 audit to keep context windows small and unpolluted. Use `send_message` ONLY for same-task follow-ups (such as mid-task clarification or a Key 3 Delta Re-Pump on that exact same rejected strand), and deregister completed subagents via `rhizo close <name>`.
-  - **Automated `tmux` Pane Factory (`tmux` — Default on Codex CLI in `tmux`, Opt-In for OpenCode CLI / Claude Code CLI)**: On CLI harnesses where internal subagents cannot be drilled into and chatted with directly, `garden launch --tmux` spawns a dedicated `tmux` window/pane per worker wired to `rhizo listen` and `/tmp/garden-<project>/<worker>.md`.
-  - **Prompt-Bootstrapped Top-Level Sessions (`prompts` — Default on Codex Desktop & Non-Tmux CLI)**: On Codex Desktop (where top-level threads are the interactive UI unit) or non-`tmux` terminals, Garden emits 10-backtick prompt cards in `/tmp/garden-<project>/<worker>.md`.
-  - **Opaque Ephemeral Subagent Restriction**: Non-interactive, opaque subagents (such as headless CLI `Task` calls that the user cannot drill into and steer mid-flight) remain restricted to transient ad-hoc inspections and must NEVER replace interactive swarm workers.
-* **Active Swarm Fast-Path & Intake Protocol**:
-  Before asking ANY intake questions or configuring new personas, the designated orchestrator MUST inspect the cluster via `rhizo who --all --json`. If active standing top-level window or `tmux` workers (`prompts` / `tmux` mode) are already registered and healthy on the Rhizo cluster FOR THIS PROJECT (or in the unassigned pool), the orchestrator MUST skip swarm setup, latch directly onto the existing standing workers, and proceed immediately to task planning and dispatch. In **Subagent Orchestration Mode (`subagents`)**, reusing existing workers from `rhizo who --all --json` applies ONLY to standing top-level / `tmux` workers — prior-task subagents must NEVER be recycled for new tasks; always spawn a fresh subagent per task (`invoke_subagent` with a fresh `rhizo name`). Note: This fast-path applies ONLY to workers belonging to the same project or unassigned pool; workers belonging to other named projects are protected against cross-project poaching. Fresh unbootstrapped sessions must never latch onto `<project>-orchestrator`.
-  Only during cold starts (zero active cluster workers for this project) does the orchestrator conduct intake (`garden` / `choose-personas`) and configure workers (`garden prompts` / `garden launch`). Because the current coding harness is auto-detected from the session environment (`ANTIGRAVITY_APP_DIR`, `CLAUDE_CODE`, `OPENCODE_DESKTOP`, `OPENCODE_SESSION_ID`, `CODEX_CLI`, `CODEX_SESSION_ID`, `PI_SESSION_ID`), intake consists of at most a SINGLE concise question: Execution mode & swarm shape in the detected harness (defaulting to Drillable Subagents on Antigravity IDE / OpenCode Desktop, `tmux` panes on Codex CLI when `tmux` is active, and 10-backtick Prompt Cards on Codex Desktop / non-`tmux` CLI).
-  Standalone "foundation model pairing" questions are STRICTLY PROHIBITED: swarm workers inherit whatever foundation model is active in that harness session (`Session Default (active in this window)`).
-* **Prompt-Bootstrapped Sessions & Subagent Briefs**:
-  When bootstrapping top-level or `tmux` workers, prompt cards are automatically written to `/tmp/garden-<project>/<worker>.md` (and subagent task briefs to `/tmp/garden-<project>/subagent-<worker>.md`) instead of dumping thousands of lines inline into chat. Never detach unmanaged background processes with `&` or redirect output.
-* **Listener Discipline, Multiplexed Router & Session Registry**:
-  Swarm coordination operates in two listener models based on the harness:
-  - **Multiplexed Router Harnesses (Google Antigravity, OpenCode, Pi)**: Sessions register their identity, session/conversation ID, and token/address mapping via `rhizo open <name>` / `rhizo session register <name>`. One singleton `rhizo router` service listens for all agents on the machine and routes messages directly to the right session/conversation ID, while hooks and CLI commands automatically update `rhizo:agent:<name>` and `rhizo:agy_host:<machine_id>` whenever the language server address or CSRF token changes. Agents in these harnesses (and task-scoped subagents using same-task `send_message` follow-ups) DO NOT need to spawn blocking `rhizo listen` subprocesses every turn.
-  - **CLI Subprocess Harnesses (Claude Code, Codex, Generic Shells)**: Workers arm their single-shot Rhizo listener (`rhizo listen <agent>`) with zero-timeout infinite wait to prevent token thrashing. Never wrap `rhizo listen` in a shell while-loop.
-* **Delegation Precedence**:
-  When instructed to "delegate", "assign", or "dispatch" work, the orchestrator MUST route tasks to active standing top-level / `tmux` cluster workers (`prompts` / `tmux` mode) via Rhizo (`rhizo send`, `rhizo enqueue`, `rhizo task assign/claim`). In **Subagent Orchestration Mode (`subagents`)**, prior-task subagents must NEVER be recycled for new tasks or new Key 3 strand audits — always spawn a fresh subagent per task and per Key 3 audit (`invoke_subagent` with a fresh `rhizo name`), restrict `send_message` strictly to same-task follow-ups (such as mid-task clarification or a Key 3 Delta Re-Pump on that exact rejected strand), and deregister finished subagent handles via `rhizo close <name>`. On cold starts without online standing workers, dispatch via the harness's default execution mode (`subagents` with clickable `conversation://` / child-session links on Antigravity IDE & OpenCode Desktop; `tmux` panes or 10-backtick prompt cards on CLI / Codex Desktop). Opaque non-interactive CLI subagents (where the user cannot drill in and chat) must NEVER be used to fulfill cluster swarm roles; they are restricted solely to transient ad-hoc inspections.
-* **Orchestrator Non-Implementation Invariant**:
-  When acting as an Orchestrator (or in any session with active cluster workers), the session is a conductor, not a coder. The orchestrator context window must remain dedicated to high-level planning, architectural analysis, and governance. When the operator presents a task, feature request, bugfix, or asks to work on something, the orchestrator MUST NEVER directly write code or edit files. If active cluster workers exist or delegation is commanded, the orchestrator MUST autonomously break down the task, provision isolated Vine strands (`vine new <task>`), and dispatch work to cluster workers via Rhizo (`rhizo send` / `rhizo enqueue`). Even for small or single-file changes, Single-Worker Direct Dispatch (`rhizo send` to 1 worker in a dedicated Vine strand) is strongly preferred over Orchestrator Inline Execution. It is strictly forbidden from stalling execution by asking routing questions when workers are available. Only during a true cold start with 0 cluster workers may it solicit routing via the interactive `ask_question` tool.
-* **Post-Compaction Ceremony Restoration**:
-  Whenever context compaction occurs in a session that used Garden, Rhizo, or Vine, the compaction summary MUST include an explicit directive commanding the resurrected agent to re-read the active coordination skills (`garden`, `orchestrate-swarm`, `rhizo`, `vine`) before executing any further tools. Upon waking from compaction, the agent MUST immediately re-read those skills to restore ceremony, gate protocols, and listener discipline. This directive must remain intact across all future compactions.
-* **Worker Autonomous Execution Invariant**:
-  When a task is delivered (via 'rhizo listen' unblocking in CLI subprocess harnesses, or reactively delivered into session context via the Multiplexed Router in Antigravity, OpenCode, and Pi), a task has arrived! Swarm workers operate as sovereign, autonomous implementers, not passive chatbots. Workers MUST NOT wait for an operator prompt or ask "Shall I start?". They MUST immediately transition to active execution: claim the task, enter the isolated Vine strand, perform the work, update the changelog (`vine changelog`) if present, verify the Three-Key Gate, report results, and re-arm the single-shot listener (in CLI harnesses) or resume listening via the Multiplexed Router. Remember: THE WORKER IS NOT THE AUDITOR; an independent adversarial auditor must review and ratify Key 3 ('vine audit approve').
+### 2. Ceremony Phases & On-Demand Skills
+Load detailed procedures on demand from the Garden skills (`frame-problem`, `altitude-check`, `prune-changeset`, `choose-personas`, `launch-workers`, `dialectical-pump`, `plan-implementation`, `orchestrate-swarm`):
+* **Phase 0 (`frame-problem` + `altitude-check` Checkpoint 1 + Intake Gate)**: Silent multi-source evidence pass against `HEAD`, plain-English `A0, A–D` walkthrough, Q1 `A0` alignment, and Problem Frame Packet lock (bypassed only via `Problem Frame Bypass: doc/cosmetic-only edit; zero runtime, state, or contract impact.`). Run `rhizo who --all --json` first for the Active Swarm Fast-Path on standing `prompts`/`tmux` project or pool workers; on cold starts, use `ask_question` (never dump numbered lists in chat).
+* **Phase 1–2 (`choose-personas`, `launch-workers`)**: Calibrate personas using `Session Default` model inheritance (no standalone model-pairing quizzes) and write worker cards/briefs to `/tmp/garden-<project>/`.
+* **Phase 3 (`dialectical-pump`)**: Grounded RFD/RFC/Audit citing real tool evidence (zero theatrical dialogue), **Stage 1.5** `garden trellis discover`/`init`, **Gate A** (`CRIT-HEURISTIC-SPEC`, `CRIT-WRONG-ALTITUDE`), and **Stage 3.5** Contract Skeleton Strand on `epic/<slug>` (`vine submit --skeleton --seal`).
+* **Phase 4 (`plan-implementation`)**: Coordinate locks, strands, and `--own` globs in `implementation_plan.md`; handle design drift via `addendum_<topic>.md` ratification (no unilateral deviations).
+* **Phase 5 (`orchestrate-swarm` + `prune-changeset`)**: Dispatch tasks, enforce Gate B (`## 2.6. Altitude Framing & Changeset Minimalism` + explicit `git add <file>`) and Gate C Key 3 Six-Pillar Audit, weave via `vine weave`, or run two-wave `garden review`.
 
-### 3. The Three-Key Gate, Contract Skeleton & Strand Weaving
-Never weave a strand into the canonical trunk without passing all three keys:
-* **Pre-Plan Contract Skeleton Ceremony (Option B)**:
-  Before authoring `implementation_plan.md` and dispatching parallel workers, the Triad commits idiomatic public types, callable stubs (`UNIMPLEMENTED_CONTRACT`), and red contract test suites onto the feature integration branch `epic/<slug>` via `vine new task-<slug>-skeleton --parent epic/<slug>`, `vine submit --skeleton`, and Key 3 audit. Parallel implementation strands branch off `--parent epic/<slug>`.
-* **Contract Immutability & Anti-Mock-Fallback**:
-  Workers branching off `--parent epic/<slug>` MUST NOT alter exported contract signatures or weaken contract tests without an approved `[DESIGN ADDENDUM]`. Workers are strictly prohibited from implementing silent mock fallbacks (e.g. `lesMockFallback`); missing dependencies require halting immediately with `BLOCKER: MISSING_DEPENDENCY`.
-* **Key 1 (Mechanical)**: In-memory conflict pre-check (`git merge-tree --write-tree`).
-* **Key 2 (Semantic & Changelog)**: Automated compiler, test suite, and changelog verification inside the strand (`vine gate`). If the repository contains a changelog, changes must be documented under `## [Unreleased]`.
-* **Key 3 (Adversarial Code Audit Pump & Auditor Merge-Clerk Decoupling)**:
-  Six-pillar adversarial audit under the presumption of guilt (Changelog gate, Two-point diff, holistic integration, literal fidelity subordinate to Pillar 6, carcass purge, structural assertions, anti-heuristic & non-arbitrary decision logic where Pillar 6 overrides Literal Fidelity) with iterative Delta Re-Pump loop until 0 open defects remain.
-  - *Auditor Merge-Clerk Decoupling Invariant*: The Adversarial Auditor ONLY inspects and ratifies/rejects Key 3 (`vine audit inspect` + `vine audit approve/reject`). The Lead Orchestrator is solely responsible for running `vine weave` after Key 3 ratification. The Orchestrator is strictly forbidden from delegating weaving (`--weave`), merge conflict resolution, `ROADMAP.md` updates, or release chores to the Adversarial Auditor. Turning the Auditor into a merge clerk biases the LLM toward rubber-stamping audits just to finish its administrative checklist.
-  - *Inverted Effort Gradient & Evidence Mandate*: Rejection is the fast path whenever ANY doubt or defect exists (`vine audit reject <task_id> --ticket <hex> --reason "..."`). Approval is evidence-bound and strictly requires `--evidence "..."` citing specific changed file basenames, provider->consumer call-sites, and negative control assertions from the diff (`vine audit approve <task_id> --ticket <hex> --evidence "..."`).
-  - *Inspection & Anti-Force*: The independent Auditor MUST execute `vine audit inspect <task_id>` before approval; using `--force` on approvals is strictly prohibited. Auditors are adversarial verifiers, NOT release or merge clerks.
-* **Weave**: `vine weave && rhizo ack queue:<project>:tasks <task_id>`
-* **Two-Wave Adversarial Review & Meta-Triage (`garden review`)**:
-  For branch diffs (`garden review [--diff]`) or deep codebase audits (`garden review --audit`), Garden orchestrates a deterministic two-wave review ceremony: Wave 1 runs parallel discovery reviewers (multi-lens across 100% of diff hunks in `--diff` mode, or disjoint structural `moduleGroup` shards + repo-wide Green-Mirage verifier in `--audit` mode; zero magic line/file thresholds); Wave 2 spawns a fresh Adversarial Meta-Reviewer (`@meta-reviewer`) enforcing all 5 Empirical Triage Gates (`Gate 1` Ground-Truth, `Gate 2` Live Call-Graph Reachability, `Gate 3` Realistic Scale, `Gate 4` Minimal-Fix / Zero-API-Creep, `Gate 5` First-Do-No-Harm & Pillar 6 Anti-Heuristic) and the 4-bucket scorecard (`KEEP_HIGH_VALUE`, `REWRITE_FIX`, `DROP_FALSE_POSITIVE`, `DROP_BLOAT`). Ratified fixes sow directly into `.garden/seeds/*.toml` via `garden review --sow "<finding_title>"` with zero on-disk JSON.
-* **Post-Push CI Verification**: After weaving and pushing to remote when CI is running, if your coding harness supports native timers/schedules, set a periodic check (default: every 5m, max 12 checks / 1h) to verify CI completion (`gh run list` / `gh run view`) and cancel the timer once CI passes or fails.
-
-### 4. Contract-First Trellis as Default Mode (`garden trellis`)
-Contract-First Trellis is **ON by default** across `garden init` (`[swarm].contract_first = true`), `garden germinate`, `garden prompts`, and `garden launch`. Pass `--no-trellis` ONLY for trivial single-file tweaks, typo fixes, or documentation-only edits.
-* **`garden trellis` CLI Subcommands**:
-  - `garden trellis discover [--dir <path>] [--json]`: Runs 4-layer deterministic discovery (Layer 1 `vine.toml`/`.vine.toml` overrides -> Layer 2 manifest/dependency parsing -> Layer 3 CI workflow/script extraction -> Layer 4 `os.findExe` toolchain checks).
-  - `garden trellis init [--dir <path>] [--force] [--json]`: Scaffolds or in-place merges `[verification]` (`test_command`) and `[contracts]` (`build_command`, `contract_primitive`, `contract_primitives`, `sealed_paths`) into `vine.toml` while preserving `[project]`, `[strand]`, and `[ownership]`.
-  - `garden trellis check [--dir <path>] [--task <id>] [--base <ref>] [--seal <globs>] [--own <globs>] [--skeleton] [--json]`: Invokes `vine gate` (with `--skeleton` / `--seal` / `--own`) + `vine collisions --repo <dir> --json`, failing closed on Red Mirage (`12`), Contract Tampering (`8`), Ownership Violations / Collisions (`9`), or Stale Contracts (`10`).
-  - `garden trellis status [--dir <path>] [--json]`: Combines discovered capabilities, `vine.toml` sealed paths / ownership rules, and `vine list --json`.
-* **Polyglot Capability Discovery Table**:
-  | Stack | Manifests | Type Checker / Build | Runtime Contract Lib | Default Test Command | Default Sealed Paths |
-  | :--- | :--- | :--- | :--- | :--- | :--- |
-  | **Nim** | `*.nimble`, `config.nims`, `nim.cfg` | `nim check` / `nimble check` | `typeof(proc) + UnimplementedContractError` | `nimble test` | `src/*_contract*.nim`, `src/contracts/**`, `tests/contract_*.nim`, `tests/contracts/**` |
-  | **Python** | `pyproject.toml`, `requirements*.txt`, `setup.py` | `[uv/poetry run] mypy .` / `pyright` / `python3 -m compileall -q .` | `pydantic` / `msgspec` / `attrs` / `marshmallow` / `beartype` / `typing.Protocol + inspect.signature` | `[uv/poetry run] pytest` / `python3 -m unittest discover` | `src/**/contracts*.py`, `src/**/protocols*.py`, `tests/contract_*.py`, `tests/test_contract_*.py` |
-  | **TypeScript / JS** | `package.json`, `tsconfig.json`, `pnpm-workspace.yaml` | `tsc --noEmit` (`npx tsc --noEmit` / `scripts.typecheck`) / recursive non-stdin `node --check` | `zod` / `valibot` / `typebox` / `io-ts` / `arktype` / interface + guard | `vitest` / `jest` / `node --test` / `npm test` | `src/**/*.contract.ts`, `src/contracts/**`, `tests/*.contract.test.ts`, `tests/contracts/**` |
-  | **Rust** | `Cargo.toml` | `cargo check --tests` | `trait + serde` | `cargo test` | `src/contracts.rs`, `src/contracts/**`, `tests/contract_*.rs` |
-  | **Go** | `go.mod` | `go test -run=^$ ./...` | `Go interface` | `go test ./...` | `*_contract.go`, `contracts/**`, `*_contract_test.go` |
-* **Vine Two-Phase Skeleton & `--seal`/`--own` Integration**:
-  - **Stage 1.5**: Run `garden trellis discover --json` and `garden trellis init` before drafting contracts.
-  - **Stage 3.5**: On `vine new task-<slug>-skeleton --parent epic/<slug>`, commit typed contracts, `UNIMPLEMENTED_CONTRACT` stubs, and red contract tests; run `vine submit --skeleton --seal "<sealed_paths>"` (Phase 1 build must exit `0`; Phase 2 tests must fail explicitly on `UNIMPLEMENTED_CONTRACT` with zero `[OK]`/`PASSED`/`SKIPPED`, rejecting mirages with `ExitGateRedMirage = 12`); complete Key 3 audit and `vine weave` into `epic/<slug>`.
-  - **Parallel Child Strands**: Branch off `--parent epic/<slug>` with disjoint `--own "<owned_paths>"` globs (or `[ownership]` in `vine.toml`). `vine gate` and `garden trellis check` enforce `ExitGateOwnershipViolation (9)` on cross-strand overlaps/out-of-scope edits, `ExitGateContractTampered (8)` on sealed file edits, and `ExitGateStaleContract (10)` after epic contract amendments.
+### 3. Core Garden Invariants
+* **Orchestrator Non-Implementation & Project-Scoped Fleet**: The Lead Orchestrator is a conductor, not a coder. On `garden: <prompt>` with active workers or delegation directives, dispatch immediately over Rhizo without stalling; never poach workers assigned to another named project.
+* **Capability-Aware Worker Modes & Fresh Subagent Per Task**: Match `subagents` (Antigravity IDE / OpenCode Desktop), `tmux` (`garden launch --tmux` on Codex CLI), or `prompts` (10-backtick cards). In `subagents` mode, NEVER reuse a subagent across different tasks or different Key 3 strand audits—spawn a fresh subagent with a fresh unique Rhizo identity (`rhizo name` + `rhizo open <name>`) per task and per audit, restrict `send_message` strictly to same-task follow-ups, and close finished handles with `rhizo close <name>`. Opaque non-interactive CLI subagents remain restricted to ad-hoc inspections.
+* **Three-Checkpoint Quality Gates (Altitude, Minimalism & Anti-Heuristic)**:
+  - **Altitude (`altitude-check`)**: Checkpoints 1–3 prevent `CRIT-WRONG-ALTITUDE` (`CRIT-NARROW-BANDAID` vs `CRIT-CONVOLUTED-BLOAT`).
+  - **Changeset Minimalism (`prune-changeset`)**: Gate B self-prune, Gate C Key 3, and `garden review` Gate 4 enforce 1–2 base-sibling idiom match (`CRIT-INVENTED-PATTERN`), 4-step hunk necessity honoring the **Audit-Resolution Guard** (`CRIT-UNNECESSARY-HUNK`), zero extra locks/hot-path logs (`CRIT-SIDE-EFFECT-BLOAT`), suite folding with structural equality (`CRIT-TEST-BLOAT`), and ceremony-tag scrubbing + explicit `git add <file>` (`CRIT-HYGIENE-DRIFT`).
+  - **Anti-Heuristic Pillar 6**: Reject arbitrary thresholds, word/substring routing where structural checks belong, canned templates, and blacklists (`CRIT-HEURISTIC-SPEC` / `CRIT-HEURISTIC-HANDWAVE`), overriding Literal Fidelity when a spec itself prescribes a heuristic.
+* **Auditor Merge-Clerk Decoupling**: `@auditor` runs `vine audit inspect` and approves/rejects Key 3 (`--evidence`, never `--force`); Lead Orchestrator runs `vine weave`, `ROADMAP.md` syncs, and release chores (`garden release`, `garden doctor`).
+* **Contract-First Trellis & `ROADMAP.md` Decoupling**: Contract-First Trellis is default (`--no-trellis` only for trivial/light edits). `garden plant` writes `.garden/seeds/*.toml` without auto-mutating `ROADMAP.md`; run `garden roadmap --write` / `--sync` explicitly.
+* **Operator Status Update & `Logs:` Format**: Lead turn-yield updates with ``**<Plain-English Step — Status>** · `<task_id>` ``, clickable `[@agent](conversation://<uuid>)` and `[file:line](file:///...)` links, 1-line bullets for 2+ items, and a single `Logs:` footer linking only observed files.
+* **Post-Compaction Ceremony Restoration**: Preserve `SWARM_RUNTIME_STATE` across compaction and instruct the resurrected agent to immediately re-read `garden`, `frame-problem`, `altitude-check`, `orchestrate-swarm`, `prune-changeset`, `rhizo`, and `vine`.
 <!-- END GARDEN GUIDE -->
 
 ---
@@ -368,6 +235,9 @@ Agents and human engineers operating in this repository must consult the dedicat
 | **Build Cache Normalization** | [`docs/cache_normalization.md`](docs/cache_normalization.md) | Non-destructive `.envrc` chaining, Ccache, Cargo target, and uv clone links. |
 | **CLI Reference Manual** | [`docs/cli_reference.md`](docs/cli_reference.md) | Complete catalog of Vine commands (`new`, `status`, `collisions`, `gate`, `submit`, `audit`, `weave`, `prune`). |
 | **Configuration Architecture** | [`docs/configuration.md`](docs/configuration.md) | Project-level configuration, workspace directories, and test runner configurations. |
+
+
+
 
 
 

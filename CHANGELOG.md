@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Seed ↔ Strand Linkage (`src/vine.nim`, `src/strand.nim`, `scripts/strand.lua`, `src/redis_client.nim`, `src/weave.nim`, `tests/test_vine_comprehensive.nim`)**: Added `--seed <id>` on `vine new`/`create`/`strand` stored as `seed_id` on the strand hash and returned in `create`/`get`/`list`; updated `vine weave` to resolve `seed_id` (falling back to `task_id`) against `<canonical_repo>/.garden/seeds/<id>.toml` and update `status = "WOVEN"` and `updated_at` without modifying `ROADMAP.md`.
 
 ### Changed
+- **Sync Rhizo `v2.1` & Garden `v2.9` Guide Blocks (`AGENTS.md`)**: Synchronized the Rhizo (`[v2.1]`), Vine (`[v1.9]`), and Garden (`[v2.9]`) guide blocks in `AGENTS.md`.
 - **Drop Windows CI & Release Targets (`ci.yml`, `release.yml`, `README.md`)**: Removed `windows-latest` / `build-windows` jobs from CI and release workflows and documented macOS/Linux CI support (Windows untested / community best-effort) in `README.md`.
 - **Tighten & Layer-Scope `AGENTS.md` Guide (`src/guide.nim`, `AGENTS.md`, `tests/test_vine_comprehensive.nim`)**: Bumped `GuideVersion*` to `v1.9`, trimmed duplicated Rhizo/shell boilerplate into a concise Vine-scoped guide pointing to `skills/vine/SKILL.md`, and updated `AGENTS.md`.
 
