@@ -2,7 +2,7 @@
 # Strand (workspace) provisioning, listing, and lifecycle management for Braid.
 
 import std/[os, osproc, strutils, json, times, tables, sets, algorithm]
-import config, redis_client
+import config, redis_client, journal
 
 type
   StrandManifest* = object
@@ -410,6 +410,26 @@ proc doStrandNew*(
     res["build_command"] = %effectiveBuildCmd
   if seedIdParam.len > 0:
     res["seed_id"] = %seedIdParam
+
+  appendJournalEvent(
+    event = "strand_created",
+    project = projectName,
+    taskId = taskId,
+    seedId = seedIdParam,
+    agent = effectiveWorker,
+    summary = "Created strand " & taskId & " on branch " & branch & " from " & baseBranch,
+    details = %*{
+      "branch": branch,
+      "parent_branch": baseBranch,
+      "owned_paths": effectiveOwnPaths,
+      "sealed_paths": effectiveSealPaths,
+      "build_command": effectiveBuildCmd,
+      "strand_path": canonicalStrandDir,
+      "tool": toolUsed
+    },
+    metaAgents = [effectiveWorker, effectiveCreatedBy, effectiveOrch]
+  )
+
   return (res, 0)
 
 proc doStrandList*(repoDirParam: string = "", includeAll: bool = false, includeWoven: bool = false): JsonNode =

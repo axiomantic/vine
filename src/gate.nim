@@ -2,7 +2,7 @@
 # The Two-Key Integration Gate for Braid (Zero Green Mirage).
 
 import std/[os, osproc, strutils, json, times, tables, algorithm]
-import config, strand, crypto, process, notify, redis_client
+import config, strand, crypto, process, notify, redis_client, journal
 export notify
 
 const
@@ -889,11 +889,40 @@ proc doBraidGate*(
   res["strand_path"] = %strandDir
 
   var testOutput = ""
+  let gateStartMs = getTime().toUnixFloat() * 1000.0
   let reportTaskId = if strandTaskId.len > 0: strandTaskId else: strandDir.splitPath.tail
   proc finishGate(outRes: JsonNode, code: int): tuple[output: JsonNode, exitCode: int] =
     let reportPath = writeGateMarkdownReport(projectName, reportTaskId, outRes, testOutput)
     if reportPath.len > 0:
       outRes["gate_report_path"] = %reportPath
+    if code != 0 or submit:
+      let totalDurationMs = getTime().toUnixFloat() * 1000.0 - gateStartMs
+      let effAgent = if outRes.hasKey("author") and outRes["author"].getStr("").len > 0:
+                       outRes["author"].getStr("")
+                     else:
+                       resolveStrandAuthor(authorParam, strandDir, manifest)
+      let effSeedId = if manifest != nil: manifest.getOrDefault("seed_id").getStr("") else: ""
+      let evName = if code == 0: "strand_submitted" else: "gate_failed"
+      let evSummary = if code == 0:
+                        "Submitted strand " & reportTaskId & " (Keys 1 & 2 passed)"
+                      else:
+                        "Gate failed for strand " & reportTaskId & " (" & outRes.getOrDefault("status").getStr("error") & ")"
+      appendJournalEvent(
+        event = evName,
+        project = projectName,
+        taskId = reportTaskId,
+        seedId = effSeedId,
+        agent = effAgent,
+        summary = evSummary,
+        details = %*{
+          "merge_tree_sha": outRes.getOrDefault("merge_tree_sha").getStr(""),
+          "test_command": outRes.getOrDefault("test_command").getStr(""),
+          "duration_ms": totalDurationMs,
+          "gate_token": outRes.getOrDefault("gate_token").getStr(""),
+          "report_path": reportPath
+        },
+        metaAgents = [effAgent]
+      )
     return (outRes, code)
 
   # --- KEY 1: In-Memory Mechanical Conflict Gate ---
@@ -2069,6 +2098,25 @@ proc doStrandAudit*(
       res["findings"] = %findings
     res["message"] = %"Strand rejected by Adversarial Auditor. Worker must address findings and re-submit."
     attachAuditReport(res, effProject, tid, strandDir, manifest)
+    let rejRound = if res.hasKey("audit_round") and res["audit_round"].kind == JInt: res["audit_round"].getInt() else: 0
+    let rejReportPath = if res.hasKey("audit_report_path") and res["audit_report_path"].kind == JString: res["audit_report_path"].getStr() else: ""
+    appendJournalEvent(
+      event = "audit_rejected",
+      project = effProject,
+      taskId = tid,
+      seedId = manifest.getOrDefault("seed_id").getStr(""),
+      agent = author,
+      auditor = auditor,
+      summary = "Audit rejected for " & tid & " (round " & $rejRound & ") by " & auditor,
+      details = %*{
+        "audit_round": rejRound,
+        "reason": reason,
+        "last_rejected_commit": rejectedCommit,
+        "audit_token": "",
+        "report_path": rejReportPath
+      },
+      metaAgents = [auditor, author]
+    )
     let notifyRes = notifyStrandEvent(manifest, "AUDIT_REJECTED", res, noNotify)
     if notifyRes != nil:
       res["notification"] = notifyRes
@@ -2273,6 +2321,25 @@ proc doStrandAudit*(
     res["notes"] = %effEvidence
     res["message"] = %"Key 3 Pre-Weave Adversarial Audit ratified. Strand is cleared for trunk weaving."
     attachAuditReport(res, effProject, tid, strandDir, manifest)
+    let ratRound = if res.hasKey("audit_round") and res["audit_round"].kind == JInt: res["audit_round"].getInt() else: 0
+    let ratReportPath = if res.hasKey("audit_report_path") and res["audit_report_path"].kind == JString: res["audit_report_path"].getStr() else: ""
+    appendJournalEvent(
+      event = "audit_ratified",
+      project = effProject,
+      taskId = tid,
+      seedId = manifest.getOrDefault("seed_id").getStr(""),
+      agent = author,
+      auditor = auditor,
+      summary = "Audit ratified for " & tid & " (round " & $ratRound & ") by " & auditor,
+      details = %*{
+        "audit_round": ratRound,
+        "evidence": effEvidence,
+        "last_rejected_commit": manifest.getOrDefault("last_rejected_commit").getStr(""),
+        "audit_token": auditToken,
+        "report_path": ratReportPath
+      },
+      metaAgents = [auditor, author]
+    )
     let notifyRes = notifyStrandEvent(manifest, "AUDIT_RATIFIED", res, noNotify)
     if notifyRes != nil:
       res["notification"] = notifyRes

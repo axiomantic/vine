@@ -3,7 +3,7 @@
 
 import std/[os, osproc, strutils, json, times]
 import gate, crypto
-import config, strand, notify, redis_client, process
+import config, strand, notify, redis_client, process, journal
 
 proc doBraidWeave*(
   branchParam: string = "",
@@ -463,6 +463,32 @@ proc doBraidWeave*(
   res["branch"] = %branch
   res["base_branch"] = %baseBranch
   res["canonical_repo"] = %canonicalRepo
+
+  let weaveAuthor = if manifest != nil:
+                      manifest.getOrDefault("author").getStr(
+                        manifest.getOrDefault("worker").getStr(
+                          manifest.getOrDefault("worker_name").getStr("")
+                        )
+                      )
+                    else: ""
+  let weaveAuditor = if manifest != nil: manifest.getOrDefault("auditor").getStr("") else: ""
+  let weaveSeedId = if manifest != nil: manifest.getOrDefault("seed_id").getStr("") else: ""
+  let effWeaveAgent = if weaveAuthor.len > 0: weaveAuthor else: byAgent
+  appendJournalEvent(
+    event = "strand_woven",
+    project = projectName,
+    taskId = tid,
+    seedId = weaveSeedId,
+    agent = effWeaveAgent,
+    auditor = weaveAuditor,
+    summary = "Wove " & branch & " into " & baseBranch & (if headSha.len > 0: " (" & headSha[0 .. min(6, headSha.len - 1)] & ")" else: ""),
+    details = %*{
+      "merge_commit": headSha,
+      "parent_branch": baseBranch,
+      "branch": branch
+    },
+    metaAgents = [byAgent, weaveAuthor, weaveAuditor]
+  )
 
   let notifyRes = notifyStrandEvent(manifest, "STRAND_WOVEN", res, noNotify)
   if notifyRes != nil:

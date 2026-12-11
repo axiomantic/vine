@@ -5,7 +5,7 @@
 import tripwire
 import tripwire/plugins/osproc as nfos
 import std/[os, osproc, strutils, json, tables, unittest]
-import strand, gate, weave, guide, config, crypto, process, redis_client
+import strand, gate, weave, guide, config, crypto, process, redis_client, journal
 import ./test_helpers
 
 var testRepoCounter = 0
@@ -614,4 +614,275 @@ suite "Vine Advanced Two-Key Gate & Timeout Rail Suite":
       check appMsg.payload["audit_latest_path"].getStr() == latestPath
       check appMsg.payload["audit_round"].getInt() == 2
       check appMsg.payload["gate_report_path"].getStr() == subRes2["gate_report_path"].getStr()
+
+  test "Shared Global Journal emits lifecycle audit trail and survives non-writable GARDEN_JOURNAL_PATH":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+
+      let prevJournalPath = getEnv("GARDEN_JOURNAL_PATH", "")
+      let prevPrefix = getEnv("VINE_REDIS_PREFIX", "")
+      let hadJournalEnv = existsEnv("GARDEN_JOURNAL_PATH")
+      let hadPrefixEnv = existsEnv("VINE_REDIS_PREFIX")
+      defer:
+        if hadJournalEnv: putEnv("GARDEN_JOURNAL_PATH", prevJournalPath)
+        else: delEnv("GARDEN_JOURNAL_PATH")
+        if hadPrefixEnv: putEnv("VINE_REDIS_PREFIX", prevPrefix)
+        else: delEnv("VINE_REDIS_PREFIX")
+
+      delEnv("GARDEN_JOURNAL_PATH")
+      check getJournalPath() == getHomeDir() / ".local" / "share" / "garden" / "journal.jsonl"
+
+      let realDefaultPath = getJournalPath()
+      let hadRealBefore = fileExists(realDefaultPath)
+      let realSizeBefore = if hadRealBefore: getFileSize(realDefaultPath) else: 0
+      appendJournalEvent(event = "inprocess_guard_probe", project = "vine", taskId = "guard")
+      if hadRealBefore:
+        check getFileSize(realDefaultPath) == realSizeBefore
+      else:
+        check not fileExists(realDefaultPath)
+
+      let journalFile = getTempDir() / ("vine_journal_test_" & $getCurrentProcessId() & ".jsonl")
+      removeFile(journalFile)
+      putEnv("GARDEN_JOURNAL_PATH", journalFile)
+      defer:
+        removeFile(journalFile)
+      check getJournalPath() == journalFile
+
+      let testPfx = "test_journal_" & $getCurrentProcessId() & ":"
+      let redisUp = isRedisAvailable()
+      if redisUp:
+        putEnv("VINE_REDIS_PREFIX", testPfx)
+        discard executeRawRedis([
+          "HSET", testPfx & "agent:vine-worker-journal",
+          "harness", "antigravity",
+          "agy_conversation_id", "conv-journal-e2e-1"
+        ])
+      defer:
+        if redisUp:
+          let keysRes = executeRawRedis(["KEYS", testPfx & "*"])
+          if keysRes != nil and keysRes.kind == JArray:
+            for k in keysRes:
+              if k.kind == JString and k.getStr().len > 0:
+                discard executeRawRedis(["DEL", k.getStr()])
+
+      let repo = createTestGitRepo("vine_journal_e2e")
+      defer:
+        try: setCurrentDir(initialWorkingDir)
+        except CatchableError: discard
+        removeDir(repo)
+
+      when defined(windows):
+        writeFile(repo / "vine.toml", "[verification]\ntest_command = \"cmd /c echo JOURNAL_TEST_OK && exit /b 0\"\n")
+      else:
+        writeFile(repo / "vine.toml", "[verification]\ntest_command = \"sh -c 'echo JOURNAL_TEST_OK && exit 0'\"\n")
+      createDir(repo / "src")
+      writeFile(repo / "src" / "main.nim", "echo \"main\"\n")
+      gitRun(repo, "add vine.toml src/main.nim")
+      gitRun(repo, "commit -q -m \"Initial app code\"")
+
+      let taskId = "task-journal-e2e-" & $getCurrentProcessId()
+      let (sRes, sCode) = doStrandNew(
+        taskId = taskId,
+        repoDirParam = repo,
+        branchParam = "strand/" & taskId,
+        forceWorktree = true,
+        workerParam = "vine-worker-journal",
+        seedIdParam = "seed-journal-1"
+      )
+      check sCode == 0
+      let strandPath = sRes["strand_path"].getStr()
+      let projName = resolveProjectName(strandPath)
+      let reportDir = getVineReportDir(projName, taskId)
+      defer:
+        discard pruneStrandRedis(taskId)
+        cleanupStrand(repo, strandPath)
+        removeDir(reportDir.parentDir())
+
+      writeFile(strandPath / "src" / "jfeature.nim", "proc jfeat*(): string = \"live\"\n")
+      writeFile(strandPath / "src" / "main.nim", "import jfeature\necho jfeat()\n")
+      createDir(strandPath / "tests")
+      writeFile(strandPath / "tests" / "test_jfeature.nim", "import ../src/jfeature\n")
+      gitRun(strandPath, "add src/jfeature.nim src/main.nim tests/test_jfeature.nim")
+      gitRun(strandPath, "commit -q -m \"feat: add jfeature\"")
+
+      # 1. Failing gate -> gate_failed
+      let failCmd = when defined(windows): "cmd /c echo JOURNAL_GATE_FAIL && exit /b 1"
+                    else: "sh -c 'echo JOURNAL_GATE_FAIL && exit 1'"
+      let (gFailRes, gFailCode) = doBraidGate(
+        branchParam = "strand/" & taskId,
+        baseRefParam = "main",
+        strandDirParam = strandPath,
+        testCmdParam = failCmd,
+        allowNoChangelog = true,
+        authorParam = "vine-worker-journal"
+      )
+      check gFailCode == 2
+      check gFailRes["status"].getStr() == "semantic_failure"
+
+      # 2. Passing submit -> strand_submitted
+      let (subRes1, subCode1) = doStrandSubmit(
+        strandDirParam = strandPath,
+        authorParam = "vine-worker-journal",
+        allowNoChangelog = true,
+        noNotify = true
+      )
+      check subCode1 == 0
+
+      # 3. Reject -> audit_rejected
+      let rejReason = "Missing boundary check in src/jfeature.nim"
+      let (rejRes, rejCode) = doStrandAudit(
+        action = "reject",
+        strandDirParam = strandPath,
+        auditorParam = "vine-auditor-journal",
+        reasonParam = rejReason,
+        noNotify = true
+      )
+      check rejCode == 0
+
+      # 4. Rework, resubmit -> strand_submitted, inspect, ratify -> audit_ratified
+      writeFile(strandPath / "src" / "jfeature.nim", "proc jfeat*(): string = \"live-v2\"\n")
+      gitRun(strandPath, "add src/jfeature.nim")
+      gitRun(strandPath, "commit -q -m \"fix: refine jfeature\"")
+
+      let (subRes2, subCode2) = doStrandSubmit(
+        strandDirParam = strandPath,
+        authorParam = "vine-worker-journal",
+        allowNoChangelog = true,
+        noNotify = true
+      )
+      check subCode2 == 0
+
+      let (_, inspCode) = doStrandAuditInspect(strandDirParam = strandPath, taskIdParam = taskId)
+      check inspCode == 0
+
+      let ratEvidence = "Verified src/jfeature.nim:jfeat and tests/test_jfeature.nim against Key 3."
+      let (appRes, appCode) = doStrandAudit(
+        action = "approve",
+        strandDirParam = strandPath,
+        auditorParam = "vine-auditor-journal",
+        evidenceParam = ratEvidence,
+        noNotify = true
+      )
+      check appCode == 0
+
+      # 5. Weave -> strand_woven
+      let (wRes, wCode) = doBraidWeave(
+        strandDirParam = strandPath,
+        allowNoChangelog = true,
+        noNotify = true
+      )
+      check wCode == 0
+      check wRes["status"].getStr() == "woven"
+
+      # Verify JSONL schema and lifecycle event sequence
+      check fileExists(journalFile)
+      let lines = readFile(journalFile).strip().splitLines()
+      check lines.len == 7
+
+      var events: seq[string] = @[]
+      var entries: seq[JsonNode] = @[]
+      for ln in lines:
+        let node = parseJson(ln)
+        check node.kind == JObject
+        for reqKey in ["ts", "epoch", "event", "source", "project", "task_id", "seed_id",
+                       "agent", "auditor", "harness", "conversation_id", "transcript_path",
+                       "summary", "details"]:
+          check node.hasKey(reqKey)
+        check node["source"].getStr() == "vine"
+        check node["task_id"].getStr() == taskId
+        check node["seed_id"].getStr() == "seed-journal-1"
+        check node["project"].getStr() == projName
+        check node["ts"].getStr().endsWith("Z")
+        check node["epoch"].getBiggestInt() > 0
+        check node["details"].kind == JObject
+        events.add(node["event"].getStr())
+        entries.add(node)
+
+      check events == @[
+        "strand_created",
+        "gate_failed",
+        "strand_submitted",
+        "audit_rejected",
+        "strand_submitted",
+        "audit_ratified",
+        "strand_woven"
+      ]
+
+      check entries[0]["agent"].getStr() == "vine-worker-journal"
+      check entries[0]["details"]["branch"].getStr() == "strand/" & taskId
+      check entries[0]["details"]["parent_branch"].getStr() == "main"
+      check entries[0]["details"]["tool"].getStr() == "git-worktree"
+      check entries[0]["details"]["strand_path"].getStr().len > 0
+
+      check entries[1]["agent"].getStr() == "vine-worker-journal"
+      check entries[1]["details"]["gate_token"].getStr() == ""
+      check entries[1]["details"]["report_path"].getStr() == gFailRes["gate_report_path"].getStr()
+      check entries[1]["details"]["duration_ms"].getFloat() >= 0.0
+
+      check entries[2]["agent"].getStr() == "vine-worker-journal"
+      check entries[2]["details"]["gate_token"].getStr() == subRes1["gate_token"].getStr()
+      check entries[2]["details"]["merge_tree_sha"].getStr() == subRes1["merge_tree_sha"].getStr()
+      check entries[2]["details"]["report_path"].getStr() == subRes1["gate_report_path"].getStr()
+
+      check entries[3]["agent"].getStr() == "vine-worker-journal"
+      check entries[3]["auditor"].getStr() == "vine-auditor-journal"
+      check entries[3]["details"]["audit_round"].getInt() == 1
+      check entries[3]["details"]["reason"].getStr() == rejReason
+      check entries[3]["details"]["last_rejected_commit"].getStr() == rejRes["last_rejected_commit"].getStr()
+      check entries[3]["details"]["report_path"].getStr() == rejRes["audit_report_path"].getStr()
+
+      check entries[4]["details"]["gate_token"].getStr() == subRes2["gate_token"].getStr()
+
+      check entries[5]["agent"].getStr() == "vine-worker-journal"
+      check entries[5]["auditor"].getStr() == "vine-auditor-journal"
+      check entries[5]["details"]["audit_round"].getInt() == 2
+      check entries[5]["details"]["evidence"].getStr() == ratEvidence
+      check entries[5]["details"]["audit_token"].getStr() == appRes["audit_token"].getStr()
+      check entries[5]["details"]["report_path"].getStr() == appRes["audit_report_path"].getStr()
+
+      check entries[6]["agent"].getStr() == "vine-worker-journal"
+      check entries[6]["auditor"].getStr() == "vine-auditor-journal"
+      check entries[6]["details"]["branch"].getStr() == "strand/" & taskId
+      check entries[6]["details"]["parent_branch"].getStr() == "main"
+      check entries[6]["details"]["merge_commit"].getStr().len > 0
+
+      if redisUp:
+        check entries[0]["harness"].getStr() == "antigravity"
+        check entries[0]["conversation_id"].getStr() == "conv-journal-e2e-1"
+        check entries[2]["harness"].getStr() == "antigravity"
+        check entries[2]["conversation_id"].getStr() == "conv-journal-e2e-1"
+        let streamLen = executeRawRedis(["XLEN", testPfx & "journal"])
+        check streamLen != nil
+        check streamLen.kind == JInt
+        check streamLen.getInt() == 7
+
+      # Negative control: non-writable invalid GARDEN_JOURNAL_PATH never crashes gate or strand creation
+      let blockerFile = getTempDir() / ("vine_journal_blocker_" & $getCurrentProcessId())
+      writeFile(blockerFile, "blocker\n")
+      defer:
+        removeFile(blockerFile)
+      putEnv("GARDEN_JOURNAL_PATH", blockerFile / "nested" / "journal.jsonl")
+      let badTaskId = "task-journal-badpath-" & $getCurrentProcessId()
+      let (badSRes, badSCode) = doStrandNew(
+        taskId = badTaskId,
+        repoDirParam = repo,
+        branchParam = "strand/" & badTaskId,
+        forceWorktree = true,
+        workerParam = "vine-worker-journal"
+      )
+      check badSCode == 0
+      let badStrandPath = badSRes["strand_path"].getStr()
+      defer:
+        discard pruneStrandRedis(badTaskId)
+        cleanupStrand(repo, badStrandPath)
+      let (badGRes, badGCode) = doBraidGate(
+        branchParam = "strand/" & badTaskId,
+        baseRefParam = "main",
+        strandDirParam = badStrandPath,
+        testCmdParam = failCmd,
+        allowNoChangelog = true
+      )
+      check badGCode == 2
+      check badGRes["status"].getStr() == "semantic_failure"
+
 
