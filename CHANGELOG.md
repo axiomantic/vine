@@ -7,12 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.33] - 2026-12-12
+
 ### Added
 - **Go `-trimpath` Build Cache Normalization (`src/config.nim`, `src/cache.nim`, `src/strand.nim`, `docs/cache_normalization.md`, `tests/test_gate_advanced.nim`, `tests/test_vine_comprehensive.nim`)**: Added `[cache] go_trimpath` (default `true`) and `VINE_CACHE_GO_TRIMPATH` environment override in `src/config.nim`, runtime `GOFLAGS` `-trimpath` injection in `buildBuildCacheEnv` (`src/cache.nim`) when `go.mod` or `go.work` is present (preserving existing `GOFLAGS` and explicit `-trimpath=...` overrides), and matching `.envrc` generation in `src/strand.nim`.
 - **Runtime `ccache` PATH Shims, Prefix-Map Normalization & `[cache]` Config (`src/cache.nim`, `src/config.nim`, `src/gate.nim`, `src/weave.nim`, `tests/test_gate_advanced.nim`)**: Added `getCcacheShimDir*`, `ensureCcacheShims*`, and `buildBuildCacheEnv*` to atomically provision POSIX compiler shims (`cc`, `c++`, `clang`, `clang++`, `gcc`, `g++`) guarded against `PATH` recursion (`VINE_CCACHE_WRAPPED=1`) and link/`--version`/`-E` `-Werror` failures (injecting `ccache` and `-fdebug-prefix-map` / `-ffile-prefix-map` only when `-c` is present, for both `VINE_SRC_ROOT` and `VINE_SRC_REALROOT`), added `[cache]` TOML settings and `VINE_CACHE_*` environment overrides, added `sccache` + `CARGO_ENCODED_RUSTFLAGS` `--remap-path-prefix` support, and injected cache env overrides across `doBraidGate` and `vine weave` `evalDir` epic evaluations.
 
 ### Fixed
 - **Strand `.envrc` `CCACHE_BASEDIR`, Shim `PATH`, `sccache` Fallback & Shared `NIMCACHE` Removal (`src/strand.nim`, `docs/cache_normalization.md`, `tests/test_vine_comprehensive.nim`)**: Fixed `.envrc` generation to export `CCACHE_BASEDIR="$PROJECT_ROOT"` instead of its parent directory, wired ccache shim `PATH` + `VINE_PREFIX_MAP_FLAG` and `RUSTC_WRAPPER`/`sccache` (with `CARGO_TARGET_DIR` fallback when `sccache` is absent), and removed the unsafe shared `NIMCACHE` export.
+
+### Changed
+- **Version Bump (`package.json`, `src/vine.nim`, `vine.nimble`)**: Bumped version to 0.2.33.
+
+### Documentation
+- **`[cache]`, `VINE_CACHE_*` and Timeout Reference (`SKILL.md`, `skills/vine/SKILL.md`, `skills/vine/references/cli_and_sop.md`, `docs/configuration.md`)**: Documented the `[cache]` keys (`enabled`, `ccache`, `prefix_map`, `sccache`, `go_trimpath`), the `VINE_CACHE_*` variables including `VINE_CACHE_SHIM_DIR`, `VINE_GATE_TIMEOUT`, `VINE_TEST_TIMEOUT`, `[verification] timeout`, and `--timeout/-t` on `vine weave`; added the `[cache]` block and `timeout` to the `vine.toml` example.
+- **README Build Cache Description (`README.md`)**: Replaced the removed shared `nimcache` wording with the current behavior: ccache PATH shims with prefix-map, sccache/Cargo path remap, Go `-trimpath`, `uv` clone mode, and per-strand `nimcache`.
 
 ## [0.2.32] - 2026-12-11
 

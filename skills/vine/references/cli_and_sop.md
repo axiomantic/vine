@@ -146,6 +146,8 @@ vine weave epic/<slug> --base main
 
 See [`docs/configuration.md`](docs/configuration.md) for full details on:
 - **Environment Variables**: `VINE_WORKSPACES_DIR` (base strand directory), `VINE_PROJECTS_DIR`, `VINE_CONFIG`, `VINE_PRIMARY_BRANCH`, `VINE_TEST_COMMAND`, `VINE_BUILD_COMMAND`, and `VINE_VENV_POLICY`.
+- **Timeouts**: Key 2 test timeout defaults to 180 seconds. Set it with `--timeout/-t <sec>` on `vine gate`, `vine submit`, and `vine weave` (standard and epic-to-trunk weaves), `VINE_GATE_TIMEOUT` (checked first), `VINE_TEST_TIMEOUT` (fallback), or `timeout` under `[verification]` in `vine.toml`. Environment variables override `vine.toml`.
+- **`[cache]` in `vine.toml`**: `enabled` (default `true`), `ccache` (`auto`|`off`, default `auto`), `prefix_map` (`debug`|`file`|`off`, default `debug`), `sccache` (`auto`|`off`, default `auto`), `go_trimpath` (default `true`). Environment overrides: `VINE_CACHE_ENABLED`, `VINE_CACHE_DISABLE`, `VINE_CACHE_CCACHE`, `VINE_CACHE_PREFIX_MAP`, `VINE_CACHE_SCCACHE`, `VINE_CACHE_GO_TRIMPATH`, and `VINE_CACHE_SHIM_DIR` (shim directory, default `$XDG_CACHE_HOME/vine/ccache-shims` or `~/.cache/vine/ccache-shims`). See [`docs/cache_normalization.md`](docs/cache_normalization.md).
 - **`vine.toml`**: Customizing `primary_branch`, `venv_policy` (`prompt`, `auto_yes`, `auto_no`), `vendor_dirs`, semantic `test_command`, `[contracts]` (`build_command`, `contract_primitives`, `sealed_paths`), and `[ownership]` (`<strand-or-role> = ["path/pattern/*", ...]`).
 - **Contract & Epic Gate Exit Codes**:
   - `8` (`ExitGateContractTampered`): Child strand edited/renamed/deleted a sealed file.

@@ -8,7 +8,7 @@ Vine provides zero-drag workspace virtualization, polyglot build-cache normaliza
 
 - **Strands**: Instantaneous Rift copy-on-write workspace clones (`vine new <task_id>`). Uses `rift` for zero-cost snapshot cloning (in ~9s with 0 extra disk blocks) and `git worktree` for monolithic fallback (in ~280ms).
 - **Universal CoW Vendoring**: Clones dependency caches (`deps`, `node_modules`, `vendor`) in <80ms without physical disk duplication.
-- **Polyglot Build Cache Layer**: Auto-activates non-destructive `.envrc` normalizing `ccache`, `sccache`, `uv` clone mode, and `nimcache`.
+- **Polyglot Build Cache Layer**: Auto-activates non-destructive `.envrc` normalizing `ccache` (PATH shims with prefix-map), `sccache`/Cargo path remap, Go `-trimpath`, `uv` clone mode, and a per-strand `nimcache`. See [Build Cache Normalization](docs/cache_normalization.md).
 - **The Three-Key Gate**: Ensures zero "Green Mirage" by requiring Key 1 (in-memory mechanical `git merge-tree` exit 0), Key 2 (live compiler & test suite exit 0), and Key 3 (independent adversarial audit ratification via `vine audit`).
 - **Weaving**: Fast-forwards verified strands back into the canonical trunk (`vine weave`).
 
@@ -21,7 +21,7 @@ Vine provides comprehensive workspace, gate, and build cache specifications:
 ### Core Protocols & Architecture
 * **[Strand Lifecycle Specification](docs/strand_lifecycle.md)**: Zero-cost Rift Copy-on-Write strands, directory isolation, Redis runtime manifests, and collision detection.
 * **[Three-Key Gate Specification](docs/two_key_gate.md)**: Zero "Green Mirage" philosophy, Key 1 mechanical merge-tree + Key 2 live test discovery cascade + Key 3 independent adversarial code audit ratification and cryptographic gate tokens.
-* **[Polyglot Build Cache Normalization](docs/cache_normalization.md)**: Non-destructive `.envrc` chaining, Ccache, Cargo target, uv clone links, and Nimcache unification.
+* **[Polyglot Build Cache Normalization](docs/cache_normalization.md)**: Non-destructive `.envrc` chaining, ccache shims and prefix-map, sccache/Cargo remap, Go `-trimpath`, uv clone links, and per-strand nimcache.
 * **[CLI Reference Manual](docs/cli_reference.md)**: Complete catalog of all Vine commands (`new`, `status`, `collisions`, `gate`, `submit`, `audit`, `weave`, `list`, `sync`, `prune`).
 * **[Configuration Architecture](docs/configuration.md)**: Layered configuration hierarchy, workspace paths, and gate options.
 * **[Agent Constitution & Invariants (AGENTS.md)](AGENTS.md)**: Workspace isolation rules, sovereign worker allocation, and Three-Key discipline.

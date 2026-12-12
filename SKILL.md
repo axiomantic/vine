@@ -151,6 +151,7 @@ Rhizo, Garden, and Vine coordinate all multi-agent work through the **Work Item 
 ### Key Configuration & Gate Exit Codes
 
 - **Configuration**: `VINE_WORKSPACES_DIR`, `VINE_PROJECTS_DIR`, `VINE_PRIMARY_BRANCH`, `VINE_TEST_COMMAND`, `VINE_BUILD_COMMAND`, `VINE_VENV_POLICY`, and `vine.toml` (`[contracts]`, `[ownership]`, `[verification]`).
+- **Cache & Timeouts**: `[cache]` in `vine.toml` and `VINE_CACHE_*` variables control ccache shims, prefix-map, sccache and Go `-trimpath` (see `docs/cache_normalization.md`). Test timeout (default 180s) comes from `--timeout/-t` on `vine gate`, `vine submit` and `vine weave`, `VINE_GATE_TIMEOUT`, `VINE_TEST_TIMEOUT`, or `[verification] timeout`.
 - **Exit `5` (`GATE_CHANGELOG_VIOLATION`)**: Missing `## [Unreleased]` changelog update (bypass only via `--allow-no-changelog`).
 - **Exit `6` (`ExitGateAuditViolation`)**: Self-audit attempt or invalid/missing auditor ratification.
 - **Exit `8` (`ExitGateContractTampered`)**: Child strand edited, renamed, or deleted a sealed file (`--seal` / `[contracts].sealed_paths`).

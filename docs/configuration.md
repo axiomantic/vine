@@ -18,6 +18,14 @@ All Vine-controlled environment variables use the canonical `VINE_` prefix.
 | `VINE_PRIMARY_BRANCH` | — | String | `main` | Default target branch for gate verification and fast-forward trunk merges. Overrides `vine.toml`. |
 | `VINE_TEST_COMMAND` | — | String | *Auto-detected* | Semantic test/compiler command executed during Key 2 gate checks. Overrides `vine.toml` and CLI flags. |
 | `VINE_VENV_POLICY` | — | Enum | `prompt` | Policy for isolated Python virtual environments inside strands (`prompt`, `auto_yes`, `auto_no`). |
+| `VINE_GATE_TIMEOUT` | `VINE_TEST_TIMEOUT` | Float (seconds) | `180` | Key 2 test timeout. `VINE_GATE_TIMEOUT` is read first, then `VINE_TEST_TIMEOUT`. Overrides `[verification] timeout`; `--timeout/-t` on `vine gate`, `vine submit`, and `vine weave` takes precedence per invocation. |
+| `VINE_CACHE_ENABLED` | — | Boolean | `true` | Master switch for runtime build-cache env injection. Accepts `0`/`false`/`no` and `1`/`true`/`yes`. Overrides `[cache] enabled`. |
+| `VINE_CACHE_DISABLE` | — | Boolean | unset | When `1`, `true`, or `yes`, disables the build cache. Applied after `VINE_CACHE_ENABLED`. |
+| `VINE_CACHE_CCACHE` | — | Enum | `auto` | `auto` or `off`. Controls the `ccache` PATH shims. Overrides `[cache] ccache`. |
+| `VINE_CACHE_PREFIX_MAP` | — | Enum | `debug` | `debug`, `file`, or `off`. Selects `-fdebug-prefix-map` or `-ffile-prefix-map` for the shims. Overrides `[cache] prefix_map`. |
+| `VINE_CACHE_SCCACHE` | — | Enum | `auto` | `auto` or `off`. Controls `sccache` and the Cargo `--remap-path-prefix` remap. Overrides `[cache] sccache`. |
+| `VINE_CACHE_GO_TRIMPATH` | — | Boolean | `true` | Adds `-trimpath` to `GOFLAGS` when `go.mod` or `go.work` exists. Accepts `0`/`false`/`no`/`off` and `1`/`true`/`yes`/`on`/`auto`. Overrides `[cache] go_trimpath`. |
+| `VINE_CACHE_SHIM_DIR` | — | Path | `$XDG_CACHE_HOME/vine/ccache-shims` (`~/.cache/vine/ccache-shims` if unset) | Directory holding the generated `cc`, `c++`, `clang`, `clang++`, `gcc`, `g++` shims. |
 
 ---
 
@@ -45,6 +53,20 @@ vendor_dirs = ["deps", "vendor", "node_modules", ".zig-cache", "nimbledeps"]
 # Semantic gate command: live test runner or compiler check
 # If omitted, Vine automatically detects ctest, cargo test, pytest, nimble test, or npm test.
 test_command = "pytest -v tests/"
+# Test timeout in seconds (default 180)
+timeout = 180
+
+[cache]
+# Master switch for runtime build-cache env injection
+enabled = true
+# ccache PATH shims: "auto" or "off"
+ccache = "auto"
+# Prefix-map flag: "debug" (-fdebug-prefix-map), "file" (-ffile-prefix-map), or "off"
+prefix_map = "debug"
+# sccache and Cargo path remap: "auto" or "off"
+sccache = "auto"
+# Add -trimpath to GOFLAGS when go.mod or go.work exists
+go_trimpath = true
 ```
 
 ### Scaffolding Configuration
