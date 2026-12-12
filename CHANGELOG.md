@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.32] - 2026-12-11
+
 ### Added
 - **Test Timeout Option on `vine weave` & `VINE_TEST_TIMEOUT` Fallback (`src/vine.nim`, `src/weave.nim`, `src/gate.nim`, `src/config.nim`, `tests/test_contracts_and_gates.nim`)**: Added `--timeout` / `-t <sec>` to `vine weave` (`doBraidWeave(..., timeoutSecParam)`) to override the 180s default test suite timeout on both epic-to-trunk integration weaves (reporting `timeout_sec` and `timeout after <N>s` in failure output) and standard weaves, and added `VINE_TEST_TIMEOUT` as an environment fallback behind `VINE_GATE_TIMEOUT`.
 
