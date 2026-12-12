@@ -898,18 +898,21 @@ suite "Vine Advanced Two-Key Gate & Timeout Rail Suite":
       let prevCcache = getEnv("VINE_CACHE_CCACHE", "")
       let prevPrefix = getEnv("VINE_CACHE_PREFIX_MAP", "")
       let prevSccache = getEnv("VINE_CACHE_SCCACHE", "")
+      let prevGoTrimpath = getEnv("VINE_CACHE_GO_TRIMPATH", "")
       defer:
         if prevDisable.len > 0: putEnv("VINE_CACHE_DISABLE", prevDisable) else: delEnv("VINE_CACHE_DISABLE")
         if prevEnabled.len > 0: putEnv("VINE_CACHE_ENABLED", prevEnabled) else: delEnv("VINE_CACHE_ENABLED")
         if prevCcache.len > 0: putEnv("VINE_CACHE_CCACHE", prevCcache) else: delEnv("VINE_CACHE_CCACHE")
         if prevPrefix.len > 0: putEnv("VINE_CACHE_PREFIX_MAP", prevPrefix) else: delEnv("VINE_CACHE_PREFIX_MAP")
         if prevSccache.len > 0: putEnv("VINE_CACHE_SCCACHE", prevSccache) else: delEnv("VINE_CACHE_SCCACHE")
+        if prevGoTrimpath.len > 0: putEnv("VINE_CACHE_GO_TRIMPATH", prevGoTrimpath) else: delEnv("VINE_CACHE_GO_TRIMPATH")
 
       delEnv("VINE_CACHE_DISABLE")
       delEnv("VINE_CACHE_ENABLED")
       delEnv("VINE_CACHE_CCACHE")
       delEnv("VINE_CACHE_PREFIX_MAP")
       delEnv("VINE_CACHE_SCCACHE")
+      delEnv("VINE_CACHE_GO_TRIMPATH")
 
       writeFile(tmpDir / "vine.toml", """
 [cache]
@@ -918,24 +921,53 @@ ccache = "off"
 prefix-map = "file"
 sccache = "off"
 """)
+      let cfgDefault = loadVineConfig(startDir = tmpDir)
+      check cfgDefault.cacheGoTrimpath == true
+
+      writeFile(tmpDir / "vine.toml", """
+[cache]
+enabled = true
+ccache = "off"
+prefix-map = "file"
+sccache = "off"
+go-trimpath = false
+""")
       let cfgToml = loadVineConfig(startDir = tmpDir)
       check cfgToml.cacheEnabled == true
       check cfgToml.cacheCcache == "off"
       check cfgToml.cachePrefixMap == "file"
       check cfgToml.cacheSccache == "off"
+      check cfgToml.cacheGoTrimpath == false
+
+      writeFile(tmpDir / "vine.toml", """
+[cache]
+enabled = true
+ccache = "off"
+prefix-map = "file"
+sccache = "off"
+go_trimpath = false
+""")
+      check loadVineConfig(startDir = tmpDir).cacheGoTrimpath == false
 
       putEnv("VINE_CACHE_CCACHE", "auto")
       putEnv("VINE_CACHE_PREFIX_MAP", "off")
       putEnv("VINE_CACHE_SCCACHE", "auto")
+      putEnv("VINE_CACHE_GO_TRIMPATH", "true")
       putEnv("VINE_CACHE_ENABLED", "false")
       let cfgEnv = loadVineConfig(startDir = tmpDir)
       check cfgEnv.cacheEnabled == false
       check cfgEnv.cacheCcache == "auto"
       check cfgEnv.cachePrefixMap == "off"
       check cfgEnv.cacheSccache == "auto"
+      check cfgEnv.cacheGoTrimpath == true
       check buildBuildCacheEnv(tmpDir, cfgEnv).len == 0
 
       putEnv("VINE_CACHE_ENABLED", "true")
+      putEnv("VINE_CACHE_GO_TRIMPATH", "0")
+      let cfgGoOff = loadVineConfig(startDir = tmpDir)
+      check cfgGoOff.cacheEnabled == true
+      check cfgGoOff.cacheGoTrimpath == false
+
       putEnv("VINE_CACHE_DISABLE", "1")
       let cfgDisable = loadVineConfig(startDir = tmpDir)
       check cfgDisable.cacheEnabled == false
@@ -1016,6 +1048,107 @@ sccache = "off"
           if lCode != 0: echo lOut
           let (_, vCode, _, _) = execCmdExWithTimeout("cc --version", workingDir = dirB, envOverrides = envB)
           check vCode == 0
+
+  test "Go -trimpath GOFLAGS injection and cross-directory GOCACHE hit":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+      let baseTmp = getTempDir() / ("vine_go_trimpath_" & $getCurrentProcessId())
+      removeDir(baseTmp)
+      let emptyDir = baseTmp / "empty_dir"
+      let modDir = baseTmp / "mod_dir"
+      let workDir = baseTmp / "work_dir"
+      let goCacheDir = baseTmp / "gocache"
+      let dirA = baseTmp / "strand_alpha"
+      let dirB = baseTmp / "strand_beta"
+      createDir(emptyDir)
+      createDir(modDir)
+      createDir(workDir)
+      createDir(goCacheDir)
+      createDir(dirA)
+      createDir(dirB)
+      defer: removeDir(baseTmp)
+
+      let prevGoFlags = getEnv("GOFLAGS", "")
+      let prevGoCache = getEnv("GOCACHE", "")
+      let prevGoTrimpath = getEnv("VINE_CACHE_GO_TRIMPATH", "")
+      let prevDisable = getEnv("VINE_CACHE_DISABLE", "")
+      let prevEnabled = getEnv("VINE_CACHE_ENABLED", "")
+      defer:
+        if prevGoFlags.len > 0: putEnv("GOFLAGS", prevGoFlags) else: delEnv("GOFLAGS")
+        if prevGoCache.len > 0: putEnv("GOCACHE", prevGoCache) else: delEnv("GOCACHE")
+        if prevGoTrimpath.len > 0: putEnv("VINE_CACHE_GO_TRIMPATH", prevGoTrimpath) else: delEnv("VINE_CACHE_GO_TRIMPATH")
+        if prevDisable.len > 0: putEnv("VINE_CACHE_DISABLE", prevDisable) else: delEnv("VINE_CACHE_DISABLE")
+        if prevEnabled.len > 0: putEnv("VINE_CACHE_ENABLED", prevEnabled) else: delEnv("VINE_CACHE_ENABLED")
+
+      delEnv("GOFLAGS")
+      delEnv("VINE_CACHE_GO_TRIMPATH")
+      delEnv("VINE_CACHE_DISABLE")
+      delEnv("VINE_CACHE_ENABLED")
+
+      proc toEnvTable(pairs: seq[(string, string)]): Table[string, string] =
+        result = initTable[string, string]()
+        for (k, v) in pairs:
+          result[k] = v
+
+      let cfg = loadVineConfig(startDir = emptyDir)
+      check not toEnvTable(buildBuildCacheEnv(emptyDir, cfg)).hasKey("GOFLAGS")
+
+      writeFile(modDir / "go.mod", "module example.com/vinecache\n\ngo 1.21\n")
+      let modEnvDefault = toEnvTable(buildBuildCacheEnv(modDir, cfg))
+      check modEnvDefault.getOrDefault("GOFLAGS", "") == "-trimpath"
+
+      putEnv("GOFLAGS", "-mod=readonly")
+      let modEnvAppend = toEnvTable(buildBuildCacheEnv(modDir, cfg))
+      check modEnvAppend.getOrDefault("GOFLAGS", "") == "-mod=readonly -trimpath"
+
+      putEnv("GOFLAGS", "-trimpath -mod=readonly")
+      let modEnvExisting = toEnvTable(buildBuildCacheEnv(modDir, cfg))
+      check modEnvExisting.getOrDefault("GOFLAGS", "") == "-trimpath -mod=readonly"
+
+      putEnv("GOFLAGS", "-trimpath=false")
+      let modEnvExplicitOverride = toEnvTable(buildBuildCacheEnv(modDir, cfg))
+      check modEnvExplicitOverride.getOrDefault("GOFLAGS", "") == "-trimpath=false"
+
+      delEnv("GOFLAGS")
+      var cfgGoOff = cfg
+      cfgGoOff.cacheGoTrimpath = false
+      check not toEnvTable(buildBuildCacheEnv(modDir, cfgGoOff)).hasKey("GOFLAGS")
+
+      var cfgCacheOff = cfg
+      cfgCacheOff.cacheEnabled = false
+      check not toEnvTable(buildBuildCacheEnv(modDir, cfgCacheOff)).hasKey("GOFLAGS")
+
+      writeFile(workDir / "go.work", "go 1.21\n")
+      let workEnv = toEnvTable(buildBuildCacheEnv(workDir, cfg))
+      check workEnv.getOrDefault("GOFLAGS", "") == "-trimpath"
+
+      if findExe("go").len > 0:
+        putEnv("GOCACHE", goCacheDir)
+        let goMod = "module example.com/vinetrimpath\n\ngo 1.21\n"
+        let mainGo = "package main\nfunc main() { println(\"ok\") }\n"
+        for d in [dirA, dirB]:
+          writeFile(d / "go.mod", goMod)
+          writeFile(d / "main.go", mainGo)
+
+        proc hasMainCompile(output: string): bool =
+          for line in output.splitLines():
+            if line.contains("compile") and line.contains(" -p main "):
+              return true
+          return false
+
+        let cfgA = loadVineConfig(startDir = dirA)
+        let envA = buildBuildCacheEnv(dirA, cfgA)
+        let (gOutA, gCodeA, _, _) = execCmdExWithTimeout("go build -x -o app .", workingDir = dirA, envOverrides = envA)
+        check gCodeA == 0
+        if gCodeA != 0: echo gOutA
+        check hasMainCompile(gOutA)
+
+        let cfgB = loadVineConfig(startDir = dirB)
+        let envB = buildBuildCacheEnv(dirB, cfgB)
+        let (gOutB, gCodeB, _, _) = execCmdExWithTimeout("go build -x -o app .", workingDir = dirB, envOverrides = envB)
+        check gCodeB == 0
+        if gCodeB != 0: echo gOutB
+        check not hasMainCompile(gOutB)
 
   test "Gate and epic weave inject build cache env into test subprocesses":
     sandbox:

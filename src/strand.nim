@@ -318,6 +318,13 @@ proc doStrandNew*(
         envrcLines.add("fi")
       else:
         envrcLines.add("[ -f \"$PROJECT_ROOT/Cargo.toml\" ] && export CARGO_TARGET_DIR=\"$CACHE_ROOT/cargo-target\"")
+      if cfg.cacheGoTrimpath:
+        envrcLines.add("if [ -f \"$PROJECT_ROOT/go.mod\" ] || [ -f \"$PROJECT_ROOT/go.work\" ]; then")
+        envrcLines.add("    case \" ${GOFLAGS:-} \" in")
+        envrcLines.add("        *\" -trimpath \"*|*\" -trimpath=\"*) ;;")
+        envrcLines.add("        *) export GOFLAGS=\"${GOFLAGS:+$GOFLAGS }-trimpath\" ;;")
+        envrcLines.add("    esac")
+        envrcLines.add("fi")
       envrcLines.add("export UV_LINK_MODE=\"clone\"")
     writeFile(envrcPath, envrcLines.join("\n") & "\n")
 

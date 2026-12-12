@@ -28,6 +28,7 @@ enabled = true
 ccache = "auto"      # "auto" | "off"
 prefix_map = "debug" # "debug" (-fdebug-prefix-map) | "file" (-ffile-prefix-map) | "off"
 sccache = "auto"     # "auto" | "off"
+go_trimpath = true   # true | false
 ```
 
 Environment variable overrides (highest precedence):
@@ -35,6 +36,7 @@ Environment variable overrides (highest precedence):
 - `VINE_CACHE_CCACHE=auto|off`
 - `VINE_CACHE_PREFIX_MAP=debug|file|off`
 - `VINE_CACHE_SCCACHE=auto|off`
+- `VINE_CACHE_GO_TRIMPATH=true|false`
 - `VINE_CACHE_SHIM_DIR=/path/to/shims` — overrides the default shim directory (`${XDG_CACHE_HOME:-$HOME/.cache}/vine/ccache-shims`).
 
 ---
@@ -64,11 +66,17 @@ When `Cargo.toml` exists in `workingDir`:
 ### D. Nim (Per-Strand `nimcache` Isolation)
 - Vine intentionally does **not** emit a shared global `NIMCACHE` in `.envrc` or runtime env overrides; each strand uses its own isolated `nimcache` while benefitting from `ccache` + prefix-map normalization on Nim's generated C/C++ compilation steps.
 
+### E. Go (`GOCACHE` & `-trimpath`)
+- Go's `GOCACHE` and `GOMODCACHE` are already global and concurrency-safe across parallel builds.
+- When `go.mod` or `go.work` is present in `workingDir` and `cache.go_trimpath` is enabled (the default), Vine injects `-trimpath` into `GOFLAGS` so Go normalizes source paths in action IDs and debug metadata across distinct strand directories.
+- Existing `GOFLAGS` tokens are preserved (`GOFLAGS="-mod=readonly"` becomes `GOFLAGS="-mod=readonly -trimpath"`), and explicit `-trimpath` or `-trimpath=...` overrides (such as `-trimpath=false`) are left untouched.
+- Repositories whose Go tests depend on absolute paths from `runtime.Caller(0)` for fixture lookups can opt out via `[cache] go_trimpath = false` in `vine.toml` or `VINE_CACHE_GO_TRIMPATH=0`.
+
 ---
 
 ## 4. Non-Destructive `.envrc` & Direnv Integration
 
-When `vine new` provisions an untracked strand, it synthesizes `$STRAND_DIR/.envrc` (and adds `.envrc` to strand-local `info/exclude`) matching the same `CCACHE_BASEDIR="$PROJECT_ROOT"`, ccache shim `PATH` wiring, `RUSTC_WRAPPER` / `CARGO_TARGET_DIR` fallback, and `UV_LINK_MODE="clone"` rules, then authorizes it when `direnv` is installed:
+When `vine new` provisions an untracked strand, it synthesizes `$STRAND_DIR/.envrc` (and adds `.envrc` to strand-local `info/exclude`) matching the same `CCACHE_BASEDIR="$PROJECT_ROOT"`, ccache shim `PATH` wiring, `RUSTC_WRAPPER` / `CARGO_TARGET_DIR` fallback, `GOFLAGS` `-trimpath` injection for Go workspaces/modules, and `UV_LINK_MODE="clone"` rules, then authorizes it when `direnv` is installed:
 ```bash
 direnv allow "$STRAND_DIR" >/dev/null 2>&1 || true
 ```

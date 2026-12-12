@@ -353,6 +353,11 @@ test_command = "pytest tests/ -v"
       writeFile(repoDir / ".envrc", "export PARENT_FLAG=active\n")
       commitFile(repoDir, "README.md", "# Project\n", "Initial commit")
 
+      let prevGoTrimpath = getEnv("VINE_CACHE_GO_TRIMPATH", "")
+      defer:
+        if prevGoTrimpath.len > 0: putEnv("VINE_CACHE_GO_TRIMPATH", prevGoTrimpath) else: delEnv("VINE_CACHE_GO_TRIMPATH")
+      delEnv("VINE_CACHE_GO_TRIMPATH")
+
       let taskId = nextTaskId("task-envrc")
       let rNew = runVineInProcess(["new", taskId, "--repo", repoDir, "--branch", "strand/" & taskId, "--worktree"])
       check rNew.code == 0
@@ -373,12 +378,24 @@ test_command = "pytest tests/ -v"
       check content.contains("export PATH=\"$VINE_SHIM_DIR:$PATH\"")
       check content.contains("RUSTC_WRAPPER=")
       check content.contains("CARGO_TARGET_DIR=")
+      check content.contains("if [ -f \"$PROJECT_ROOT/go.mod\" ] || [ -f \"$PROJECT_ROOT/go.work\" ]; then")
+      check content.contains("export GOFLAGS=\"${GOFLAGS:+$GOFLAGS }-trimpath\"")
       check content.contains("UV_LINK_MODE=\"clone\"")
       check not content.contains("NIMCACHE=")
 
       check not gitRun(strandPath, "status --porcelain").outStr.contains(".envrc")
       doAssert gitRun(strandPath, "add -A").code == 0
       check not gitRun(strandPath, "status --porcelain").outStr.contains(".envrc")
+
+      putEnv("VINE_CACHE_GO_TRIMPATH", "0")
+      let taskIdGoOff = nextTaskId("task-envrc-go-off")
+      let rNewGoOff = runVineInProcess(["new", taskIdGoOff, "--repo", repoDir, "--branch", "strand/" & taskIdGoOff, "--worktree"])
+      check rNewGoOff.code == 0
+      let strandPathGoOff = parseJson(rNewGoOff.outStr)["strand_path"].getStr()
+      defer: cleanupStrand(repoDir, strandPathGoOff)
+      let contentGoOff = readFile(strandPathGoOff / ".envrc")
+      check not contentGoOff.contains("go.mod")
+      check not contentGoOff.contains("-trimpath")
 
   test "11: test_vine_strand_tracked_envrc_preservation":
     sandbox:

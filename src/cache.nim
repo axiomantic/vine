@@ -211,5 +211,17 @@ proc buildBuildCacheEnv*(workingDir: string, cfg: VineConfig): seq[(string, stri
                      else: existingFlags & "\x1f" & remapFlag
       result.add(("CARGO_ENCODED_RUSTFLAGS", newFlags))
 
+  if (fileExists(rawRoot / "go.mod") or fileExists(rawRoot / "go.work")) and cfg.cacheGoTrimpath:
+    let existingGoFlags = getEnv("GOFLAGS", "").strip()
+    var hasTrimpath = false
+    for tok in existingGoFlags.splitWhitespace():
+      if tok == "-trimpath" or tok.startsWith("-trimpath="):
+        hasTrimpath = true
+        break
+    let newGoFlags = if existingGoFlags.len == 0: "-trimpath"
+                     elif hasTrimpath: existingGoFlags
+                     else: existingGoFlags & " -trimpath"
+    result.add(("GOFLAGS", newGoFlags))
+
   if getEnv("UV_LINK_MODE", "").len == 0:
     result.add(("UV_LINK_MODE", "clone"))

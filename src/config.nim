@@ -28,6 +28,7 @@ type
     cacheCcache*: string
     cachePrefixMap*: string
     cacheSccache*: string
+    cacheGoTrimpath*: bool
 
   BraidConfig* = VineConfig
 
@@ -667,7 +668,8 @@ proc loadVineConfig*(configPath: string = "", startDir: string = ""): VineConfig
     cacheEnabled: true,
     cacheCcache: "auto",
     cachePrefixMap: "debug",
-    cacheSccache: "auto"
+    cacheSccache: "auto",
+    cacheGoTrimpath: true
   )
 
   let envConfig = getEnv("VINE_CONFIG", "")
@@ -725,6 +727,12 @@ proc loadVineConfig*(configPath: string = "", startDir: string = ""): VineConfig
             let norm = v.strip().toLowerAscii
             if norm in ["auto", "off"]:
               result.cacheSccache = norm
+          of "go_trimpath", "gotrimpath":
+            let norm = v.strip().toLowerAscii
+            if norm in ["true", "1", "yes", "on", "auto"]:
+              result.cacheGoTrimpath = true
+            elif norm in ["false", "0", "no", "off"]:
+              result.cacheGoTrimpath = false
           else:
             discard
         continue
@@ -802,6 +810,12 @@ proc loadVineConfig*(configPath: string = "", startDir: string = ""): VineConfig
   let envCacheSccache = getEnv("VINE_CACHE_SCCACHE", "").strip().toLowerAscii
   if envCacheSccache in ["auto", "off"]:
     result.cacheSccache = envCacheSccache
+
+  let envCacheGoTrimpath = getEnv("VINE_CACHE_GO_TRIMPATH", "").strip().toLowerAscii
+  if envCacheGoTrimpath in ["0", "false", "no", "off"]:
+    result.cacheGoTrimpath = false
+  elif envCacheGoTrimpath in ["1", "true", "yes", "on", "auto"]:
+    result.cacheGoTrimpath = true
 
 proc loadBraidConfig*(configPath: string = ""): BraidConfig =
   loadVineConfig(configPath)

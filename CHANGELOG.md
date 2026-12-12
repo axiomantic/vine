@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Go `-trimpath` Build Cache Normalization (`src/config.nim`, `src/cache.nim`, `src/strand.nim`, `docs/cache_normalization.md`, `tests/test_gate_advanced.nim`, `tests/test_vine_comprehensive.nim`)**: Added `[cache] go_trimpath` (default `true`) and `VINE_CACHE_GO_TRIMPATH` environment override in `src/config.nim`, runtime `GOFLAGS` `-trimpath` injection in `buildBuildCacheEnv` (`src/cache.nim`) when `go.mod` or `go.work` is present (preserving existing `GOFLAGS` and explicit `-trimpath=...` overrides), and matching `.envrc` generation in `src/strand.nim`.
 - **Runtime `ccache` PATH Shims, Prefix-Map Normalization & `[cache]` Config (`src/cache.nim`, `src/config.nim`, `src/gate.nim`, `src/weave.nim`, `tests/test_gate_advanced.nim`)**: Added `getCcacheShimDir*`, `ensureCcacheShims*`, and `buildBuildCacheEnv*` to atomically provision POSIX compiler shims (`cc`, `c++`, `clang`, `clang++`, `gcc`, `g++`) guarded against `PATH` recursion (`VINE_CCACHE_WRAPPED=1`) and link/`--version`/`-E` `-Werror` failures (injecting `ccache` and `-fdebug-prefix-map` / `-ffile-prefix-map` only when `-c` is present, for both `VINE_SRC_ROOT` and `VINE_SRC_REALROOT`), added `[cache]` TOML settings and `VINE_CACHE_*` environment overrides, added `sccache` + `CARGO_ENCODED_RUSTFLAGS` `--remap-path-prefix` support, and injected cache env overrides across `doBraidGate` and `vine weave` `evalDir` epic evaluations.
 
 ### Fixed
