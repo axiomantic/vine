@@ -14,7 +14,8 @@ proc doBraidWeave*(
   allowNoChangelog: bool = false,
   allowUnaudited: bool = false,
   noNotify: bool = false,
-  testCmdParam: string = ""
+  testCmdParam: string = "",
+  timeoutSecParam: float = 0.0
 ): tuple[output: JsonNode, exitCode: int] =
   var strandDir = if strandDirParam.len > 0: strandDirParam.normalizedPath else: getCurrentDir()
   var manifest = findStrandManifest(if strandDirParam.len > 0: strandDirParam else: branchParam)
@@ -199,7 +200,8 @@ proc doBraidWeave*(
         errObj["message"] = %("Epic Integration Gate failed: no full repository test runner detected for '" & branch & "' (scoped --allow-no-tests / --test-command overrides are ignored when weaving epic -> " & baseBranch & ").")
         return (errObj, ExitGateEpicIntegration)
 
-      let evalTimeout = if evalCfg.gateTimeout > 0.0: evalCfg.gateTimeout
+      let evalTimeout = if timeoutSecParam > 0.0: timeoutSecParam
+                        elif evalCfg.gateTimeout > 0.0: evalCfg.gateTimeout
                         elif cfg.gateTimeout > 0.0: cfg.gateTimeout
                         else: 180.0
       let (tOut, tCode, timedOut, _) = try:
@@ -216,8 +218,9 @@ proc doBraidWeave*(
         errObj["status"] = %"epic_integration_failed"
         errObj["test_command"] = %fullTestCmd
         errObj["contract_primitives"] = %evalMarkers
+        errObj["timeout_sec"] = %evalTimeout
         errObj["compiler_output"] = %tOut.strip()
-        errObj["message"] = %("Epic Integration Gate failed (exit " & $tCode & (if timedOut: ", timeout" else: "") & (if foundTestMarker.len > 0: ", contract marker '" & foundTestMarker & "' found" else: "") & ") running full repository test suite '" & fullTestCmd & "':\n" & tOut.strip())
+        errObj["message"] = %("Epic Integration Gate failed (exit " & $tCode & (if timedOut: ", timeout after " & $evalTimeout & "s" else: "") & (if foundTestMarker.len > 0: ", contract marker '" & foundTestMarker & "' found" else: "") & ") running full repository test suite '" & fullTestCmd & "':\n" & tOut.strip())
         return (errObj, ExitGateEpicIntegration)
   else:
     # Step 1: Run Gate check if not already verified green
@@ -241,6 +244,7 @@ proc doBraidWeave*(
         branchParam, effectiveBase, strandDir,
         allowNoTests = allowNoTests,
         allowNoChangelog = allowNoChangelog,
+        timeoutSecParam = timeoutSecParam,
         testCmdParam = testCmdParam,
         isSkeleton = isSkelManifest
       )

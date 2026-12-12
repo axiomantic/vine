@@ -27,7 +27,7 @@ proc printHelp*() =
   echo "  vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <name>] [--commit <msg>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--skeleton] [--listen] [--timeout <sec>] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--test-command <cmd>] [--no-notify] [--json]"
   echo "  vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--auditor <name>] [--ticket <hex>] [--evidence <text>] [--reason <text>] [--notes <text>] [--findings <file>] [--since-last-reject] [--dir <path>] [--force] [--listen] [--no-notify] [--json]"
   echo "  vine sync [--dir <path>] [--base <ref>] [--parent <ref>] [--rebase]"
-  echo "  vine weave [branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--force] [--allow-no-tests] [--allow-no-changelog] [--allow-unaudited] [--test-command <cmd>] [--no-notify]"
+  echo "  vine weave [branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--force] [--timeout <sec>] [--allow-no-tests] [--allow-no-changelog] [--allow-unaudited] [--test-command <cmd>] [--no-notify]"
   echo "  vine changelog [entry] [--dir <path>] [--section <sec>] [--ensure-unreleased] [--check]"
   echo "  vine prune [--repo <path>] [--max-age <hours>] [--apply]"
   echo "  vine update [--check] [--apply] [--skip <pkg@ver>] [--disable] [--enable] [--json]"
@@ -171,13 +171,14 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --rebase                 Rebase on top of base reference"
     return true
   of "weave":
-    echo "Usage: vine weave [task_id|branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--force] [--allow-no-tests] [--allow-no-changelog] [--allow-unaudited] [--test-command <cmd>] [--no-notify] [--json]"
+    echo "Usage: vine weave [task_id|branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--force] [--timeout <sec>] [--allow-no-tests] [--allow-no-changelog] [--allow-unaudited] [--test-command <cmd>] [--no-notify] [--json]"
     echo ""
     echo "Options:"
     echo "  --task, --task-id        Target task ID (can be run from canonical repo root)"
     echo "  --base, --parent, -b <ref> Target base branch (default: strand parent_branch or main)"
     echo "  --dir, -d <path>         Path to strand directory"
     echo "  --force, -f              Force weave even if checks fail"
+    echo "  --timeout, -t <sec>      Test execution timeout in seconds"
     echo "  --allow-unaudited, -u    Bypass Key 3 audit approval requirement"
     echo "  --allow-no-tests         Allow passing gate without tests"
     echo "  --allow-no-changelog     Bypass mandatory changelog update check"
@@ -1006,6 +1007,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     var allowNoTests = false
     var allowNoChangelog = false
     var allowUnaudited = false
+    var timeoutSec = 0.0
     var testCmd = ""
     var noNotify = false
     var jsonOut = false
@@ -1025,6 +1027,13 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a.startsWith("--task-id="): target = a[10..^1]
       elif a.startsWith("--strand="): target = a[9..^1]
       elif a in ["--force", "-f"]: force = true
+      elif (a == "--timeout" or a == "-t") and i + 1 < args.len:
+        try: timeoutSec = parseFloat(args[i+1])
+        except CatchableError: discard
+        inc i
+      elif a.startsWith("--timeout="):
+        try: timeoutSec = parseFloat(a[10..^1])
+        except CatchableError: discard
       elif a == "--allow-no-tests": allowNoTests = true
       elif a == "--allow-no-changelog": allowNoChangelog = true
       elif a in ["--allow-unaudited", "-u"]: allowUnaudited = true
@@ -1037,11 +1046,11 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         target = a
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine weave")
-        stderr.writeLine("Valid options: --task, --task-id, --strand, --base (--parent, -b), --dir (-d), --force (-f), --allow-unaudited (-u), --allow-no-tests, --allow-no-changelog, --test-command, --no-notify, --json")
+        stderr.writeLine("Valid options: --task, --task-id, --strand, --base (--parent, -b), --dir (-d), --force (-f), --timeout (-t), --allow-unaudited (-u), --allow-no-tests, --allow-no-changelog, --test-command, --no-notify, --json")
         quit(2)
       inc i
     let effectiveTarget = if target.len > 0: target else: (if branch.len > 0: branch else: strandDir)
-    let (res, code) = doBraidWeave(effectiveTarget, baseRef, strandDir, force, allowNoTests, allowNoChangelog, allowUnaudited, noNotify, testCmd)
+    let (res, code) = doBraidWeave(effectiveTarget, baseRef, strandDir, force, allowNoTests, allowNoChangelog, allowUnaudited, noNotify, testCmd, timeoutSecParam = timeoutSec)
     if code != 0:
       if res.hasKey("error"):
         let errMsg = res["error"].getStr()

@@ -737,7 +737,9 @@ proc loadVineConfig*(configPath: string = "", startDir: string = ""): VineConfig
   let envVenv = getEnv("VINE_VENV_POLICY", "")
   if envVenv.len > 0: result.venvPolicy = envVenv.toLowerAscii
 
-  let envTimeout = getEnv("VINE_GATE_TIMEOUT", "")
+  var envTimeout = getEnv("VINE_GATE_TIMEOUT", "").strip()
+  if envTimeout.len == 0:
+    envTimeout = getEnv("VINE_TEST_TIMEOUT", "").strip()
   if envTimeout.len > 0:
     try: result.gateTimeout = parseFloat(envTimeout)
     except CatchableError: discard

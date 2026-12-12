@@ -29,7 +29,8 @@ type BraidWeaveProc* = proc(
   allowNoChangelog: bool = false,
   allowUnaudited: bool = false,
   noNotify: bool = false,
-  testCmdParam: string = ""
+  testCmdParam: string = "",
+  timeoutSecParam: float = 0.0
 ): tuple[output: JsonNode, exitCode: int] {.nimcall.}
 
 var gBraidWeaveProc*: BraidWeaveProc = nil
@@ -863,7 +864,9 @@ proc doBraidGate*(
   let effectiveEpic = if baseRef.len > 0 and baseRef != "HEAD": baseRef else: cfg.primaryBranch
 
   var effectiveTimeout = 180.0
-  let envTimeout = getEnv("VINE_GATE_TIMEOUT", "")
+  var envTimeout = getEnv("VINE_GATE_TIMEOUT", "").strip()
+  if envTimeout.len == 0:
+    envTimeout = getEnv("VINE_TEST_TIMEOUT", "").strip()
   if envTimeout.len > 0:
     try: effectiveTimeout = parseFloat(envTimeout)
     except CatchableError: discard

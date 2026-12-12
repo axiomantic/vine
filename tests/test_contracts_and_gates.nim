@@ -974,6 +974,108 @@ contract_primitives = ["UNIMPLEMENTED_CONTRACT", "CUSTOM_CONTRACT_STUB"]
       check emPassTrunk["base_branch"].getStr() == "trunk"
       check gitOk(repo, "rev-parse trunk") == gitOk(repo, "rev-parse epic/trunk-feature")
 
+  test "Epic-to-trunk weave honors --timeout, VINE_TEST_TIMEOUT fallback, VINE_GATE_TIMEOUT precedence, and CLI help":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+      let helpRes = runVineInProcess(["weave", "--help"])
+      check helpRes.code == 0
+      check helpRes.outStr.contains("--timeout")
+      check helpRes.outStr.contains("-t")
+
+      let repo = createRepo("epic-timeout-repo")
+      writeFile(repo / "vine.toml", """
+[verification]
+test_command = "sleep 1"
+""")
+      discard gitOk(repo, "add vine.toml")
+      discard gitOk(repo, "commit -m " & quoteShell("add slow test_command"))
+
+      let tidTimeout1 = nextId("timeout-c1")
+      let (_, cT1) = doStrandNew(
+        tidTimeout1, repoDirParam = repo,
+        parentBranch = "epic/timeout-feature",
+        ownPaths = @["src/timeout_feature.nim"]
+      )
+      check cT1 == 0
+      discard updateGateRedis(tidTimeout1, "GATE_PASSED", "tok", "sha", "out")
+      let wT1 = weaveStrandRedis(tidTimeout1, "sha", "orch-test", true)
+      check wT1["status"].getStr() == "OK"
+
+      discard gitOk(repo, "checkout epic/timeout-feature")
+      commitFile(repo, "src/timeout_feature.nim", "proc val*(): int = 1\n", "feature commit 1")
+      discard gitOk(repo, "checkout main")
+
+      let hadGateTimeout = existsEnv("VINE_GATE_TIMEOUT")
+      let origGateTimeout = getEnv("VINE_GATE_TIMEOUT", "")
+      let hadTestTimeout = existsEnv("VINE_TEST_TIMEOUT")
+      let origTestTimeout = getEnv("VINE_TEST_TIMEOUT", "")
+      defer:
+        if hadGateTimeout: putEnv("VINE_GATE_TIMEOUT", origGateTimeout)
+        else: delEnv("VINE_GATE_TIMEOUT")
+        if hadTestTimeout: putEnv("VINE_TEST_TIMEOUT", origTestTimeout)
+        else: delEnv("VINE_TEST_TIMEOUT")
+
+      delEnv("VINE_GATE_TIMEOUT")
+      delEnv("VINE_TEST_TIMEOUT")
+
+      # Negative control: explicit CLI timeout 0.5s trips on 1s sleep command
+      let (failCli, codeFailCli) = doBraidWeave(
+        "epic/timeout-feature", baseRefParam = "main", strandDirParam = repo,
+        timeoutSecParam = 0.5
+      )
+      check codeFailCli == ExitGateEpicIntegration
+      check failCli["status"].getStr() == "epic_integration_failed"
+      check failCli["timeout_sec"].getFloat() == 0.5
+      check failCli["message"].getStr().contains("timeout after 0.5s")
+
+      # Env fallback: VINE_TEST_TIMEOUT applies when VINE_GATE_TIMEOUT is unset
+      putEnv("VINE_TEST_TIMEOUT", "0.3")
+      let (failEnvFallback, codeEnvFallback) = doBraidWeave(
+        "epic/timeout-feature", baseRefParam = "main", strandDirParam = repo
+      )
+      check codeEnvFallback == ExitGateEpicIntegration
+      check failEnvFallback["timeout_sec"].getFloat() == 0.3
+
+      # Env precedence: VINE_GATE_TIMEOUT overrides VINE_TEST_TIMEOUT
+      putEnv("VINE_GATE_TIMEOUT", "0.4")
+      let (failEnvPrec, codeEnvPrec) = doBraidWeave(
+        "epic/timeout-feature", baseRefParam = "main", strandDirParam = repo
+      )
+      check codeEnvPrec == ExitGateEpicIntegration
+      check failEnvPrec["timeout_sec"].getFloat() == 0.4
+
+      # Positive control 1: CLI timeoutSecParam = 30.0 overrides smaller env timeouts and succeeds
+      let (passCli, codePassCli) = doBraidWeave(
+        "epic/timeout-feature", baseRefParam = "main", strandDirParam = repo,
+        timeoutSecParam = 30.0
+      )
+      check codePassCli == 0
+      check passCli["status"].getStr() == "woven"
+
+      # Positive control 2: VINE_TEST_TIMEOUT = 30 allows epic integration weave to succeed
+      let tidTimeout2 = nextId("timeout-c2")
+      let (_, cT2) = doStrandNew(
+        tidTimeout2, repoDirParam = repo,
+        parentBranch = "epic/timeout-env",
+        ownPaths = @["src/timeout_env.nim"]
+      )
+      check cT2 == 0
+      discard updateGateRedis(tidTimeout2, "GATE_PASSED", "tok", "sha", "out")
+      let wT2 = weaveStrandRedis(tidTimeout2, "sha", "orch-test", true)
+      check wT2["status"].getStr() == "OK"
+
+      discard gitOk(repo, "checkout epic/timeout-env")
+      commitFile(repo, "src/timeout_env.nim", "proc envVal*(): int = 2\n", "feature commit 2")
+      discard gitOk(repo, "checkout main")
+
+      delEnv("VINE_GATE_TIMEOUT")
+      putEnv("VINE_TEST_TIMEOUT", "30")
+      let (passEnv, codePassEnv) = doBraidWeave(
+        "epic/timeout-env", baseRefParam = "main", strandDirParam = repo
+      )
+      check codePassEnv == 0
+      check passEnv["status"].getStr() == "woven"
+
   test "scripts/strand.lua live Redis compatibility: 6-arg submit, 9-arg create, partial-hash mirroring, and clustered {tag} safety":
     if not isRedisAvailable():
       skip()
