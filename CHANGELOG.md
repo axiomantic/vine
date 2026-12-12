@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Runtime `ccache` PATH Shims, Prefix-Map Normalization & `[cache]` Config (`src/cache.nim`, `src/config.nim`, `src/gate.nim`, `src/weave.nim`, `tests/test_gate_advanced.nim`)**: Added `getCcacheShimDir*`, `ensureCcacheShims*`, and `buildBuildCacheEnv*` to atomically provision POSIX compiler shims (`cc`, `c++`, `clang`, `clang++`, `gcc`, `g++`) guarded against `PATH` recursion (`VINE_CCACHE_WRAPPED=1`) and link/`--version`/`-E` `-Werror` failures (injecting `ccache` and `-fdebug-prefix-map` / `-ffile-prefix-map` only when `-c` is present, for both `VINE_SRC_ROOT` and `VINE_SRC_REALROOT`), added `[cache]` TOML settings and `VINE_CACHE_*` environment overrides, added `sccache` + `CARGO_ENCODED_RUSTFLAGS` `--remap-path-prefix` support, and injected cache env overrides across `doBraidGate` and `vine weave` `evalDir` epic evaluations.
+
+### Fixed
+- **Strand `.envrc` `CCACHE_BASEDIR`, Shim `PATH`, `sccache` Fallback & Shared `NIMCACHE` Removal (`src/strand.nim`, `docs/cache_normalization.md`, `tests/test_vine_comprehensive.nim`)**: Fixed `.envrc` generation to export `CCACHE_BASEDIR="$PROJECT_ROOT"` instead of its parent directory, wired ccache shim `PATH` + `VINE_PREFIX_MAP_FLAG` and `RUSTC_WRAPPER`/`sccache` (with `CARGO_TARGET_DIR` fallback when `sccache` is absent), and removed the unsafe shared `NIMCACHE` export.
+
 ## [0.2.32] - 2026-12-11
 
 ### Added

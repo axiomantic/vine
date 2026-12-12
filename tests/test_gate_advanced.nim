@@ -5,7 +5,7 @@
 import tripwire
 import tripwire/plugins/osproc as nfos
 import std/[os, osproc, strutils, json, tables, unittest]
-import strand, gate, weave, guide, config, crypto, process, redis_client, journal
+import strand, gate, weave, guide, config, crypto, process, redis_client, journal, cache
 import ./test_helpers
 
 var testRepoCounter = 0
@@ -884,5 +884,262 @@ suite "Vine Advanced Two-Key Gate & Timeout Rail Suite":
       )
       check badGCode == 2
       check badGRes["status"].getStr() == "semantic_failure"
+
+  test "Build cache config parsing, env precedence, and VINE_CACHE_DISABLE":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+      let tmpDir = getTempDir() / ("vine_cache_cfg_" & $getCurrentProcessId())
+      removeDir(tmpDir)
+      createDir(tmpDir)
+      defer: removeDir(tmpDir)
+
+      let prevDisable = getEnv("VINE_CACHE_DISABLE", "")
+      let prevEnabled = getEnv("VINE_CACHE_ENABLED", "")
+      let prevCcache = getEnv("VINE_CACHE_CCACHE", "")
+      let prevPrefix = getEnv("VINE_CACHE_PREFIX_MAP", "")
+      let prevSccache = getEnv("VINE_CACHE_SCCACHE", "")
+      defer:
+        if prevDisable.len > 0: putEnv("VINE_CACHE_DISABLE", prevDisable) else: delEnv("VINE_CACHE_DISABLE")
+        if prevEnabled.len > 0: putEnv("VINE_CACHE_ENABLED", prevEnabled) else: delEnv("VINE_CACHE_ENABLED")
+        if prevCcache.len > 0: putEnv("VINE_CACHE_CCACHE", prevCcache) else: delEnv("VINE_CACHE_CCACHE")
+        if prevPrefix.len > 0: putEnv("VINE_CACHE_PREFIX_MAP", prevPrefix) else: delEnv("VINE_CACHE_PREFIX_MAP")
+        if prevSccache.len > 0: putEnv("VINE_CACHE_SCCACHE", prevSccache) else: delEnv("VINE_CACHE_SCCACHE")
+
+      delEnv("VINE_CACHE_DISABLE")
+      delEnv("VINE_CACHE_ENABLED")
+      delEnv("VINE_CACHE_CCACHE")
+      delEnv("VINE_CACHE_PREFIX_MAP")
+      delEnv("VINE_CACHE_SCCACHE")
+
+      writeFile(tmpDir / "vine.toml", """
+[cache]
+enabled = true
+ccache = "off"
+prefix-map = "file"
+sccache = "off"
+""")
+      let cfgToml = loadVineConfig(startDir = tmpDir)
+      check cfgToml.cacheEnabled == true
+      check cfgToml.cacheCcache == "off"
+      check cfgToml.cachePrefixMap == "file"
+      check cfgToml.cacheSccache == "off"
+
+      putEnv("VINE_CACHE_CCACHE", "auto")
+      putEnv("VINE_CACHE_PREFIX_MAP", "off")
+      putEnv("VINE_CACHE_SCCACHE", "auto")
+      putEnv("VINE_CACHE_ENABLED", "false")
+      let cfgEnv = loadVineConfig(startDir = tmpDir)
+      check cfgEnv.cacheEnabled == false
+      check cfgEnv.cacheCcache == "auto"
+      check cfgEnv.cachePrefixMap == "off"
+      check cfgEnv.cacheSccache == "auto"
+      check buildBuildCacheEnv(tmpDir, cfgEnv).len == 0
+
+      putEnv("VINE_CACHE_ENABLED", "true")
+      putEnv("VINE_CACHE_DISABLE", "1")
+      let cfgDisable = loadVineConfig(startDir = tmpDir)
+      check cfgDisable.cacheEnabled == false
+      check buildBuildCacheEnv(tmpDir, cfgDisable).len == 0
+
+  test "Build cache cross-directory ccache hit and link/version bypass":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+      when defined(posix):
+        if findExe("ccache").len > 0 and findExe("cc").len > 0:
+          let baseTmp = getTempDir() / ("vine_ccache_e2e_" & $getCurrentProcessId())
+          removeDir(baseTmp)
+          let ccacheDir = baseTmp / "ccache_store"
+          let shimDir = baseTmp / "shims"
+          let dirA = baseTmp / "strand_alpha"
+          let dirB = baseTmp / "strand_beta"
+          createDir(ccacheDir)
+          createDir(dirA)
+          createDir(dirB)
+          defer: removeDir(baseTmp)
+
+          let prevCcacheDir = getEnv("CCACHE_DIR", "")
+          let prevShimDir = getEnv("VINE_CACHE_SHIM_DIR", "")
+          let prevDisable = getEnv("VINE_CACHE_DISABLE", "")
+          let prevEnabled = getEnv("VINE_CACHE_ENABLED", "")
+          let prevPrefix = getEnv("VINE_CACHE_PREFIX_MAP", "")
+          defer:
+            if prevCcacheDir.len > 0: putEnv("CCACHE_DIR", prevCcacheDir) else: delEnv("CCACHE_DIR")
+            if prevShimDir.len > 0: putEnv("VINE_CACHE_SHIM_DIR", prevShimDir) else: delEnv("VINE_CACHE_SHIM_DIR")
+            if prevDisable.len > 0: putEnv("VINE_CACHE_DISABLE", prevDisable) else: delEnv("VINE_CACHE_DISABLE")
+            if prevEnabled.len > 0: putEnv("VINE_CACHE_ENABLED", prevEnabled) else: delEnv("VINE_CACHE_ENABLED")
+            if prevPrefix.len > 0: putEnv("VINE_CACHE_PREFIX_MAP", prevPrefix) else: delEnv("VINE_CACHE_PREFIX_MAP")
+
+          delEnv("VINE_CACHE_DISABLE")
+          delEnv("VINE_CACHE_ENABLED")
+          delEnv("VINE_CACHE_PREFIX_MAP")
+          putEnv("CCACHE_DIR", ccacheDir)
+          putEnv("VINE_CACHE_SHIM_DIR", shimDir)
+
+          let srcCode = "int add_vals(int a, int b) { return a + b; }\nint main(void) { return add_vals(1, 2) - 3; }\n"
+          writeFile(dirA / "unit.c", srcCode)
+          writeFile(dirB / "unit.c", srcCode)
+
+          let cfgA = loadVineConfig(startDir = dirA)
+          let envA = buildBuildCacheEnv(dirA, cfgA)
+          var envMapA = initTable[string, string]()
+          for (k, v) in envA: envMapA[k] = v
+          check envMapA["PATH"].startsWith(shimDir & $PathSep)
+          check envMapA["CCACHE_BASEDIR"] == expandFilename(dirA).normalizedPath
+          check envMapA["VINE_SRC_ROOT"] == dirA.normalizedPath
+          check envMapA["VINE_SRC_REALROOT"] == expandFilename(dirA).normalizedPath
+          check envMapA["VINE_PREFIX_MAP_FLAG"] == "-fdebug-prefix-map"
+          check fileExists(shimDir / "cc")
+
+          let (cOutA, cCodeA, _, _) = execCmdExWithTimeout("cc -g -c unit.c -o unit.o", workingDir = dirA, envOverrides = envA)
+          check cCodeA == 0
+          if cCodeA != 0: echo cOutA
+
+          let cfgB = loadVineConfig(startDir = dirB)
+          let envB = buildBuildCacheEnv(dirB, cfgB)
+          let (cOutB, cCodeB, _, _) = execCmdExWithTimeout("cc -g -c unit.c -o unit.o", workingDir = dirB, envOverrides = envB)
+          check cCodeB == 0
+          if cCodeB != 0: echo cOutB
+
+          let (sOut, sCode, _, _) = execCmdExWithTimeout("ccache --print-stats", workingDir = dirB, envOverrides = envB)
+          check sCode == 0
+          var cacheHits = 0
+          for line in sOut.splitLines():
+            let parts = line.split('\t')
+            if parts.len >= 2 and parts[0] in ["direct_cache_hit", "preprocessed_cache_hit"]:
+              try: cacheHits += parseInt(parts[1].strip())
+              except CatchableError: discard
+          check cacheHits >= 1
+
+          # Negative control: link-only invocation with -Werror and --version bypass prefix-map flags
+          let (lOut, lCode, _, _) = execCmdExWithTimeout("cc -Werror unit.o -o app_bin", workingDir = dirB, envOverrides = envB)
+          check lCode == 0
+          if lCode != 0: echo lOut
+          let (_, vCode, _, _) = execCmdExWithTimeout("cc --version", workingDir = dirB, envOverrides = envB)
+          check vCode == 0
+
+  test "Gate and epic weave inject build cache env into test subprocesses":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+      let repo = createTestGitRepo("vine_cache_gate_weave")
+      defer:
+        try: setCurrentDir(initialWorkingDir)
+        except CatchableError: discard
+        removeDir(repo)
+
+      let shimDir = getTempDir() / ("vine_gate_shims_" & $getCurrentProcessId())
+      removeDir(shimDir)
+      defer: removeDir(shimDir)
+      let prevShim = getEnv("VINE_CACHE_SHIM_DIR", "")
+      let prevDisable = getEnv("VINE_CACHE_DISABLE", "")
+      let prevUv = getEnv("UV_LINK_MODE", "")
+      defer:
+        if prevShim.len > 0: putEnv("VINE_CACHE_SHIM_DIR", prevShim) else: delEnv("VINE_CACHE_SHIM_DIR")
+        if prevDisable.len > 0: putEnv("VINE_CACHE_DISABLE", prevDisable) else: delEnv("VINE_CACHE_DISABLE")
+        if prevUv.len > 0: putEnv("UV_LINK_MODE", prevUv) else: delEnv("UV_LINK_MODE")
+      delEnv("VINE_CACHE_DISABLE")
+      delEnv("UV_LINK_MODE")
+      putEnv("VINE_CACHE_SHIM_DIR", shimDir)
+
+      let probeScript = """
+import os
+writeFile("cache_probe.txt",
+  "CCACHE_BASEDIR=" & getEnv("CCACHE_BASEDIR") & "\n" &
+  "VINE_SRC_ROOT=" & getEnv("VINE_SRC_ROOT") & "\n" &
+  "VINE_PREFIX_MAP_FLAG=" & getEnv("VINE_PREFIX_MAP_FLAG") & "\n" &
+  "UV_LINK_MODE=" & getEnv("UV_LINK_MODE") & "\n" &
+  "PATH=" & getEnv("PATH") & "\n")
+"""
+      writeFile(repo / "probe.nim", probeScript)
+      writeFile(repo / "vine.toml", "[verification]\ntest_command = \"nim r --hints:off probe.nim\"\n")
+      gitRun(repo, "add probe.nim vine.toml")
+      gitRun(repo, "commit -q -m \"Add cache probe and vine.toml\"")
+
+      # 1. Create epic branch and child strand
+      gitRun(repo, "branch epic/cache-eval main")
+      let taskId = "task-cache-gate-" & $getCurrentProcessId()
+      let (sRes, sCode) = doStrandNew(
+        taskId = taskId,
+        repoDirParam = repo,
+        branchParam = "strand/" & taskId,
+        parentBranch = "epic/cache-eval",
+        forceWorktree = true,
+        workerParam = "vine-worker-cache"
+      )
+      check sCode == 0
+      let strandPath = sRes["strand_path"].getStr()
+      defer:
+        discard pruneStrandRedis(taskId)
+        cleanupStrand(repo, strandPath)
+
+      writeFile(strandPath / "feature.txt", "ok\n")
+      gitRun(strandPath, "add feature.txt")
+      gitRun(strandPath, "commit -q -m \"feat: touch strand\"")
+
+      let (gRes, gCode) = doBraidGate(
+        branchParam = "strand/" & taskId,
+        baseRefParam = "epic/cache-eval",
+        strandDirParam = strandPath,
+        allowNoChangelog = true,
+        authorParam = "vine-worker-cache"
+      )
+      check gCode == 0
+      check gRes["status"].getStr() == "green"
+      check fileExists(strandPath / "cache_probe.txt")
+      let gateProbe = readFile(strandPath / "cache_probe.txt")
+      check gateProbe.contains("UV_LINK_MODE=clone")
+      when defined(posix):
+        if findExe("ccache").len > 0:
+          check gateProbe.contains("CCACHE_BASEDIR=" & expandFilename(strandPath).normalizedPath)
+          check gateProbe.contains("VINE_SRC_ROOT=" & strandPath.normalizedPath)
+          check gateProbe.contains("VINE_PREFIX_MAP_FLAG=-fdebug-prefix-map")
+          check gateProbe.contains("PATH=" & shimDir)
+
+      # 2. Verify epic -> main weave injects cache env into evalDir subprocess
+      # Advance epic/cache-eval directly with a clean commit and remove strand first so no unwoven children block
+      discard pruneStrandRedis(taskId)
+      cleanupStrand(repo, strandPath)
+      gitRun(repo, "checkout -q epic/cache-eval")
+      let evalProbeScript = """
+import os
+writeFile(getEnv("VINE_EVAL_PROBE_OUT"),
+  "CCACHE_BASEDIR=" & getEnv("CCACHE_BASEDIR") & "\n" &
+  "VINE_SRC_ROOT=" & getEnv("VINE_SRC_ROOT") & "\n" &
+  "VINE_PREFIX_MAP_FLAG=" & getEnv("VINE_PREFIX_MAP_FLAG") & "\n" &
+  "UV_LINK_MODE=" & getEnv("UV_LINK_MODE") & "\n" &
+  "PATH=" & getEnv("PATH") & "\n")
+"""
+      writeFile(repo / "probe.nim", evalProbeScript)
+      gitRun(repo, "add probe.nim")
+      gitRun(repo, "commit -q -m \"feat: write eval probe to external path\"")
+      gitRun(repo, "checkout -q main")
+
+      let evalProbeOut = getTempDir() / ("vine_eval_probe_" & $getCurrentProcessId() & ".txt")
+      removeFile(evalProbeOut)
+      defer: removeFile(evalProbeOut)
+      let prevProbeOut = getEnv("VINE_EVAL_PROBE_OUT", "")
+      putEnv("VINE_EVAL_PROBE_OUT", evalProbeOut)
+      defer:
+        if prevProbeOut.len > 0: putEnv("VINE_EVAL_PROBE_OUT", prevProbeOut) else: delEnv("VINE_EVAL_PROBE_OUT")
+
+      let (wRes, wCode) = doBraidWeave(
+        branchParam = "epic/cache-eval",
+        baseRefParam = "main",
+        strandDirParam = repo,
+        allowNoChangelog = true,
+        noNotify = true
+      )
+      check wCode == 0
+      check wRes["status"].getStr() == "woven"
+      check fileExists(evalProbeOut)
+      let weaveProbe = readFile(evalProbeOut)
+      check weaveProbe.contains("UV_LINK_MODE=clone")
+      when defined(posix):
+        if findExe("ccache").len > 0:
+          check weaveProbe.contains("CCACHE_BASEDIR=")
+          check weaveProbe.contains("vine_epic_eval_")
+          check weaveProbe.contains("VINE_SRC_ROOT=")
+          check weaveProbe.contains("VINE_PREFIX_MAP_FLAG=-fdebug-prefix-map")
+          check weaveProbe.contains("PATH=" & shimDir)
+
 
 

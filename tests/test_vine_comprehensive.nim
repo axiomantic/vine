@@ -366,11 +366,15 @@ test_command = "pytest tests/ -v"
       check content.contains("! \"$PWD/.envrc\" -ef")
       check content.contains("PROJECT_ROOT=")
       check content.contains("CACHE_ROOT=")
-      check content.contains("CCACHE_BASEDIR=")
+      check content.contains("CCACHE_BASEDIR=\"$PROJECT_ROOT\"")
       check content.contains("CCACHE_NOHASHDIR=1")
+      check content.contains("VINE_PREFIX_MAP_FLAG=")
+      check content.contains("VINE_SHIM_DIR=")
+      check content.contains("export PATH=\"$VINE_SHIM_DIR:$PATH\"")
+      check content.contains("RUSTC_WRAPPER=")
       check content.contains("CARGO_TARGET_DIR=")
       check content.contains("UV_LINK_MODE=\"clone\"")
-      check content.contains("NIMCACHE=")
+      check not content.contains("NIMCACHE=")
 
       check not gitRun(strandPath, "status --porcelain").outStr.contains(".envrc")
       doAssert gitRun(strandPath, "add -A").code == 0

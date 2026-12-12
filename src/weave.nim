@@ -3,7 +3,7 @@
 
 import std/[os, osproc, strutils, json, times]
 import gate, crypto
-import config, strand, notify, redis_client, process, journal
+import config, strand, notify, redis_client, process, journal, cache
 
 proc doBraidWeave*(
   branchParam: string = "",
@@ -204,8 +204,9 @@ proc doBraidWeave*(
                         elif evalCfg.gateTimeout > 0.0: evalCfg.gateTimeout
                         elif cfg.gateTimeout > 0.0: cfg.gateTimeout
                         else: 180.0
+      let evalCacheEnv = buildBuildCacheEnv(evalDir, evalCfg)
       let (tOut, tCode, timedOut, _) = try:
-        execCmdExWithTimeout(fullTestCmd, timeoutSec = evalTimeout, workingDir = evalDir)
+        execCmdExWithTimeout(fullTestCmd, timeoutSec = evalTimeout, workingDir = evalDir, envOverrides = evalCacheEnv)
       except CatchableError as e:
         (e.msg, 1, false, 0.0)
       var foundTestMarker = ""

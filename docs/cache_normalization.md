@@ -1,7 +1,7 @@
 # Vine Polyglot Build Cache Normalization
 
 > **Shared Zero-Cost Compilation Caches Across Isolated Strands**  
-> *A technical reference for configuring non-destructive `.envrc` chaining, Ccache normalization, Cargo target sharing, uv clone links, and Nimcache unification.*
+> *A technical reference for runtime build-cache injection in `gate` / `submit` / `weave`, thread-safe `ccache` PATH shims, prefix-map normalization, `sccache` / Cargo sharing, `uv` clone links, and non-destructive `.envrc` generation.*
 
 ---
 
@@ -9,66 +9,67 @@
 
 When parallel AI agents spin up isolated strands, default compiler behaviors create severe performance degradation:
 1. **Redundant Compilation**: Every strand recompiles dependencies from scratch, wasting CPU minutes.
-2. **Path Hash Busting**: Absolute paths in debug info bust compiler cache hit rates (`ccache`, `sccache`).
-3. **Disk Exhaustion**: Duplicating `target/` or `.venv/` across 10 parallel strands can consume tens of gigabytes of disk space.
+2. **Path Hash Busting**: Absolute paths in debug info and `__FILE__` / preprocessor expansion bust compiler cache hit rates (`ccache`, `sccache`).
+3. **Cross-Strand Corruption**: Sharing a global `NIMCACHE` across concurrent Nim builds causes object/header races, and setting `CCACHE_BASEDIR` to the parent directory of strands can leak mismatched paths across symlinks (`/tmp` vs `/private/tmp`, `/var` vs `/private/var` on macOS).
 
-Vine solves this through **Polyglot Build Cache Normalization** via non-destructive `.envrc` chaining.
+Vine solves this at **both** runtime (`vine gate`, `vine submit`, `vine weave`) via `buildBuildCacheEnv` (`src/cache.nim`) and shell provisioning (`vine new`) via non-destructive `.envrc` chaining.
 
 ---
 
-## 2. Non-Destructive `.envrc` Template
+## 2. Runtime Env Injection & `[cache]` Configuration
 
-When a strand is provisioned (`vine new`), Vine places this `.envrc` into `$STRAND_DIR`:
+During `vine gate`, `vine submit`, and `vine weave` (including isolated `evalDir` epic-to-main evaluation), Vine calls `buildBuildCacheEnv(workingDir, cfg)` and passes the resulting overrides directly to build/test subprocesses (`execCmdExWithTimeout`).
 
-```bash
-# 1. Non-destructive parent .envrc chaining (with inode self-recursion guard)
-[ -f "$HOME/Development/<project>/.envrc" ] && [ ! "$PWD/.envrc" -ef "$HOME/Development/<project>/.envrc" ] && source_env "$HOME/Development/<project>/.envrc"
+### Configuration (`vine.toml` & Environment Overrides)
 
-# 2. Canonical project identifiers & shared cache root
-export PROJECT_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-export CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/dev-workspaces/$(basename "$PROJECT_ROOT")"
-mkdir -p "$CACHE_ROOT"
-
-# 3. C / C++ Ccache normalization across Strands
-if command -v ccache >/dev/null 2>&1; then
-    export CCACHE_BASEDIR="$(dirname "$PROJECT_ROOT")"
-    export CCACHE_NOHASHDIR=1
-fi
-
-# 4. Rust Target & Sccache
-[ -f "$PROJECT_ROOT/Cargo.toml" ] && export CARGO_TARGET_DIR="$CACHE_ROOT/cargo-target"
-
-# 5. Python UV clone mode
-export UV_LINK_MODE="clone"
-
-# 6. Nim Nimcache
-export NIMCACHE="$CACHE_ROOT/nimcache"
+```toml
+[cache]
+enabled = true
+ccache = "auto"      # "auto" | "off"
+prefix_map = "debug" # "debug" (-fdebug-prefix-map) | "file" (-ffile-prefix-map) | "off"
+sccache = "auto"     # "auto" | "off"
 ```
+
+Environment variable overrides (highest precedence):
+- `VINE_CACHE_DISABLE=1` / `VINE_CACHE_ENABLED=false` — disables all runtime cache injection.
+- `VINE_CACHE_CCACHE=auto|off`
+- `VINE_CACHE_PREFIX_MAP=debug|file|off`
+- `VINE_CACHE_SCCACHE=auto|off`
+- `VINE_CACHE_SHIM_DIR=/path/to/shims` — overrides the default shim directory (`${XDG_CACHE_HOME:-$HOME/.cache}/vine/ccache-shims`).
 
 ---
 
 ## 3. Polyglot Compiler Normalization Mechanics
 
-### A. C / C++ (Ccache)
-- `CCACHE_BASEDIR="$(dirname "$PROJECT_ROOT")"`: Rewrites absolute file paths in preprocessed source code to relative paths based on the strand parent directory. This allows cache entries generated in `strand-alpha` to produce 100% cache hits in `strand-beta`.
-- `CCACHE_NOHASHDIR=1`: Prevents hashing of working directory paths into the cache key.
+### A. C / C++ (`ccache` PATH Shims & Prefix Mapping)
+On POSIX hosts when `ccache` is installed and `cache.ccache != "off"`:
+1. **Atomic Thread-Safe Shims**: `ensureCcacheShims` atomically writes `0755` POSIX `/bin/sh` shims for `cc`, `c++`, `clang`, `clang++`, `gcc`, and `g++` (via temp file + `moveFile`) into `getCcacheShimDir()` and prepends that directory to `PATH`.
+2. **Recursion & Link-Time Safety**:
+   - Each shim strips its own `SHIM_DIR` from `PATH`, resolves `REAL_TOOL` via `command -v`, and guards `ccache` execution with `VINE_CCACHE_WRAPPED=1` so `ccache` never recurses into the shim.
+   - `ccache` and prefix-map flags are applied **only** when `-c` appears as an exact token in `"$@"`. Link-only invocations (`-Werror`), `-E`, and `--version` execute `exec "$REAL_TOOL" "$@"` unmodified.
+3. **Symlink-Safe Path Normalization**:
+   - `CCACHE_BASEDIR` is set to `realRoot` (`expandFilename(workingDir)`), alongside `CCACHE_NOHASHDIR=1`, `CMAKE_C_COMPILER_LAUNCHER=ccache`, and `CMAKE_CXX_COMPILER_LAUNCHER=ccache`.
+   - Both `VINE_SRC_ROOT` (normalized path) and `VINE_SRC_REALROOT` (resolved physical path) are exported so the shim emits prefix-map flags (`-fdebug-prefix-map=<root>=/vine-src` by default, or `-ffile-prefix-map` when `prefix_map = "file"`) for both when they differ.
+   - Defaulting to `"debug"` (`-fdebug-prefix-map`) normalizes debug metadata without rewriting `__FILE__` / Nim `currentSourcePath()` fixture paths at runtime.
 
-### B. Rust (Cargo & Sccache)
-- `CARGO_TARGET_DIR="$CACHE_ROOT/cargo-target"`: Directs Cargo to place compiled dependency crates (`target/`) into a shared directory outside the strand. Intermediate `.rlib` dependencies compiled by one worker are immediately available to all other workers.
+### B. Rust (Cargo & `sccache`)
+When `Cargo.toml` exists in `workingDir`:
+- If `sccache` is on `PATH` and `cache.sccache != "off"`, Vine exports `RUSTC_WRAPPER="$(command -v sccache)"` and appends `--remap-path-prefix=<realRoot>=/vine-src` to `CARGO_ENCODED_RUSTFLAGS` (preserving existing `\x1f`-delimited flags).
+- In `.envrc`, if `sccache` is absent, Vine falls back to `CARGO_TARGET_DIR="$CACHE_ROOT/cargo-target"`.
 
-### C. Python (uv & Relocatable Venvs)
-- `UV_LINK_MODE="clone"`: Directs `uv` to use native copy-on-write (reflink/clone) links for Python packages, taking 0 extra disk blocks.
-- **Relocatability Guard**: If `pyvenv.cfg` has `relocatable = true`, `.venv` is cloned via CoW in $<50\text{ ms}$. If not relocatable, Vine executes `UV_VENV_RELOCATABLE=1 uv venv` (~12ms) to prevent shebang mutation of the parent repository.
+### C. Python (`uv` & Relocatable Venvs)
+- `UV_LINK_MODE="clone"` is set when not already defined in the environment, enabling copy-on-write (reflink/clone) package installs with zero extra disk blocks.
+- **Relocatability Guard**: If `pyvenv.cfg` has `relocatable = true`, `.venv` is cloned via CoW. Otherwise `UV_VENV_RELOCATABLE=1 uv venv` is used when `venv_policy = "recreate"`.
 
-### D. Nim (Nimcache)
-- `NIMCACHE="$CACHE_ROOT/nimcache"`: Directs Nim's C code generation backend to emit `.c` and `.o` intermediate artifacts into a shared directory, achieving 10x faster subsequent compiles across strands.
+### D. Nim (Per-Strand `nimcache` Isolation)
+- Vine intentionally does **not** emit a shared global `NIMCACHE` in `.envrc` or runtime env overrides; each strand uses its own isolated `nimcache` while benefitting from `ccache` + prefix-map normalization on Nim's generated C/C++ compilation steps.
 
 ---
 
-## 4. Direnv Integration & Permissions
+## 4. Non-Destructive `.envrc` & Direnv Integration
 
-Vine automatically authorizes `.envrc` upon provisioning:
+When `vine new` provisions an untracked strand, it synthesizes `$STRAND_DIR/.envrc` (and adds `.envrc` to strand-local `info/exclude`) matching the same `CCACHE_BASEDIR="$PROJECT_ROOT"`, ccache shim `PATH` wiring, `RUSTC_WRAPPER` / `CARGO_TARGET_DIR` fallback, and `UV_LINK_MODE="clone"` rules, then authorizes it when `direnv` is installed:
 ```bash
 direnv allow "$STRAND_DIR" >/dev/null 2>&1 || true
 ```
-This ensures that when an autonomous agent enters the strand (`cd $STRAND_DIR`), all cache normalizers are active in the subshell immediately.
+If `.envrc` is already tracked in Git in the canonical repository, Vine preserves it untouched.

@@ -24,6 +24,10 @@ type
     gateTimeout*: float
     allowNoChangelog*: bool
     allowDefeatDevices*: bool
+    cacheEnabled*: bool
+    cacheCcache*: string
+    cachePrefixMap*: string
+    cacheSccache*: string
 
   BraidConfig* = VineConfig
 
@@ -659,7 +663,11 @@ proc loadVineConfig*(configPath: string = "", startDir: string = ""): VineConfig
     activeConfigFile: "",
     gateTimeout: 180.0,
     allowNoChangelog: false,
-    allowDefeatDevices: false
+    allowDefeatDevices: false,
+    cacheEnabled: true,
+    cacheCcache: "auto",
+    cachePrefixMap: "debug",
+    cacheSccache: "auto"
   )
 
   let envConfig = getEnv("VINE_CONFIG", "")
@@ -696,6 +704,27 @@ proc loadVineConfig*(configPath: string = "", startDir: string = ""): VineConfig
             if v.len > 0: result.contractPrimitives = parseStringList(v)
           of "sealed_paths", "sealedpaths", "sealed":
             if v.len > 0: result.sealedPaths = parseStringList(v)
+          else:
+            discard
+        continue
+      elif secName == "cache":
+        for k, v in dict:
+          let low = k.toLowerAscii.replace("-", "_")
+          case low
+          of "enabled":
+            result.cacheEnabled = v.toLowerAscii in ["true", "1", "yes"]
+          of "ccache":
+            let norm = v.strip().toLowerAscii
+            if norm in ["auto", "off"]:
+              result.cacheCcache = norm
+          of "prefix_map", "prefixmap":
+            let norm = v.strip().toLowerAscii
+            if norm in ["debug", "file", "off"]:
+              result.cachePrefixMap = norm
+          of "sccache":
+            let norm = v.strip().toLowerAscii
+            if norm in ["auto", "off"]:
+              result.cacheSccache = norm
           else:
             discard
         continue
@@ -751,6 +780,28 @@ proc loadVineConfig*(configPath: string = "", startDir: string = ""): VineConfig
   let envDefeat = getEnv("VINE_ALLOW_DEFEAT_DEVICES", "")
   if envDefeat.len > 0:
     result.allowDefeatDevices = envDefeat.toLowerAscii in ["true", "1", "yes"]
+
+  let envCacheEnabled = getEnv("VINE_CACHE_ENABLED", "").strip().toLowerAscii
+  if envCacheEnabled in ["0", "false", "no"]:
+    result.cacheEnabled = false
+  elif envCacheEnabled in ["1", "true", "yes"]:
+    result.cacheEnabled = true
+
+  let envCacheDisable = getEnv("VINE_CACHE_DISABLE", "").strip().toLowerAscii
+  if envCacheDisable in ["1", "true", "yes"]:
+    result.cacheEnabled = false
+
+  let envCacheCcache = getEnv("VINE_CACHE_CCACHE", "").strip().toLowerAscii
+  if envCacheCcache in ["auto", "off"]:
+    result.cacheCcache = envCacheCcache
+
+  let envCachePrefixMap = getEnv("VINE_CACHE_PREFIX_MAP", "").strip().toLowerAscii
+  if envCachePrefixMap in ["debug", "file", "off"]:
+    result.cachePrefixMap = envCachePrefixMap
+
+  let envCacheSccache = getEnv("VINE_CACHE_SCCACHE", "").strip().toLowerAscii
+  if envCacheSccache in ["auto", "off"]:
+    result.cacheSccache = envCacheSccache
 
 proc loadBraidConfig*(configPath: string = ""): BraidConfig =
   loadVineConfig(configPath)

@@ -2,7 +2,7 @@
 # The Two-Key Integration Gate for Braid (Zero Green Mirage).
 
 import std/[os, osproc, strutils, json, times, tables, algorithm]
-import config, strand, crypto, process, notify, redis_client, journal
+import config, strand, crypto, process, notify, redis_client, journal, cache
 export notify
 
 const
@@ -1326,6 +1326,7 @@ proc doBraidGate*(
   discard cfg.allowDefeatDevices
 
   # --- KEY 2: Live Compiler & Test Suite Gate (Anti-Green Mirage) ---
+  let cacheEnv = buildBuildCacheEnv(strandDir, cfg)
   let manifestBuildCmd = if manifest != nil and manifest.hasKey("build_command"): manifest["build_command"].getStr() else: ""
   let effectiveBuildCmd = if buildCmdParam.len > 0: buildCmdParam
                           elif manifestBuildCmd.len > 0: manifestBuildCmd
@@ -1345,7 +1346,7 @@ proc doBraidGate*(
     if effectiveBuildCmd.len > 0:
       res["build_command"] = %effectiveBuildCmd
       let (bOut, bCode, bTimedOut, bElapsedSec) = try:
-        execCmdExWithTimeout(effectiveBuildCmd, timeoutSec = effectiveTimeout, workingDir = strandDir)
+        execCmdExWithTimeout(effectiveBuildCmd, timeoutSec = effectiveTimeout, workingDir = strandDir, envOverrides = cacheEnv)
       except CatchableError as e:
         (e.msg, 1, false, 0.0)
       res["build_duration_ms"] = %(bElapsedSec * 1000.0)
@@ -1380,12 +1381,15 @@ proc doBraidGate*(
       return finishGate(res, ExitGateRedMirage)
 
     res["test_command"] = %testCmd
+    var skelEnv = cacheEnv
+    skelEnv.add(("NIMTEST_NO_COLOR", "1"))
+    skelEnv.add(("NIMTEST_OUTPUT_LVL", "PRINT_ALL"))
     let (tOut, tCode, timedOut, elapsedSec) = try:
       execCmdExWithTimeout(
         testCmd,
         timeoutSec = effectiveTimeout,
         workingDir = strandDir,
-        envOverrides = @[("NIMTEST_NO_COLOR", "1"), ("NIMTEST_OUTPUT_LVL", "PRINT_ALL")],
+        envOverrides = skelEnv,
         envUnset = @["NIMTEST_ABORT_ON_ERROR"]
       )
     except CatchableError as e:
@@ -1500,7 +1504,7 @@ proc doBraidGate*(
     if testCmd.len > 0:
       res["test_command"] = %testCmd
       let (tOut, tCode, timedOut, elapsedSec) = try:
-        execCmdExWithTimeout(testCmd, timeoutSec = effectiveTimeout, workingDir = strandDir)
+        execCmdExWithTimeout(testCmd, timeoutSec = effectiveTimeout, workingDir = strandDir, envOverrides = cacheEnv)
       except CatchableError as e:
         (e.msg, 1, false, 0.0)
       testOutput = tOut

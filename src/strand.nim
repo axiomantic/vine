@@ -2,7 +2,7 @@
 # Strand (workspace) provisioning, listing, and lifecycle management for Braid.
 
 import std/[os, osproc, strutils, json, times, tables, sets, algorithm]
-import config, redis_client, journal
+import config, redis_client, journal, cache
 
 type
   StrandManifest* = object
@@ -287,13 +287,38 @@ proc doStrandNew*(
     envrcLines.add("export PROJECT_ROOT=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\"")
     envrcLines.add("export CACHE_ROOT=\"${XDG_CACHE_HOME:-$HOME/.cache}/dev-workspaces/$(basename \"$PROJECT_ROOT\")\"")
     envrcLines.add("mkdir -p \"$CACHE_ROOT\"")
-    envrcLines.add("if command -v ccache >/dev/null 2>&1; then")
-    envrcLines.add("    export CCACHE_BASEDIR=\"$(dirname \"$PROJECT_ROOT\")\"")
-    envrcLines.add("    export CCACHE_NOHASHDIR=1")
-    envrcLines.add("fi")
-    envrcLines.add("[ -f \"$PROJECT_ROOT/Cargo.toml\" ] && export CARGO_TARGET_DIR=\"$CACHE_ROOT/cargo-target\"")
-    envrcLines.add("export UV_LINK_MODE=\"clone\"")
-    envrcLines.add("export NIMCACHE=\"$CACHE_ROOT/nimcache\"")
+    if cfg.cacheEnabled:
+      let shimDir = getCcacheShimDir()
+      when defined(posix):
+        if cfg.cacheCcache != "off" and findExe("ccache").len > 0:
+          discard ensureCcacheShims(shimDir)
+      let prefixFlag = resolvePrefixMapFlag(cfg.cachePrefixMap)
+      if cfg.cacheCcache != "off":
+        envrcLines.add("if command -v ccache >/dev/null 2>&1; then")
+        envrcLines.add("    export CCACHE_BASEDIR=\"$PROJECT_ROOT\"")
+        envrcLines.add("    export CCACHE_NOHASHDIR=1")
+        envrcLines.add("    export CMAKE_C_COMPILER_LAUNCHER=ccache")
+        envrcLines.add("    export CMAKE_CXX_COMPILER_LAUNCHER=ccache")
+        envrcLines.add("    export VINE_CCACHE_BIN=\"$(command -v ccache)\"")
+        envrcLines.add("    export VINE_SRC_ROOT=\"$PROJECT_ROOT\"")
+        envrcLines.add("    export VINE_SRC_REALROOT=\"$(cd \"$PROJECT_ROOT\" && pwd -P)\"")
+        envrcLines.add("    export VINE_PREFIX_MAP_FLAG=" & quoteShell(prefixFlag))
+        envrcLines.add("    VINE_SHIM_DIR=" & quoteShell(shimDir))
+        envrcLines.add("    if [ -d \"$VINE_SHIM_DIR\" ]; then")
+        envrcLines.add("        case \":$PATH:\" in *\":$VINE_SHIM_DIR:\"*) ;; *) export PATH=\"$VINE_SHIM_DIR:$PATH\" ;; esac")
+        envrcLines.add("    fi")
+        envrcLines.add("fi")
+      if cfg.cacheSccache != "off":
+        envrcLines.add("if [ -f \"$PROJECT_ROOT/Cargo.toml\" ]; then")
+        envrcLines.add("    if command -v sccache >/dev/null 2>&1; then")
+        envrcLines.add("        export RUSTC_WRAPPER=\"$(command -v sccache)\"")
+        envrcLines.add("    else")
+        envrcLines.add("        export CARGO_TARGET_DIR=\"$CACHE_ROOT/cargo-target\"")
+        envrcLines.add("    fi")
+        envrcLines.add("fi")
+      else:
+        envrcLines.add("[ -f \"$PROJECT_ROOT/Cargo.toml\" ] && export CARGO_TARGET_DIR=\"$CACHE_ROOT/cargo-target\"")
+      envrcLines.add("export UV_LINK_MODE=\"clone\"")
     writeFile(envrcPath, envrcLines.join("\n") & "\n")
 
     # Add .envrc to strand-local git exclude so 'git add -A' inside the strand never stages synthesized .envrc
