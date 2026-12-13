@@ -176,6 +176,24 @@ proc buildStrandNotificationPayload*(
     if mergeTreeSha.len > 0: payload["merge_tree_sha"] = %mergeTreeSha
     if details != nil and details.hasKey("gate_report_path") and details["gate_report_path"].getStr("").len > 0:
       payload["gate_report_path"] = details["gate_report_path"]
+    var traceRefVal: JsonNode = nil
+    if details != nil and details.hasKey("trace_ref") and details["trace_ref"].kind != JNull:
+      traceRefVal = details["trace_ref"]
+    elif manifest != nil and manifest.hasKey("trace_ref") and manifest["trace_ref"].kind != JNull:
+      traceRefVal = manifest["trace_ref"]
+    if traceRefVal != nil:
+      if traceRefVal.kind == JString:
+        let s = traceRefVal.getStr("").strip()
+        if s.len > 0:
+          try: payload["trace_ref"] = parseJson(s)
+          except CatchableError: payload["trace_ref"] = %s
+      else:
+        payload["trace_ref"] = traceRefVal
+    let traceRefSha = if details != nil and details.hasKey("trace_ref_sha256"): details["trace_ref_sha256"].getStr("")
+                      elif manifest != nil and manifest.hasKey("trace_ref_sha256"): manifest["trace_ref_sha256"].getStr("")
+                      else: ""
+    if traceRefSha.len > 0:
+      payload["trace_ref_sha256"] = %traceRefSha
 
   of "AUDIT_RATIFIED":
     subject = "AUDIT_RATIFIED: " & taskId & " (Key 3 Gate Passed)"
@@ -197,6 +215,20 @@ proc buildStrandNotificationPayload*(
                    elif manifest != nil and manifest.hasKey("findings"): manifest["findings"].getStr("")
                    else: ""
     if findings.len > 0: payload["findings"] = %findings
+    var defectsNode: JsonNode = nil
+    if details != nil and details.hasKey("defect_codes") and details["defect_codes"].kind == JArray and details["defect_codes"].len > 0:
+      defectsNode = details["defect_codes"]
+    elif manifest != nil and manifest.hasKey("defect_codes"):
+      if manifest["defect_codes"].kind == JArray and manifest["defect_codes"].len > 0:
+        defectsNode = manifest["defect_codes"]
+      elif manifest["defect_codes"].kind == JString and manifest["defect_codes"].getStr("").strip().len > 0:
+        try:
+          let parsed = parseJson(manifest["defect_codes"].getStr(""))
+          if parsed.kind == JArray and parsed.len > 0:
+            defectsNode = parsed
+        except CatchableError: discard
+    if defectsNode != nil:
+      payload["defect_codes"] = defectsNode
 
   of "STRAND_WOVEN":
     subject = "STRAND_WOVEN: " & taskId & " (Trunk Integration Complete)"

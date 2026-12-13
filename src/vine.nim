@@ -24,8 +24,8 @@ proc printHelp*() =
   echo "  vine status [task_id|path] [--dir <path>] [--json]"
   echo "  vine collisions [--repo <path>] [--json]"
   echo "  vine gate [branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--submit] [--author <name>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--timeout <sec>] [--skip-tests] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--skeleton] [--ensure-unreleased] [--test-command <cmd>] [--json] [-- <command...>]"
-  echo "  vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <name>] [--commit <msg>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--skeleton] [--listen] [--timeout <sec>] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--test-command <cmd>] [--no-notify] [--json]"
-  echo "  vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--auditor <name>] [--ticket <hex>] [--evidence <text>] [--reason <text>] [--notes <text>] [--findings <file>] [--since-last-reject] [--dir <path>] [--force] [--listen] [--no-notify] [--json]"
+  echo "  vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <name>] [--commit <msg>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--trace-ref <path|json>] [--skeleton] [--listen] [--timeout <sec>] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--test-command <cmd>] [--no-notify] [--json]"
+  echo "  vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--auditor <name>] [--ticket <hex>] [--evidence <text>] [--reason <text>] [--defect <tag>] [--notes <text>] [--findings <file>] [--since-last-reject] [--dir <path>] [--force] [--listen] [--no-notify] [--json]"
   echo "  vine sync [--dir <path>] [--base <ref>] [--parent <ref>] [--rebase]"
   echo "  vine weave [branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--force] [--timeout <sec>] [--allow-no-tests] [--allow-no-changelog] [--allow-unaudited] [--test-command <cmd>] [--no-notify]"
   echo "  vine changelog [entry] [--dir <path>] [--section <sec>] [--ensure-unreleased] [--check]"
@@ -119,7 +119,7 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --json                   Output gate results as JSON"
     return true
   of "submit":
-    echo "Usage: vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <agent_id>] [--commit <msg>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--listen] [--timeout <sec>] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--allow-role-id] [--skeleton] [--test-command <cmd>] [--no-notify] [--json]"
+    echo "Usage: vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <agent_id>] [--commit <msg>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--trace-ref <path|json>] [--listen] [--timeout <sec>] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--allow-role-id] [--skeleton] [--test-command <cmd>] [--no-notify] [--json]"
     echo ""
     echo "Options:"
     echo "  --task, --task-id        Target task ID (can be run from canonical repo root)"
@@ -130,6 +130,7 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --own <paths>            Owned relative path/glob write-set (comma-separated or repeatable)"
     echo "  --seal <paths>           Sealed contract relative path/glob (comma-separated or repeatable)"
     echo "  --build-command <cmd>    Phase 1 compile/typecheck command for --skeleton"
+    echo "  --trace-ref <path|json>  Optional JSON file path or inline JSON object with advisory execution proof"
     echo "  --listen, -l             Arm single-shot rhizo listener after submission"
     echo "  --timeout, -t <sec>      Test timeout in seconds"
     echo "  --allow-no-tests         Allow passing without test runner"
@@ -142,7 +143,7 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --json                   Output submission result as JSON"
     return true
   of "audit":
-    echo "Usage: vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--auditor <agent_id>] [--ticket <hex>] [--evidence <text>] [--notes <text>] [--reason <text>] [--findings <file>] [--since-last-reject] [--dir <path>] [--allow-role-id] [--no-notify] [--json]"
+    echo "Usage: vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--auditor <agent_id>] [--ticket <hex>] [--evidence <text>] [--notes <text>] [--reason <text>] [--defect <tag>] [--findings <file>] [--since-last-reject] [--dir <path>] [--allow-role-id] [--no-notify] [--json]"
     echo ""
     echo "Options:"
     echo "  --task, --task-id        Target task ID"
@@ -152,6 +153,7 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --evidence <text>        Substantive verification evidence citing changed files and symbols (strictly required for approve)"
     echo "  --notes <text>           Approval or review notes (alias for --evidence)"
     echo "  --reason <text>          Rejection reason (strictly required for reject)"
+    echo "  --defect <tag>           Structured defect tag on reject (repeatable, arbitrary non-empty string)"
     echo "  --allow-role-id          Allow generic role titles as auditor ID"
     echo "  --force                  Bypass delivery ticket verification (reject only; banned on approve)"
     echo "  --listen, -l             Arm single-shot rhizo listener after audit completion"
@@ -592,6 +594,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     var timeoutSec = 0.0
     var testCmd = ""
     var buildCmd = ""
+    var traceRef = ""
     var ownPaths: seq[string] = @[]
     var sealPaths: seq[string] = @[]
     var allowRoleId = false
@@ -634,6 +637,9 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a == "--build-command" and i + 1 < args.len:
         buildCmd = args[i+1]; inc i
       elif a.startsWith("--build-command="): buildCmd = a[16..^1]
+      elif a == "--trace-ref" and i + 1 < args.len:
+        traceRef = args[i+1]; inc i
+      elif a.startsWith("--trace-ref="): traceRef = a[12..^1]
       elif a == "--own" and i + 1 < args.len:
         appendCsvOption(ownPaths, args[i+1]); inc i
       elif a.startsWith("--own="): appendCsvOption(ownPaths, a[6..^1])
@@ -659,7 +665,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         target = a
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine submit")
-        stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --author (--agent, --worker, --agent-id, --id), --commit (-m, --message), --dir (-d), --own, --seal, --build-command, --test-command, --timeout (-t), --listen (-l), --allow-no-tests, --allow-test-only, --allow-no-changelog, --allow-defeat-devices, --allow-role-id, --skeleton, --no-notify, --json")
+        stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --author (--agent, --worker, --agent-id, --id), --commit (-m, --message), --dir (-d), --own, --seal, --build-command, --trace-ref, --test-command, --timeout (-t), --listen (-l), --allow-no-tests, --allow-test-only, --allow-no-changelog, --allow-defeat-devices, --allow-role-id, --skeleton, --no-notify, --json")
         quit(2)
       inc i
     let effectiveTarget = if target.len > 0: target else: strandDir
@@ -680,7 +686,8 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       baseRefParam = baseRef,
       ownPathsParam = ownPaths,
       sealPathsParam = sealPaths,
-      buildCmdParam = buildCmd
+      buildCmdParam = buildCmd,
+      traceRefParam = traceRef
     )
     if jsonOut:
       echo pretty(res)
@@ -691,6 +698,8 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         echo "  Author    : " & res{"author"}.getStr("")
         echo "  Gate Token: " & res{"gate_token"}.getStr("")
         echo "  Path      : " & res{"strand_path"}.getStr("")
+        if res.hasKey("trace_ref_sha256") and res["trace_ref_sha256"].getStr("").len > 0:
+          echo "  Trace Ref : " & res{"trace_ref_sha256"}.getStr("")
         if res.hasKey("is_skeleton") and res["is_skeleton"].getBool(false):
           echo "  Skeleton  : Contract Skeleton Mode (Two-Phase Red-Before-Green + Sealed)"
         if res.hasKey("commit"):
@@ -734,7 +743,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
 
   of "audit":
     if args.len < 2:
-      stderr.writeLine("Usage: vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--auditor <name>] [--ticket <hex>] [--force] [--listen] [--evidence <text>] [--reason <text>] [--notes <text>] [--findings <file>] [--dir <path>] [--json]")
+      stderr.writeLine("Usage: vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--auditor <name>] [--ticket <hex>] [--force] [--listen] [--evidence <text>] [--reason <text>] [--defect <tag>] [--notes <text>] [--findings <file>] [--dir <path>] [--json]")
       quit(1)
     let subaction = args[1].toLowerAscii
     if subaction == "set-ticket":
@@ -769,6 +778,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     var notes = ""
     var evidence = ""
     var findingsFile = ""
+    var defectCodes: seq[string] = @[]
     var ticket = ""
     var force = false
     var listen = false
@@ -813,6 +823,9 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a == "--reason" and i + 1 < args.len:
         reason = args[i+1]; inc i
       elif a.startsWith("--reason="): reason = a[9..^1]
+      elif a == "--defect" and i + 1 < args.len:
+        defectCodes.add(args[i+1]); inc i
+      elif a.startsWith("--defect="): defectCodes.add(a[9..^1])
       elif a == "--findings" and i + 1 < args.len:
         let val = args[i+1]; inc i
         if fileExists(val): findingsFile = val
@@ -843,7 +856,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         if subaction in ["approve", "ratify"]:
           stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --auditor (--agent, --agent-id, --id), --ticket (--token), --evidence (--notes), --dir (-d), --listen (-l), --allow-role-id, --force (-f), --json")
         elif subaction == "reject":
-          stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --auditor (--agent, --agent-id, --id), --ticket (--token), --reason (--notes, --findings), --dir (-d), --listen (-l), --allow-role-id, --force (-f), --json")
+          stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --auditor (--agent, --agent-id, --id), --ticket (--token), --reason (--notes, --findings), --defect, --dir (-d), --listen (-l), --allow-role-id, --force (-f), --json")
         else:
           stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --dir (-d), --since-last-reject, --json")
         quit(2)
@@ -865,7 +878,8 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       listenParam = false,
       allowRoleId = allowRoleId,
       baseRefParam = baseRef,
-      sinceLastReject = sinceLastReject
+      sinceLastReject = sinceLastReject,
+      defectsParam = defectCodes
     )
     if jsonOut:
       echo pretty(res)
@@ -904,6 +918,9 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
             for p in res["sealed_paths"]: spList.add(p.getStr())
             echo "  Sealed Paths      : " & spList.join(", ")
           echo "  Stamped in Redis  : Yes (ready for 'vine audit approve')"
+          if res.hasKey("attached_execution_proof") and res["attached_execution_proof"].getStr("").len > 0:
+            echo "--------------------------------------------------------------------------------"
+            echo res["attached_execution_proof"].getStr("")
           echo "--------------------------------------------------------------------------------"
           echo "[KEY 3 SIX-PILLAR & ANTI-HEURISTIC AUDIT RUBRIC]"
           echo res.getOrDefault("audit_rubric").getStr(Key3AuditRubric)
@@ -930,6 +947,10 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
             echo "  Task ID    : " & res{"task_id"}.getStr("")
             echo "  Auditor    : " & res{"auditor"}.getStr("")
             echo "  Reason     : " & res{"rejection_reason"}.getStr("")
+            if res.hasKey("defect_codes") and res["defect_codes"].kind == JArray and res["defect_codes"].len > 0:
+              var dList: seq[string] = @[]
+              for dc in res["defect_codes"]: dList.add(dc.getStr(""))
+              echo "  Defects    : " & dList.join(", ")
             if res.hasKey("notification") and res["notification"].hasKey("primary_mode"):
               let nm = res["notification"]
               echo "  Notified   : " & nm{"primary_mode"}.getStr("") & " (" & nm{"primary_target"}.getStr("") & ")"

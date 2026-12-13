@@ -727,6 +727,170 @@ proc nextAuditRound*(reportDir: string): int =
           discard
   return maxRound + 1
 
+proc sanitizeInlineMarkdown(s: string): string =
+  result = s.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").strip()
+
+proc resolveTraceRef*(raw: string): tuple[
+  ok: bool,
+  node: JsonNode,
+  compactJson: string,
+  sha256Hex: string,
+  traceUrl: string,
+  err: string
+] =
+  let trimmed = raw.strip()
+  if trimmed.len == 0:
+    return (true, nil, "", "", "", "")
+
+  var jsonText = ""
+  if trimmed.startsWith("{"):
+    jsonText = trimmed
+  else:
+    if not fileExists(trimmed):
+      return (false, nil, "", "", "", "Invalid --trace-ref: file not found '" & trimmed & "' (pass an existing JSON file path or an inline JSON object starting with '{')")
+    try:
+      jsonText = readFile(trimmed)
+    except CatchableError as e:
+      return (false, nil, "", "", "", "Invalid --trace-ref: failed to read file '" & trimmed & "': " & e.msg)
+
+  var parsed: JsonNode = nil
+  try:
+    parsed = parseJson(jsonText)
+  except CatchableError as e:
+    return (false, nil, "", "", "", "Invalid --trace-ref JSON: " & e.msg)
+
+  let compactJson = $parsed
+  let digest = sha256(compactJson)
+  var traceUrl = ""
+  if parsed.kind == JObject and parsed.hasKey("trace_url") and parsed["trace_url"].kind == JString:
+    traceUrl = sanitizeInlineMarkdown(parsed["trace_url"].getStr(""))
+  return (true, parsed, compactJson, digest, traceUrl, "")
+
+proc normalizeDefectCodes*(raw: seq[string]): seq[string] =
+  result = @[]
+  for item in raw:
+    let clean = item.strip()
+    if clean.len > 0 and clean notin result:
+      result.add(clean)
+
+proc extractTraceRefFromNode(node: JsonNode): tuple[traceNode: JsonNode, sha256Hex: string] =
+  result = (nil, "")
+  if node == nil or node.kind != JObject:
+    return
+  if node.hasKey("trace_ref") and node["trace_ref"].kind != JNull:
+    let rawNode = node["trace_ref"]
+    if rawNode.kind == JString:
+      let s = rawNode.getStr("").strip()
+      if s.len > 0:
+        try:
+          result.traceNode = parseJson(s)
+        except CatchableError:
+          result.traceNode = %s
+    else:
+      result.traceNode = rawNode
+  if node.hasKey("trace_ref_sha256") and node["trace_ref_sha256"].kind == JString:
+    result.sha256Hex = node["trace_ref_sha256"].getStr("").strip()
+  if result.sha256Hex.len == 0 and result.traceNode != nil:
+    result.sha256Hex = sha256($result.traceNode)
+
+proc formatTraceRefMarkdown*(traceNode: JsonNode, sha256Hex: string): string =
+  if traceNode == nil and sha256Hex.len == 0:
+    return ""
+  let effSha = if sha256Hex.len > 0: sha256Hex
+               elif traceNode != nil: sha256($traceNode)
+               else: ""
+  var lines = @[
+    "## Attached Execution Proof",
+    ""
+  ]
+  if effSha.len > 0:
+    lines.add("- **SHA-256**: `" & sanitizeInlineMarkdown(effSha) & "`")
+
+  var renderedKnown = false
+  if traceNode != nil and traceNode.kind == JObject:
+    if traceNode.hasKey("trace_url") and traceNode["trace_url"].kind == JString:
+      let url = sanitizeInlineMarkdown(traceNode["trace_url"].getStr(""))
+      if url.len > 0:
+        lines.add("- **Trace URL**: " & url)
+        renderedKnown = true
+
+    if traceNode.hasKey("receipts") and traceNode["receipts"].kind == JArray:
+      renderedKnown = true
+      lines.add("- **Receipts**: " & $traceNode["receipts"].len)
+      for item in traceNode["receipts"]:
+        if item.kind == JObject:
+          let rid = sanitizeInlineMarkdown(item.getOrDefault("id").getStr(""))
+          let goal = sanitizeInlineMarkdown(item.getOrDefault("goal").getStr(""))
+          var digest = sanitizeInlineMarkdown(item.getOrDefault("digest_16").getStr(""))
+          if digest.len == 0:
+            digest = sanitizeInlineMarkdown(item.getOrDefault("digest").getStr(""))
+          if digest.len == 0:
+            digest = sanitizeInlineMarkdown(item.getOrDefault("sha256").getStr(""))
+          var parts: seq[string] = @[]
+          if rid.len > 0: parts.add("`" & rid & "`")
+          if goal.len > 0: parts.add("(" & goal & ")")
+          if digest.len > 0: parts.add("`" & digest & "`")
+          if item.hasKey("targets") and item["targets"].kind == JArray and item["targets"].len > 0:
+            var targets: seq[string] = @[]
+            for t in item["targets"]:
+              let ts = sanitizeInlineMarkdown(if t.kind == JString: t.getStr("") else: $t)
+              if ts.len > 0: targets.add(ts)
+            if targets.len > 0:
+              parts.add("[" & targets.join(", ") & "]")
+          let summary = if parts.len > 0: parts.join(" ") else: "`" & sanitizeInlineMarkdown($item) & "`"
+          lines.add("  - " & summary)
+        else:
+          lines.add("  - `" & sanitizeInlineMarkdown($item) & "`")
+
+    if traceNode.hasKey("holes") and traceNode["holes"].kind == JObject:
+      renderedKnown = true
+      let holes = traceNode["holes"]
+      var hParts: seq[string] = @[]
+      if holes.hasKey("resolved_count"): hParts.add("resolved=" & $holes["resolved_count"])
+      if holes.hasKey("open_count"): hParts.add("open=" & $holes["open_count"])
+      if holes.hasKey("challenged_count"): hParts.add("challenged=" & $holes["challenged_count"])
+      if hParts.len > 0:
+        lines.add("- **Holes**: " & hParts.join(", "))
+      else:
+        lines.add("- **Holes**: `" & sanitizeInlineMarkdown($holes) & "`")
+
+    if traceNode.hasKey("ast_footprint") and traceNode["ast_footprint"].kind == JObject:
+      renderedKnown = true
+      let fp = traceNode["ast_footprint"]
+      var fpParts: seq[string] = @[]
+      if fp.hasKey("symbols_touched") and fp["symbols_touched"].kind == JArray:
+        var syms: seq[string] = @[]
+        for s in fp["symbols_touched"]:
+          let ss = sanitizeInlineMarkdown(if s.kind == JString: s.getStr("") else: $s)
+          if ss.len > 0: syms.add(ss)
+        fpParts.add("symbols=[" & syms.join(", ") & "]")
+      if fp.hasKey("negative_controls") and fp["negative_controls"].kind == JArray:
+        var ncs: seq[string] = @[]
+        for nc in fp["negative_controls"]:
+          if nc.kind == JObject:
+            let cmd = sanitizeInlineMarkdown(nc.getOrDefault("cmd").getStr(""))
+            if nc.hasKey("exit_code"):
+              ncs.add(cmd & " (exit " & $nc["exit_code"] & ")")
+            elif cmd.len > 0:
+              ncs.add(cmd)
+          else:
+            ncs.add(sanitizeInlineMarkdown($nc))
+        fpParts.add("negative_controls=[" & ncs.join(", ") & "]")
+      if fpParts.len > 0:
+        lines.add("- **AST Footprint**: " & fpParts.join("; "))
+      else:
+        lines.add("- **AST Footprint**: `" & sanitizeInlineMarkdown($fp) & "`")
+
+  if traceNode != nil and not renderedKnown:
+    let compact = $traceNode
+    let fence = if compact.contains("```"): "````" else: "```"
+    lines.add("")
+    lines.add(fence & "json")
+    lines.add(compact)
+    lines.add(fence)
+
+  return lines.join("\n")
+
 proc writeAuditMarkdownReport*(
   project: string,
   taskId: string,
@@ -778,6 +942,14 @@ proc writeAuditMarkdownReport*(
   if verdict == "AUDIT_REJECTED":
     let reason = resolveField(auditRes, manifest, "rejection_reason", "(none)")
     lines.add(reason)
+    if auditRes != nil and auditRes.hasKey("defect_codes") and auditRes["defect_codes"].kind == JArray and auditRes["defect_codes"].len > 0:
+      var tags: seq[string] = @[]
+      for item in auditRes["defect_codes"]:
+        let t = sanitizeInlineMarkdown(item.getStr(""))
+        if t.len > 0: tags.add(t)
+      if tags.len > 0:
+        lines.add("")
+        lines.add("- **Defect Codes**: " & tags.join(", "))
     let findings = formatGateField(auditRes, "findings", "")
     if findings.len > 0:
       lines.add("")
@@ -787,6 +959,14 @@ proc writeAuditMarkdownReport*(
   else:
     let evidence = formatGateField(auditRes, "evidence", "(none)")
     lines.add(evidence)
+
+  var traceInfo = extractTraceRefFromNode(auditRes)
+  if traceInfo.traceNode == nil and traceInfo.sha256Hex.len == 0:
+    traceInfo = extractTraceRefFromNode(manifest)
+  let proofSection = formatTraceRefMarkdown(traceInfo.traceNode, traceInfo.sha256Hex)
+  if proofSection.len > 0:
+    lines.add("")
+    lines.add(proofSection)
   lines.add("")
 
   let content = lines.join("\n")
@@ -822,8 +1002,15 @@ proc doBraidGate*(
   allowRoleId: bool = false,
   ownPathsParam: seq[string] = @[],
   sealPathsParam: seq[string] = @[],
-  buildCmdParam: string = ""
+  buildCmdParam: string = "",
+  traceRefParam: string = ""
 ): tuple[output: JsonNode, exitCode: int] =
+  let traceRef = resolveTraceRef(traceRefParam)
+  if not traceRef.ok:
+    var errObj = newJObject()
+    errObj["status"] = %"error"
+    errObj["error"] = %traceRef.err
+    return (errObj, 1)
   var strandDir = if strandDirParam.len > 0: strandDirParam.normalizedPath else: getCurrentDir()
   var manifest = findStrandManifest(if strandDirParam.len > 0: strandDirParam else: branchParam)
   if manifest == nil and strandDirParam.len == 0:
@@ -910,6 +1097,17 @@ proc doBraidGate*(
                         "Submitted strand " & reportTaskId & " (Keys 1 & 2 passed)"
                       else:
                         "Gate failed for strand " & reportTaskId & " (" & outRes.getOrDefault("status").getStr("error") & ")"
+      var journalDetails = %*{
+        "merge_tree_sha": outRes.getOrDefault("merge_tree_sha").getStr(""),
+        "test_command": outRes.getOrDefault("test_command").getStr(""),
+        "duration_ms": totalDurationMs,
+        "gate_token": outRes.getOrDefault("gate_token").getStr(""),
+        "report_path": reportPath
+      }
+      if code == 0 and traceRef.sha256Hex.len > 0:
+        journalDetails["trace_ref_sha256"] = %traceRef.sha256Hex
+        if traceRef.traceUrl.len > 0:
+          journalDetails["trace_url"] = %traceRef.traceUrl
       appendJournalEvent(
         event = evName,
         project = projectName,
@@ -917,13 +1115,7 @@ proc doBraidGate*(
         seedId = effSeedId,
         agent = effAgent,
         summary = evSummary,
-        details = %*{
-          "merge_tree_sha": outRes.getOrDefault("merge_tree_sha").getStr(""),
-          "test_command": outRes.getOrDefault("test_command").getStr(""),
-          "duration_ms": totalDurationMs,
-          "gate_token": outRes.getOrDefault("gate_token").getStr(""),
-          "report_path": reportPath
-        },
+        details = journalDetails,
         metaAgents = [effAgent]
       )
     return (outRes, code)
@@ -1611,6 +1803,11 @@ proc doBraidGate*(
       extraObj["test_command"] = %testCmdParam
     elif res.hasKey("test_command") and res["test_command"].getStr().len > 0:
       extraObj["test_command"] = res["test_command"]
+    if traceRef.compactJson.len > 0:
+      extraObj["trace_ref"] = %traceRef.compactJson
+      extraObj["trace_ref_sha256"] = %traceRef.sha256Hex
+      res["trace_ref"] = traceRef.node
+      res["trace_ref_sha256"] = %traceRef.sha256Hex
     if submit:
       var effAuthor = resolveStrandAuthor(authorParam, strandDir, manifest)
       if effAuthor.len == 0:
@@ -1655,6 +1852,9 @@ proc doBraidGate*(
       return finishGate(errObj, 1)
     res["status"] = %"ready_for_audit"
     res["author"] = %effAuthor
+    if traceRef.node != nil:
+      res["trace_ref"] = traceRef.node
+      res["trace_ref_sha256"] = %traceRef.sha256Hex
 
   return finishGate(res, 0)
 
@@ -1697,8 +1897,15 @@ proc doStrandSubmit*(
   baseRefParam: string = "",
   ownPathsParam: seq[string] = @[],
   sealPathsParam: seq[string] = @[],
-  buildCmdParam: string = ""
+  buildCmdParam: string = "",
+  traceRefParam: string = ""
 ): tuple[output: JsonNode, exitCode: int] =
+  let traceRef = resolveTraceRef(traceRefParam)
+  if not traceRef.ok:
+    var errObj = newJObject()
+    errObj["status"] = %"error"
+    errObj["error"] = %traceRef.err
+    return (errObj, 1)
   var strandDir = if strandDirParam.len > 0: strandDirParam.normalizedPath else: getCurrentDir()
   var manifest = findStrandManifest(if strandDirParam.len > 0: strandDirParam else: strandDir)
   if manifest != nil and manifest.hasKey("strand_path") and dirExists(manifest["strand_path"].getStr):
@@ -1768,7 +1975,8 @@ proc doStrandSubmit*(
     allowRoleId = allowRoleId,
     ownPathsParam = ownPathsParam,
     sealPathsParam = sealPathsParam,
-    buildCmdParam = buildCmdParam
+    buildCmdParam = buildCmdParam,
+    traceRefParam = traceRefParam
   )
 
   if gateCode != 0:
@@ -1805,6 +2013,9 @@ proc doStrandSubmit*(
       res["commit"] = %autoCommitSha
   if gateRes.hasKey("gate_report_path"):
     res["gate_report_path"] = gateRes["gate_report_path"]
+  if traceRef.node != nil:
+    res["trace_ref"] = traceRef.node
+    res["trace_ref_sha256"] = %traceRef.sha256Hex
 
   let notifyRes = notifyStrandEvent(manifest, "STRAND_SUBMITTED", res, noNotify)
   if notifyRes != nil:
@@ -1913,6 +2124,14 @@ proc doStrandAuditInspect*(
   res["audit_rubric"] = %Key3AuditRubric
   res["last_rejected_commit"] = %lastRejectedCommit
   res["last_rejection_reason"] = %lastRejectionReason
+  let inspectTrace = extractTraceRefFromNode(manifest)
+  if inspectTrace.traceNode != nil:
+    res["trace_ref"] = inspectTrace.traceNode
+  if inspectTrace.sha256Hex.len > 0:
+    res["trace_ref_sha256"] = %inspectTrace.sha256Hex
+  let inspectProofMd = formatTraceRefMarkdown(inspectTrace.traceNode, inspectTrace.sha256Hex)
+  if inspectProofMd.len > 0:
+    res["attached_execution_proof"] = %inspectProofMd
   var effectiveDiff = diffOut
   if sinceLastReject:
     res["since_last_reject"] = %true
@@ -1963,7 +2182,8 @@ proc doStrandAudit*(
   listenParam: bool = false,
   allowRoleId: bool = false,
   baseRefParam: string = "",
-  sinceLastReject: bool = false
+  sinceLastReject: bool = false,
+  defectsParam: seq[string] = @[]
 ): tuple[output: JsonNode, exitCode: int] =
   let normAction = action.toLowerAscii
 
@@ -2082,11 +2302,13 @@ proc doStrandAudit*(
       except CatchableError: discard
 
     let reason = if reasonParam.len > 0: reasonParam else: "Audit failed: defects detected during adversarial review."
+    let defectCodes = normalizeDefectCodes(defectsParam)
+    let defectCodesJson = if defectCodes.len > 0: $(%defectCodes) else: ""
     let (headOut, headCode) = execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse HEAD")
     let rejectedCommit = if headCode == 0: headOut.strip() else: ""
 
     if tid.len > 0:
-      let rejRes = rejectStrandRedis(tid, auditor, auditor, reason, findings, ticketHash = ticketHash, force = forceParam, rejectedCommit = rejectedCommit)
+      let rejRes = rejectStrandRedis(tid, auditor, auditor, reason, findings, ticketHash = ticketHash, force = forceParam, rejectedCommit = rejectedCommit, defectCodesJson = defectCodesJson)
       if rejRes != nil and rejRes.kind == JObject and rejRes.hasKey("error"):
         var errObj = newJObject()
         errObj["status"] = %"audit_violation"
@@ -2101,12 +2323,23 @@ proc doStrandAudit*(
     res["rejection_reason"] = %reason
     res["last_rejection_reason"] = %reason
     res["last_rejected_commit"] = %rejectedCommit
+    if defectCodes.len > 0:
+      res["defect_codes"] = %defectCodes
     if findings.len > 0:
       res["findings"] = %findings
     res["message"] = %"Strand rejected by Adversarial Auditor. Worker must address findings and re-submit."
     attachAuditReport(res, effProject, tid, strandDir, manifest)
     let rejRound = if res.hasKey("audit_round") and res["audit_round"].kind == JInt: res["audit_round"].getInt() else: 0
     let rejReportPath = if res.hasKey("audit_report_path") and res["audit_report_path"].kind == JString: res["audit_report_path"].getStr() else: ""
+    var rejJournalDetails = %*{
+      "audit_round": rejRound,
+      "reason": reason,
+      "last_rejected_commit": rejectedCommit,
+      "audit_token": "",
+      "report_path": rejReportPath
+    }
+    if defectCodes.len > 0:
+      rejJournalDetails["defect_codes"] = %defectCodes
     appendJournalEvent(
       event = "audit_rejected",
       project = effProject,
@@ -2115,13 +2348,7 @@ proc doStrandAudit*(
       agent = author,
       auditor = auditor,
       summary = "Audit rejected for " & tid & " (round " & $rejRound & ") by " & auditor,
-      details = %*{
-        "audit_round": rejRound,
-        "reason": reason,
-        "last_rejected_commit": rejectedCommit,
-        "audit_token": "",
-        "report_path": rejReportPath
-      },
+      details = rejJournalDetails,
       metaAgents = [auditor, author]
     )
     let notifyRes = notifyStrandEvent(manifest, "AUDIT_REJECTED", res, noNotify)

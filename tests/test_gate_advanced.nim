@@ -1274,5 +1274,217 @@ writeFile(getEnv("VINE_EVAL_PROBE_OUT"),
           check weaveProbe.contains("VINE_PREFIX_MAP_FLAG=-fdebug-prefix-map")
           check weaveProbe.contains("PATH=" & shimDir)
 
+  test "vine submit --trace-ref (file & inline JSON) and vine audit reject --defect end-to-end":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+
+      let repo = createTestGitRepo("vine_trace_ref_defect")
+      let projName = repo.splitPath.tail
+      let taskId = "task-trace-defect-" & $getCurrentProcessId()
+      let journalPath = getTempDir() / ("vine_trace_defect_journal_" & $getCurrentProcessId() & ".jsonl")
+      removeFile(journalPath)
+      let prevJournalEnv = getEnv("GARDEN_JOURNAL_PATH", "")
+      putEnv("GARDEN_JOURNAL_PATH", journalPath)
+      defer:
+        if prevJournalEnv.len > 0: putEnv("GARDEN_JOURNAL_PATH", prevJournalEnv)
+        else: delEnv("GARDEN_JOURNAL_PATH")
+        removeFile(journalPath)
+        removeDir(getVineReportDir(projName, taskId))
+        removeDir(repo)
+
+      let passCmd = when defined(windows): "cmd /c echo TRACE_TEST_OK"
+                    else: "sh -c 'echo TRACE_TEST_OK'"
+      writeFile(repo / "vine.toml", "[verification]\ntest_command = \"" & passCmd & "\"\n")
+      gitRun(repo, "add vine.toml")
+      gitRun(repo, "commit -q -m \"chore: configure test command\"")
+
+      let (sRes, sCode) = doStrandNew(
+        taskId = taskId,
+        repoDirParam = repo,
+        branchParam = "strand/" & taskId,
+        forceWorktree = true
+      )
+      check sCode == 0
+      let strandPath = sRes["strand_path"].getStr()
+      defer:
+        discard pruneStrandRedis(taskId)
+        cleanupStrand(repo, strandPath)
+
+      writeFile(strandPath / "proof_target.txt", "v1\n")
+      gitRun(strandPath, "add proof_target.txt")
+      gitRun(strandPath, "commit -q -m \"feat: add proof target\"")
+
+      # 1. Negative controls: malformed inline JSON and missing file path fail cleanly
+      let (badJsonRes, badJsonCode) = doStrandSubmit(
+        strandDirParam = strandPath,
+        authorParam = "vine-worker-trace",
+        allowNoChangelog = true,
+        noNotify = true,
+        traceRefParam = "{not valid json"
+      )
+      check badJsonCode != 0
+      check badJsonRes["status"].getStr() == "error"
+      check badJsonRes["error"].getStr().toLowerAscii.contains("trace-ref")
+
+      let (missingFileRes, missingFileCode) = doStrandSubmit(
+        strandDirParam = strandPath,
+        authorParam = "vine-worker-trace",
+        allowNoChangelog = true,
+        noNotify = true,
+        traceRefParam = getTempDir() / "definitely_missing_trace_ref_99999.json"
+      )
+      check missingFileCode != 0
+      check missingFileRes["status"].getStr() == "error"
+      check missingFileRes["error"].getStr().toLowerAscii.contains("not found")
+
+      # 2. Submit with JSON file path containing holes.open_count = 3 (negative control: must NOT fail gate)
+      let traceFile = getTempDir() / ("vine_trace_ref_" & $getCurrentProcessId() & ".json")
+      let traceObj = %*{
+        "trace_url": "http://127.0.0.1:8080/session/sess-42",
+        "receipts": [
+          {"id": "rcpt-4", "goal": "testFast", "digest_16": "a3f90123456789ab", "targets": ["src/foo.nim"]}
+        ],
+        "holes": {"resolved_count": 2, "open_count": 3, "challenged_count": 1},
+        "ast_footprint": {
+          "symbols_touched": ["fooProc"],
+          "negative_controls": [{"cmd": "nimble testFast", "exit_code": 0}]
+        }
+      }
+      writeFile(traceFile, pretty(traceObj))
+      defer: removeFile(traceFile)
+      let expectedSha = sha256($traceObj)
+
+      let (subRes1, subCode1) = doStrandSubmit(
+        strandDirParam = strandPath,
+        authorParam = "vine-worker-trace",
+        allowNoChangelog = true,
+        noNotify = true,
+        traceRefParam = traceFile
+      )
+      check subCode1 == 0
+      check subRes1["status"].getStr() == "ready_for_audit"
+      check subRes1["trace_ref_sha256"].getStr() == expectedSha
+      check subRes1["trace_ref"]["trace_url"].getStr() == "http://127.0.0.1:8080/session/sess-42"
+      check subRes1["trace_ref"]["holes"]["open_count"].getInt() == 3
+
+      # Verify manifest persistence
+      let persisted = findStrandManifest(strandPath)
+      check persisted != nil
+      check persisted["trace_ref_sha256"].getStr() == expectedSha
+      check persisted.hasKey("trace_ref")
+
+      # Verify STRAND_SUBMITTED notification payload carries trace_ref and trace_ref_sha256
+      let subMsg = buildStrandNotificationPayload(persisted, "STRAND_SUBMITTED", subRes1)
+      check subMsg.payload["trace_ref_sha256"].getStr() == expectedSha
+      check subMsg.payload["trace_ref"]["trace_url"].getStr() == "http://127.0.0.1:8080/session/sess-42"
+
+      # Verify vine audit inspect renders Attached Execution Proof
+      let (inspRes1, inspCode1) = doStrandAuditInspect(strandDirParam = strandPath, taskIdParam = taskId)
+      check inspCode1 == 0
+      check inspRes1["trace_ref_sha256"].getStr() == expectedSha
+      let inspProof = inspRes1["attached_execution_proof"].getStr()
+      check inspProof.contains("## Attached Execution Proof")
+      check inspProof.contains(expectedSha)
+      check inspProof.contains("http://127.0.0.1:8080/session/sess-42")
+      check inspProof.contains("a3f90123456789ab")
+      check inspProof.contains("open=3")
+      check inspProof.contains("fooProc")
+
+      # 3. Reject with repeatable --defect (including duplicate & arbitrary non-CRIT tag)
+      let (rejRes1, rejCode1) = doStrandAudit(
+        action = "reject",
+        strandDirParam = strandPath,
+        auditorParam = "vine-auditor-trace",
+        reasonParam = "Open holes and narrow fix",
+        noNotify = true,
+        defectsParam = @["tag-a", "tag-b", "tag-a", "  custom-defect  ", ""]
+      )
+      check rejCode1 == 0
+      check rejRes1["status"].getStr() == "audit_rejected"
+      check rejRes1["defect_codes"] == %*["tag-a", "tag-b", "custom-defect"]
+
+      # Verify audit-round-1.md and audit-latest.md contain Defect Codes and Attached Execution Proof
+      let round1Path = rejRes1["audit_report_path"].getStr()
+      let latestPath = rejRes1["audit_latest_path"].getStr()
+      check fileExists(round1Path)
+      check fileExists(latestPath)
+      let round1Md = readFile(round1Path)
+      check round1Md.contains("- **Defect Codes**: tag-a, tag-b, custom-defect")
+      check round1Md.contains("## Attached Execution Proof")
+      check round1Md.contains(expectedSha)
+      check round1Md.contains("http://127.0.0.1:8080/session/sess-42")
+      check round1Md.contains("a3f90123456789ab")
+      check readFile(latestPath) == round1Md
+
+      # Verify AUDIT_REJECTED notification payload carries defect_codes
+      let rejMsg1 = buildStrandNotificationPayload(findStrandManifest(strandPath), "AUDIT_REJECTED", rejRes1)
+      check rejMsg1.payload["defect_codes"] == %*["tag-a", "tag-b", "custom-defect"]
+
+      # 4. Resubmit with generic inline JSON --trace-ref and reject WITHOUT --defect (negative control)
+      writeFile(strandPath / "proof_target.txt", "v2\n")
+      gitRun(strandPath, "add proof_target.txt")
+      gitRun(strandPath, "commit -q -m \"fix: update proof target\"")
+
+      let inlineJson = "{\"ci_run\":42,\"verified\":true}"
+      let expectedInlineSha = sha256(inlineJson)
+      let (subRes2, subCode2) = doStrandSubmit(
+        strandDirParam = strandPath,
+        authorParam = "vine-worker-trace",
+        allowNoChangelog = true,
+        noNotify = true,
+        traceRefParam = inlineJson
+      )
+      check subCode2 == 0
+      check subRes2["trace_ref_sha256"].getStr() == expectedInlineSha
+      check subRes2["trace_ref"]["ci_run"].getInt() == 42
+
+      let (rejRes2, rejCode2) = doStrandAudit(
+        action = "reject",
+        strandDirParam = strandPath,
+        auditorParam = "vine-auditor-trace",
+        reasonParam = "Generic rework without defect tags",
+        noNotify = true
+      )
+      check rejCode2 == 0
+      check not rejRes2.hasKey("defect_codes")
+      let round2Md = readFile(rejRes2["audit_report_path"].getStr())
+      check not round2Md.contains("- **Defect Codes**:")
+      check round2Md.contains("## Attached Execution Proof")
+      check round2Md.contains(expectedInlineSha)
+      check round2Md.contains("\"ci_run\":42")
+
+      let rejMsg2 = buildStrandNotificationPayload(findStrandManifest(strandPath), "AUDIT_REJECTED", rejRes2)
+      check not rejMsg2.payload.hasKey("defect_codes")
+
+      # 5. Verify journal.jsonl recorded trace_ref_sha256, trace_url, and defect_codes accurately
+      check fileExists(journalPath)
+      var foundSubmitWithUrl = false
+      var foundSubmitInline = false
+      var foundRejectWithDefects = false
+      var foundRejectWithoutDefects = false
+      for line in readFile(journalPath).splitLines():
+        if line.strip().len == 0: continue
+        let ev = parseJson(line)
+        let evName = ev["event"].getStr("")
+        let det = ev["details"]
+        if evName == "strand_submitted":
+          if det.getOrDefault("trace_ref_sha256").getStr("") == expectedSha and
+             det.getOrDefault("trace_url").getStr("") == "http://127.0.0.1:8080/session/sess-42":
+            foundSubmitWithUrl = true
+          elif det.getOrDefault("trace_ref_sha256").getStr("") == expectedInlineSha and
+               not det.hasKey("trace_url"):
+            foundSubmitInline = true
+        elif evName == "audit_rejected":
+          if det.hasKey("defect_codes") and det["defect_codes"] == %*["tag-a", "tag-b", "custom-defect"]:
+            foundRejectWithDefects = true
+          elif det.getOrDefault("reason").getStr("") == "Generic rework without defect tags" and
+               not det.hasKey("defect_codes"):
+            foundRejectWithoutDefects = true
+      check foundSubmitWithUrl
+      check foundSubmitInline
+      check foundRejectWithDefects
+      check foundRejectWithoutDefects
+
+
 
 

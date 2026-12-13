@@ -868,6 +868,7 @@ elseif action == "reject" then
     local ticket_hash = ARGV[8] or ""
     local force = (ARGV[9] == "1" or string.lower(ARGV[9] or "") == "true")
     local rejected_commit = ARGV[10] or ""
+    local defect_codes = ARGV[11] or ""
 
     sync_alt_ticket_hashes(strand_id, auditor_name)
 
@@ -902,9 +903,7 @@ elseif action == "reject" then
         "audit_ticket_hash", "",
         "notes", notes
     )
-
-    update_strand_state(strand_id, current_state, "REJECTED", project)
-    mirror_strand_fields(strand_id, current_state, "REJECTED", project, {
+    local rej_mirror_fields = {
         state = "REJECTED",
         status = "AUDIT_REJECTED",
         lifecycle_state = "REJECTED",
@@ -916,7 +915,16 @@ elseif action == "reject" then
         last_rejected_commit = rejected_commit,
         audit_ticket_hash = "",
         notes = notes
-    }, nil)
+    }
+    if defect_codes ~= "" then
+        redis.call('HSET', strand_key, "defect_codes", defect_codes)
+        rej_mirror_fields["defect_codes"] = defect_codes
+    else
+        redis.call('HDEL', strand_key, "defect_codes")
+    end
+
+    update_strand_state(strand_id, current_state, "REJECTED", project)
+    mirror_strand_fields(strand_id, current_state, "REJECTED", project, rej_mirror_fields, defect_codes == "" and {"defect_codes"} or nil)
     publish_monitor("reject", strand_id, project, "REJECTED")
 
     return cjson.encode({

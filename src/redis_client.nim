@@ -437,6 +437,7 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
       let ticketHash = if args.len > 5: args[5] else: ""
       let force = if args.len > 6: (args[6] == "1" or args[6].toLowerAscii == "true") else: false
       let rejectedCommit = if args.len > 7: args[7] else: ""
+      let defectCodesJson = if args.len > 8: args[8] else: ""
 
       if not gFallbackStrands.hasKey(strandId):
         var err = newJObject(); err["error"] = %("Strand '" & strandId & "' does not exist"); return err
@@ -463,6 +464,10 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
       s["last_rejected_commit"] = %rejectedCommit
       s["audit_ticket_hash"] = %""
       s["notes"] = %notes
+      if defectCodesJson.len > 0:
+        s["defect_codes"] = %defectCodesJson
+      else:
+        s.delete("defect_codes")
       gFallbackStrands[strandId] = s
       var res = newJObject()
       res["status"] = %"OK"
@@ -858,9 +863,10 @@ proc rejectStrandRedis*(
   notes: string = "",
   ticketHash: string = "",
   force: bool = false,
-  rejectedCommit: string = ""
+  rejectedCommit: string = "",
+  defectCodesJson: string = ""
 ): JsonNode =
-  return evalStrandLua("reject", [strandId, auditorPubkey, auditorName, reason, notes, ticketHash, if force: "1" else: "0", rejectedCommit])
+  return evalStrandLua("reject", [strandId, auditorPubkey, auditorName, reason, notes, ticketHash, if force: "1" else: "0", rejectedCommit, defectCodesJson])
 
 proc setAuditTicketRedis*(strandId, ticketHash: string, auditorName: string = ""): JsonNode =
   return evalStrandLua("set_audit_ticket", [strandId, ticketHash, auditorName])
