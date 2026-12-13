@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Polyform Template Upgrade (`v0.2.2` → `v0.8.1`)**: Adopted Polyform v0.8.1 template standards including branch protection ruleset and script (`.github/rulesets/main-protection.json`, `scripts/protect_repo.py`), onboarding automation (`scripts/onboard.py`), cross-workspace compiler caching (`config.nims`, `.envrc`, `tests/config.nims`), portable wall-clock bounded Nim test runner (`vine.nimble`, `scripts/bounded_run.nim`), dotfile opt-in `.gitignore`, and `just` recipes (`check-nimony`, `fmt`, `check-secrets`, `protect-repo`, `check-protection`, `finish-onboarding`, `update-template`), while preserving all Vine-specific build, test, CI, and documentation customizations.
+
 ## [0.2.33] - 2026-12-12
 
 ### Added
