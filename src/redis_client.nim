@@ -352,7 +352,10 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
       if authorPubkey.len > 0: s["author_pubkey"] = %authorPubkey
       if mergeTreeSha.len > 0: s["merge_tree_sha"] = %mergeTreeSha
       if headCommit.len > 0: s["head_commit"] = %headCommit
-      s.delete("last_gate_error")
+      if s.hasKey("last_gate_error"): s.delete("last_gate_error")
+      if s.hasKey("trace_ref"): s.delete("trace_ref")
+      if s.hasKey("trace_ref_sha256"): s.delete("trace_ref_sha256")
+      if s.hasKey("defect_codes"): s.delete("defect_codes")
       s["inspected_tree_sha"] = %""
       if args.len > 6 and args[6].len > 0:
         if args[6] == "1" or args[6].toLowerAscii == "true":
@@ -466,7 +469,7 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
       s["notes"] = %notes
       if defectCodesJson.len > 0:
         s["defect_codes"] = %defectCodesJson
-      else:
+      elif s.hasKey("defect_codes"):
         s.delete("defect_codes")
       gFallbackStrands[strandId] = s
       var res = newJObject()

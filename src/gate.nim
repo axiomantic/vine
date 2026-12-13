@@ -1987,6 +1987,14 @@ proc doStrandSubmit*(
     let updated = getStrandRedis(tid)
     if updated != nil and updated.kind == JObject:
       manifest = updated
+  if manifest != nil and manifest.kind == JObject:
+    if manifest.hasKey("defect_codes"): manifest.delete("defect_codes")
+    if traceRef.node != nil:
+      manifest["trace_ref"] = %traceRef.compactJson
+      manifest["trace_ref_sha256"] = %traceRef.sha256Hex
+    else:
+      if manifest.hasKey("trace_ref"): manifest.delete("trace_ref")
+      if manifest.hasKey("trace_ref_sha256"): manifest.delete("trace_ref_sha256")
 
   let effProject = resolveProjectName(strandDir, manifest)
 
@@ -2314,6 +2322,14 @@ proc doStrandAudit*(
         errObj["status"] = %"audit_violation"
         errObj["error"] = rejRes["error"]
         return (errObj, ExitGateAuditViolation)
+      let refreshed = getStrandRedis(tid)
+      if refreshed != nil and refreshed.kind == JObject:
+        manifest = refreshed
+    if manifest != nil and manifest.kind == JObject:
+      if defectCodes.len > 0:
+        manifest["defect_codes"] = %defectCodesJson
+      elif manifest.hasKey("defect_codes"):
+        manifest.delete("defect_codes")
 
     var res = newJObject()
     res["status"] = %"audit_rejected"

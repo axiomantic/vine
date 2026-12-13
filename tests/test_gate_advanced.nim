@@ -1437,6 +1437,10 @@ writeFile(getEnv("VINE_EVAL_PROBE_OUT"),
       check subCode2 == 0
       check subRes2["trace_ref_sha256"].getStr() == expectedInlineSha
       check subRes2["trace_ref"]["ci_run"].getInt() == 42
+      # Negative control: re-submit must clear stale Round 1 defect_codes from manifest
+      let postResubmitManifest = findStrandManifest(strandPath)
+      check postResubmitManifest != nil
+      check not postResubmitManifest.hasKey("defect_codes")
 
       let (rejRes2, rejCode2) = doStrandAudit(
         action = "reject",
@@ -1453,10 +1457,53 @@ writeFile(getEnv("VINE_EVAL_PROBE_OUT"),
       check round2Md.contains(expectedInlineSha)
       check round2Md.contains("\"ci_run\":42")
 
-      let rejMsg2 = buildStrandNotificationPayload(findStrandManifest(strandPath), "AUDIT_REJECTED", rejRes2)
+      let postRej2Manifest = findStrandManifest(strandPath)
+      check postRej2Manifest != nil
+      check not postRej2Manifest.hasKey("defect_codes")
+      let rejMsg2 = buildStrandNotificationPayload(postRej2Manifest, "AUDIT_REJECTED", rejRes2)
       check not rejMsg2.payload.hasKey("defect_codes")
 
-      # 5. Verify journal.jsonl recorded trace_ref_sha256, trace_url, and defect_codes accurately
+      # 5. Negative control: re-submit WITHOUT --trace-ref clears stale trace_ref & trace_ref_sha256
+      writeFile(strandPath / "proof_target.txt", "v3\n")
+      gitRun(strandPath, "add proof_target.txt")
+      gitRun(strandPath, "commit -q -m \"fix: update proof target v3\"")
+
+      let (subRes3, subCode3) = doStrandSubmit(
+        strandDirParam = strandPath,
+        authorParam = "vine-worker-trace",
+        allowNoChangelog = true,
+        noNotify = true
+      )
+      check subCode3 == 0
+      check not subRes3.hasKey("trace_ref")
+      check not subRes3.hasKey("trace_ref_sha256")
+      let postSub3Manifest = findStrandManifest(strandPath)
+      check postSub3Manifest != nil
+      check not postSub3Manifest.hasKey("trace_ref")
+      check not postSub3Manifest.hasKey("trace_ref_sha256")
+      let subMsg3 = buildStrandNotificationPayload(postSub3Manifest, "STRAND_SUBMITTED", subRes3)
+      check not subMsg3.payload.hasKey("trace_ref")
+      check not subMsg3.payload.hasKey("trace_ref_sha256")
+
+      let (inspRes3, inspCode3) = doStrandAuditInspect(strandDirParam = strandPath, taskIdParam = taskId)
+      check inspCode3 == 0
+      check not inspRes3.hasKey("trace_ref")
+      check not inspRes3.hasKey("trace_ref_sha256")
+      check not inspRes3.hasKey("attached_execution_proof")
+
+      let (rejRes3, rejCode3) = doStrandAudit(
+        action = "reject",
+        strandDirParam = strandPath,
+        auditorParam = "vine-auditor-trace",
+        reasonParam = "Round 3 check without proof or defects",
+        noNotify = true
+      )
+      check rejCode3 == 0
+      let round3Md = readFile(rejRes3["audit_report_path"].getStr())
+      check not round3Md.contains("## Attached Execution Proof")
+      check not round3Md.contains("- **Defect Codes**:")
+
+      # 6. Verify journal.jsonl recorded trace_ref_sha256, trace_url, and defect_codes accurately
       check fileExists(journalPath)
       var foundSubmitWithUrl = false
       var foundSubmitInline = false
