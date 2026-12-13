@@ -850,6 +850,7 @@ suite "app":
       )
       check emCodeStub == ExitGateEpicIntegration
       check emFailStub["message"].getStr().contains("UNIMPLEMENTED_CONTRACT")
+      check emFailStub["message"].getStr().contains("src/extra.nim")
 
       # Fix epic stub directly on epic/greet-feature, first with failing test -> exit 13 (even with --allow-no-tests / --test-command true)
       discard gitOk(repo, "checkout epic/greet-feature")
@@ -886,6 +887,79 @@ suite "app":
       check gitOk(repo, "rev-parse main") == gitOk(repo, "rev-parse epic/greet-feature")
       let epicSealCleared = getEpicSealRedis("epic-repo", "epic/greet-feature")
       check epicSealCleared["needs_full_gate"].getStr() == "0"
+
+  test "Epic-to-main static marker check skips test paths while rejecting production stubs":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+      # Unit checks for isTestFilePath
+      check isTestFilePath("tests/contract_ast_edit.nim") == true
+      check isTestFilePath("pkg/tests/foo.nim") == true
+      check isTestFilePath("src/__tests__/a.ts") == true
+      check isTestFilePath("pkg/foo_test.go") == true
+      check isTestFilePath("src/foo.spec.ts") == true
+      check isTestFilePath("tests/test_bar.py") == true
+      check isTestFilePath("src/eek/ast_edit.nim") == false
+      check isTestFilePath("src/contest.nim") == false
+      check isTestFilePath("src/latest.nim") == false
+      check isTestFilePath("src/contract.nim") == false
+      check isTestFilePath("scripts/strand.lua") == false
+
+      # End-to-end epic-to-main weave with sealed contract test referencing UNIMPLEMENTED_CONTRACT
+      let repo = createRepo("epic-test-marker-repo")
+      commitFile(repo, "vine.toml", """
+primary_branch = "main"
+
+[verification]
+test_command = "nim r --hints:off -p:src tests/contract_edit.nim"
+""", "add vine.toml")
+      commitFile(repo, "src/edit.nim", "proc applyEdit*(): string = \"init\"\n", "base edit")
+      commitFile(repo, "src/extra.nim", "proc extraOp*(): string = \"ok\"\n", "base extra")
+
+      discard gitOk(repo, "checkout -b epic/test-marker-guard")
+      commitFile(repo, "src/edit.nim", "proc applyEdit*(): string = \"done\"\n", "implement edit")
+      commitFile(repo, "tests/contract_edit.nim", """
+import std/[unittest, strutils]
+import edit
+
+proc callGuarded(): string =
+  try:
+    result = applyEdit()
+  except ValueError as e:
+    if "UNIMPLEMENTED_CONTRACT" in e.msg:
+      raise e
+    raise e
+
+suite "contract edit":
+  test "applyEdit":
+    check callGuarded() == "done"
+""", "sealed contract test referencing marker")
+      commitFile(repo, "src/extra.nim", "proc extraOp*(): string = \"UNIMPLEMENTED_CONTRACT\"\n", "leftover production stub")
+      discard gitOk(repo, "checkout main")
+
+      var sealedHashes = newJObject()
+      sealedHashes["tests/contract_edit.nim"] = %sha256(gitOk(repo, "show epic/test-marker-guard:tests/contract_edit.nim") & "\n")
+      discard sealEpicRedis("epic-test-marker-repo", "epic/test-marker-guard", $sealedHashes, $(% @["tests/contract_edit.nim"]), "skel-1", "1", true)
+
+      # Negative control: leftover marker in production src/extra.nim fails with ExitGateEpicIntegration (13) and names src/extra.nim
+      let (emProdFail, codeProdFail) = doBraidWeave(
+        "epic/test-marker-guard", baseRefParam = "main", strandDirParam = repo
+      )
+      check codeProdFail == ExitGateEpicIntegration
+      check emProdFail["status"].getStr() == "epic_integration_failed"
+      check emProdFail["message"].getStr().contains("UNIMPLEMENTED_CONTRACT")
+      check emProdFail["message"].getStr().contains("src/extra.nim")
+
+      # Removing production stub while keeping UNIMPLEMENTED_CONTRACT guard in sealed tests/contract_edit.nim succeeds
+      discard gitOk(repo, "checkout epic/test-marker-guard")
+      commitFile(repo, "src/extra.nim", "proc extraOp*(): string = \"implemented\"\n", "remove production stub")
+      discard gitOk(repo, "checkout main")
+
+      let (emPass, codePass) = doBraidWeave(
+        "epic/test-marker-guard", baseRefParam = "main", strandDirParam = repo
+      )
+      check codePass == 0
+      check emPass["status"].getStr() == "woven"
+      check gitOk(repo, "rev-parse main") == gitOk(repo, "rev-parse epic/test-marker-guard")
 
   test "Epic-to-trunk honors custom primary_branch = trunk, evalDir vine.toml [verification].test_command, and custom contract_primitives":
     sandbox:

@@ -5,6 +5,27 @@ import std/[os, osproc, strutils, json, times]
 import gate, crypto
 import config, strand, notify, redis_client, process, journal, cache
 
+proc isTestFilePath*(relPath: string): bool =
+  ## Returns true when `relPath` targets a test directory segment (`tests`,
+  ## `test`, `__tests__`) or a standard test filename (`test_*.*`, `*_test.*`,
+  ## `*.test.*`, `*.spec.*`), case-insensitively.
+  let norm = normalizeRelPath(relPath)
+  if norm.len == 0:
+    return false
+  let clean = if norm.endsWith("/"): norm[0 .. ^2] else: norm
+  if clean.len == 0:
+    return false
+  let parts = clean.split('/')
+  for i in 0 ..< parts.len - 1:
+    if parts[i].toLowerAscii in ["tests", "test", "__tests__"]:
+      return true
+  let (_, name, ext) = splitFile(parts[^1].toLowerAscii)
+  if ext.len > 1:
+    if name.startsWith("test_") or name.endsWith("_test") or
+       name.endsWith(".test") or name.endsWith(".spec"):
+      return true
+  return false
+
 proc doBraidWeave*(
   branchParam: string = "",
   baseRefParam: string = "",
@@ -173,21 +194,34 @@ proc doBraidWeave*(
             try: copyDir(srcV, dstV)
             except CatchableError: discard
 
-      # 4. Forbid any configured contract marker in net diff against trunk (excluding markdown docs and vine.toml config declarations)
+      # 4. Forbid any configured contract marker in net diff against trunk (excluding markdown docs, vine.toml config declarations, and test files)
       let evalMarkers = evalCfg.effectiveContractMarkers()
       let (edOut, edCode) = execCmdEx(
-        "git -C " & quoteShell(canonicalRepo) & " diff -U0 " & quoteShell(baseBranch) & "..." & quoteShell(branch) &
+        "git -C " & quoteShell(canonicalRepo) & " -c core.quotepath=false diff -U0 " & quoteShell(baseBranch) & "..." & quoteShell(branch) &
         " -- . " & quoteShell(":(exclude)*.md") & " " & quoteShell(":(exclude)vine.toml") & " " & quoteShell(":(exclude).vine.toml")
       )
       if edCode == 0:
+        var curFile = ""
         for line in edOut.splitLines():
-          if line.startsWith("+") and not line.startsWith("+++"):
+          if line.startsWith("diff --git "):
+            curFile = ""
+          elif line.startsWith("+++ "):
+            var p = line[4 .. ^1]
+            if p.len >= 2 and p[0] == '"' and p[^1] == '"':
+              p = p[1 .. ^2]
+            if p.startsWith("b/"):
+              curFile = p[2 .. ^1]
+            else:
+              curFile = ""
+          elif line.startsWith("+") and not line.startsWith("+++"):
+            if curFile.len > 0 and isTestFilePath(curFile):
+              continue
             for marker in evalMarkers:
               if line.contains(marker):
                 var errObj = newJObject()
                 errObj["status"] = %"epic_integration_failed"
                 errObj["contract_primitives"] = %evalMarkers
-                errObj["message"] = %("Epic Integration Gate failed: contract stub marker '" & marker & "' remains in epic '" & branch & "' diff against '" & baseBranch & "'.")
+                errObj["message"] = %("Epic Integration Gate failed: contract stub marker '" & marker & "' remains in '" & curFile & "' on epic '" & branch & "' diff against '" & baseBranch & "'.")
                 return (errObj, ExitGateEpicIntegration)
 
       # 5. Execute full test command (evalDir config precedes canonical config precedes detectTestCommand; scoped CLI overrides ignored)

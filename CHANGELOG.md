@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Advisory Execution Proof (`--trace-ref`) & Structured Audit Defect Tags (`--defect`) (`src/vine.nim`, `src/gate.nim`, `src/notify.nim`, `src/redis_client.nim`, `scripts/strand.lua`, `tests/test_gate_advanced.nim`)**: Added optional `--trace-ref <path|json>` on `vine submit` to validate and SHA-256 hash opaque JSON execution proofs (file path or inline JSON), persist `trace_ref` and `trace_ref_sha256` on the strand manifest, propagate them to `STRAND_SUBMITTED` notifications and `journal.jsonl` (`trace_ref_sha256` + `trace_url`), and render a compact `## Attached Execution Proof` section in `vine audit inspect` and Key 3 audit Markdown reports (`audit-round-<N>.md` / `audit-latest.md`) without gating on harness-specific fields; added repeatable `--defect <tag>` on `vine audit reject` to record deduplicated arbitrary defect tags as `defect_codes` in JSON output, audit Markdown reports, `AUDIT_REJECTED` notifications, Redis strand state, and `journal.jsonl`.
 
+### Fixed
+- **Epic-to-Trunk Static Contract Marker Check Excludes Test Paths (`src/weave.nim`, `tests/test_contracts_and_gates.nim`)**: Updated Step 4 of `doBraidWeave` to parse `git -c core.quotepath=false diff -U0` file headers and skip static contract marker checks on test paths (`isTestFilePath*`: `tests/`, `test/`, `__tests__/`, `test_*.*`, `*_test.*`, `*.test.*`, `*.spec.*`) so sealed contract tests referencing `UNIMPLEMENTED_CONTRACT` do not block epic-to-trunk weaves, while preserving full static marker checks (including offending file path in error output) on all production files and live test-suite output checks.
+
 ## [0.2.33] - 2026-12-12
 
 ### Added
