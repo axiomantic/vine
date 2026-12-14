@@ -17,6 +17,7 @@ All Vine-controlled environment variables use the canonical `VINE_` prefix.
 | `VINE_CONFIG` | — | Path | *Auto-discovered* | Explicit path to project `vine.toml` configuration file. |
 | `VINE_PRIMARY_BRANCH` | — | String | `main` | Default target branch for gate verification and fast-forward trunk merges. Overrides `vine.toml`. |
 | `VINE_TEST_COMMAND` | — | String | *Auto-detected* | Semantic test/compiler command executed during Key 2 gate checks. Overrides `vine.toml` and CLI flags. |
+| `VINE_EPIC_TEST_COMMAND` | — | String | *Falls back to `test_command`* | Full verification command executed during `epic/*` to primary branch weaves. Overrides `[verification] epic_test_command` in `vine.toml`. |
 | `VINE_VENV_POLICY` | — | Enum | `prompt` | Policy for isolated Python virtual environments inside strands (`prompt`, `auto_yes`, `auto_no`). |
 | `VINE_GATE_TIMEOUT` | `VINE_TEST_TIMEOUT` | Float (seconds) | `180` | Key 2 test timeout. `VINE_GATE_TIMEOUT` is read first, then `VINE_TEST_TIMEOUT`. Overrides `[verification] timeout`; `--timeout/-t` on `vine gate`, `vine submit`, and `vine weave` takes precedence per invocation. |
 | `VINE_CACHE_ENABLED` | — | Boolean | `true` | Master switch for runtime build-cache env injection. Accepts `0`/`false`/`no` and `1`/`true`/`yes`. Overrides `[cache] enabled`. |
@@ -53,6 +54,9 @@ vendor_dirs = ["deps", "vendor", "node_modules", ".zig-cache", "nimbledeps"]
 # Semantic gate command: live test runner or compiler check
 # If omitted, Vine automatically detects ctest, cargo test, pytest, nimble test, or npm test.
 test_command = "pytest -v tests/"
+# Full test command for epic/* to primary branch weaves.
+# Falls back to test_command or auto-detection when unset.
+epic_test_command = "pytest -v tests/ tests_integration/"
 # Test timeout in seconds (default 180)
 timeout = 180
 

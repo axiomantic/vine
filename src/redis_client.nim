@@ -356,6 +356,7 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
       if s.hasKey("trace_ref"): s.delete("trace_ref")
       if s.hasKey("trace_ref_sha256"): s.delete("trace_ref_sha256")
       if s.hasKey("defect_codes"): s.delete("defect_codes")
+      if s.hasKey("verified_test_command"): s.delete("verified_test_command")
       s["inspected_tree_sha"] = %""
       if args.len > 6 and args[6].len > 0:
         if args[6] == "1" or args[6].toLowerAscii == "true":
@@ -728,8 +729,27 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
       rec["needs_full_gate"] = %pending
       rec["pending_reason"] = %reason
       rec["updated_at"] = %nowEpoch
+      if pending == "1":
+        if rec.hasKey("last_verified_tree_sha"): rec.delete("last_verified_tree_sha")
+        if rec.hasKey("last_verified_test_command"): rec.delete("last_verified_test_command")
       gFallbackEpicSeals[key] = rec
       return %*{"status": "OK", "project": project, "epic": epic, "needs_full_gate": pending, "reason": reason, "updated_at": nowEpoch}
+
+    of "record_epic_verification":
+      let project = if args.len > 0: args[0].toLowerAscii else: ""
+      let epic = if args.len > 1: args[1] else: ""
+      if project.len == 0 or epic.len == 0:
+        var err = newJObject(); err["error"] = %"ERR: Missing project or epic for record_epic_verification"; return err
+      let treeSha = if args.len > 2: args[2] else: ""
+      let testCmd = if args.len > 3: args[3] else: ""
+      let key = project & ":" & epic
+      var rec = if gFallbackEpicSeals.hasKey(key): copy(gFallbackEpicSeals[key])
+                else: %*{"status": "OK", "project": project, "epic": epic, "sealed_hashes": {}, "sealed_paths": [], "needs_full_gate": "0"}
+      rec["last_verified_tree_sha"] = %treeSha
+      rec["last_verified_test_command"] = %testCmd
+      rec["verified_at"] = %nowEpoch
+      gFallbackEpicSeals[key] = rec
+      return %*{"status": "OK", "project": project, "epic": epic, "last_verified_tree_sha": treeSha, "last_verified_test_command": testCmd, "verified_at": nowEpoch}
 
     of "sync_base":
       let strandId = if args.len > 0: args[0].toLowerAscii else: ""
@@ -833,6 +853,14 @@ proc markEpicPendingRedis*(
   reason: string = ""
 ): JsonNode =
   return evalStrandLua("mark_epic_pending", [project, epic, pending, reason])
+
+proc recordEpicVerificationRedis*(
+  project: string,
+  epic: string,
+  treeSha: string,
+  testCommand: string
+): JsonNode =
+  return evalStrandLua("record_epic_verification", [project, epic, treeSha, testCommand])
 
 proc syncBaseRedis*(
   strandId: string,

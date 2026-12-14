@@ -30,7 +30,8 @@ type BraidWeaveProc* = proc(
   allowUnaudited: bool = false,
   noNotify: bool = false,
   testCmdParam: string = "",
-  timeoutSecParam: float = 0.0
+  timeoutSecParam: float = 0.0,
+  forceRetest: bool = false
 ): tuple[output: JsonNode, exitCode: int] {.nimcall.}
 
 var gBraidWeaveProc*: BraidWeaveProc = nil
@@ -40,6 +41,7 @@ proc recordGateFailure*(strandTaskId: string, priorState: string, errMsg: string
   let restingState = if priorState in ["SUBMITTED", "READY_FOR_AUDIT", "RATIFIED", "AUDIT_RATIFIED", "PROVISIONED"]: priorState else: "IN_PROGRESS"
   var extraObj = newJObject()
   extraObj["last_gate_error"] = %errMsg
+  extraObj["verified_test_command"] = %""
   discard updateGateRedis(strandTaskId, restingState, extraJson = $extraObj)
 
 const ChangelogFilenames* = [
@@ -1003,7 +1005,8 @@ proc doBraidGate*(
   ownPathsParam: seq[string] = @[],
   sealPathsParam: seq[string] = @[],
   buildCmdParam: string = "",
-  traceRefParam: string = ""
+  traceRefParam: string = "",
+  forceRetest: bool = false
 ): tuple[output: JsonNode, exitCode: int] =
   let traceRef = resolveTraceRef(traceRefParam)
   if not traceRef.ok:
@@ -1141,7 +1144,7 @@ proc doBraidGate*(
     res["conflicts"] = conflictLines
 
     if strandTaskId.len > 0:
-      discard updateGateRedis(strandTaskId, "CONFLICTED")
+      discard updateGateRedis(strandTaskId, "CONFLICTED", extraJson = "{\"verified_test_command\":\"\"}")
 
     return finishGate(res, 1)
 
@@ -1531,6 +1534,7 @@ proc doBraidGate*(
                 elif cfg.testCommand.len > 0: cfg.testCommand
                 else: detectTestCommand(strandDir)
 
+  var key2Memoized = false
   if isSkeleton:
     let effContractMarkers = cfg.effectiveContractMarkers()
     res["contract_primitives"] = %effContractMarkers
@@ -1613,6 +1617,7 @@ proc doBraidGate*(
         var extraObj = newJObject()
         extraObj["timed_out_command"] = %testCmd
         extraObj["timeout_elapsed_sec"] = %elapsedSec
+        extraObj["verified_test_command"] = %""
         discard updateGateRedis(strandTaskId, "GATE_TIMEOUT", extraJson = $extraObj)
       return finishGate(res, EXIT_GATE_TIMEOUT)
 
@@ -1695,56 +1700,72 @@ proc doBraidGate*(
   elif not skipTests:
     if testCmd.len > 0:
       res["test_command"] = %testCmd
-      let (tOut, tCode, timedOut, elapsedSec) = try:
-        execCmdExWithTimeout(testCmd, timeoutSec = effectiveTimeout, workingDir = strandDir, envOverrides = cacheEnv)
-      except CatchableError as e:
-        (e.msg, 1, false, 0.0)
-      testOutput = tOut
-      let testDurationMs = elapsedSec * 1000.0
-      res["test_duration_ms"] = %testDurationMs
-
-      if timedOut:
-        let forensicEnvelope =
-          "================================================================================\n" &
-          "🚨 [GATE TIMEOUT] Semantic Test Suite Frozen\n" &
-          "================================================================================\n" &
-          "Command      : " & testCmd & "\n" &
-          "Elapsed Time : " & formatFloat(elapsedSec, ffDecimal, 2) & "s (timeout threshold: " & formatFloat(effectiveTimeout, ffDecimal, 1) & "s)\n" &
-          "--------------------------------------------------------------------------------\n" &
-          "CAPTURED OUTPUT UP TO FREEZE POINT:\n" &
-          (if tOut.strip().len > 0: tOut.strip() else: "(no output captured before freeze)") & "\n" &
-          "--------------------------------------------------------------------------------\n" &
-          "[GATE TIMEOUT] Semantic test suite frozen. Do NOT bypass or skip tests. Investigate deadlocks, port collisions, unhandled socket hangs, or infinite loops.\n" &
-          "================================================================================"
-
-        res["status"] = %"gate_timeout"
-        res["clean"] = %false
-        res["key2_semantic"] = %"TIMEOUT"
-        res["timeout_sec"] = %effectiveTimeout
-        res["elapsed_sec"] = %elapsedSec
-        res["compiler_output"] = %forensicEnvelope
-        res["forensic_envelope"] = %forensicEnvelope
-
-        if strandTaskId.len > 0:
-          var extraObj = newJObject()
-          extraObj["timed_out_command"] = %testCmd
-          extraObj["timeout_elapsed_sec"] = %elapsedSec
-          discard updateGateRedis(strandTaskId, "GATE_TIMEOUT", extraJson = $extraObj)
-
-        return finishGate(res, EXIT_GATE_TIMEOUT)
-
-      if tCode != 0:
-        res["status"] = %"semantic_failure"
-        res["clean"] = %false
-        res["key2_semantic"] = %"FAIL"
-        res["compiler_output"] = %tOut.strip()
-
-        if strandTaskId.len > 0:
-          recordGateFailure(strandTaskId, priorState, res["compiler_output"].getStr())
-
-        return finishGate(res, 2)
+      let greenStates = ["GATE_PASSED", "READY_FOR_AUDIT", "SUBMITTED", "AUDIT_RATIFIED", "RATIFIED", "READY_FOR_WEAVE"]
+      let priorIsGreen = (prevStatus in greenStates or priorState in greenStates) and
+                         (manifest != nil and manifest.getOrDefault("last_gate_error").getStr("").len == 0)
+      let canMemoize = (not forceRetest) and (manifest != nil) and priorIsGreen and
+                       manifest.getOrDefault("merge_tree_sha").getStr("") == treeSha and
+                       manifest.getOrDefault("gate_token").getStr("").len > 0 and
+                       manifest.getOrDefault("verified_test_command").getStr("") == testCmd
+      if canMemoize:
+        key2Memoized = true
+        res["key2_memoized"] = %true
+        res["key2_semantic"] = %"PASS (memoized)"
+        res["test_duration_ms"] = %0.0
+        testOutput = "Key 2 memoized (merge_tree_sha=" & treeSha & ", test_command=" & testCmd & ")"
       else:
-        res["key2_semantic"] = %"PASS"
+        res["key2_memoized"] = %false
+        let (tOut, tCode, timedOut, elapsedSec) = try:
+          execCmdExWithTimeout(testCmd, timeoutSec = effectiveTimeout, workingDir = strandDir, envOverrides = cacheEnv)
+        except CatchableError as e:
+          (e.msg, 1, false, 0.0)
+        testOutput = tOut
+        let testDurationMs = elapsedSec * 1000.0
+        res["test_duration_ms"] = %testDurationMs
+
+        if timedOut:
+          let forensicEnvelope =
+            "================================================================================\n" &
+            "🚨 [GATE TIMEOUT] Semantic Test Suite Frozen\n" &
+            "================================================================================\n" &
+            "Command      : " & testCmd & "\n" &
+            "Elapsed Time : " & formatFloat(elapsedSec, ffDecimal, 2) & "s (timeout threshold: " & formatFloat(effectiveTimeout, ffDecimal, 1) & "s)\n" &
+            "--------------------------------------------------------------------------------\n" &
+            "CAPTURED OUTPUT UP TO FREEZE POINT:\n" &
+            (if tOut.strip().len > 0: tOut.strip() else: "(no output captured before freeze)") & "\n" &
+            "--------------------------------------------------------------------------------\n" &
+            "[GATE TIMEOUT] Semantic test suite frozen. Do NOT bypass or skip tests. Investigate deadlocks, port collisions, unhandled socket hangs, or infinite loops.\n" &
+            "================================================================================"
+
+          res["status"] = %"gate_timeout"
+          res["clean"] = %false
+          res["key2_semantic"] = %"TIMEOUT"
+          res["timeout_sec"] = %effectiveTimeout
+          res["elapsed_sec"] = %elapsedSec
+          res["compiler_output"] = %forensicEnvelope
+          res["forensic_envelope"] = %forensicEnvelope
+
+          if strandTaskId.len > 0:
+            var extraObj = newJObject()
+            extraObj["timed_out_command"] = %testCmd
+            extraObj["timeout_elapsed_sec"] = %elapsedSec
+            extraObj["verified_test_command"] = %""
+            discard updateGateRedis(strandTaskId, "GATE_TIMEOUT", extraJson = $extraObj)
+
+          return finishGate(res, EXIT_GATE_TIMEOUT)
+
+        if tCode != 0:
+          res["status"] = %"semantic_failure"
+          res["clean"] = %false
+          res["key2_semantic"] = %"FAIL"
+          res["compiler_output"] = %tOut.strip()
+
+          if strandTaskId.len > 0:
+            recordGateFailure(strandTaskId, priorState, res["compiler_output"].getStr())
+
+          return finishGate(res, 2)
+        else:
+          res["key2_semantic"] = %"PASS"
     elif allowNoTests:
       res["key2_semantic"] = %"SKIPPED (no test runner detected; allowed via --allow-no-tests)"
       testOutput = "NO_TESTS_ALLOWED"
@@ -1775,8 +1796,20 @@ proc doBraidGate*(
   if isSkeleton:
     res["is_skeleton"] = %true
 
-  let testOutputHash = sha256(testOutput)
-  let gateToken = computeGateToken(treeSha, testOutputHash)
+  let testOutputHash = if key2Memoized and manifest != nil and manifest.getOrDefault("test_output_hash").getStr("").len > 0:
+                         manifest.getOrDefault("test_output_hash").getStr("")
+                       else:
+                         sha256(testOutput)
+  let preserveRatifiedToken = (not key2Memoized) and manifest != nil and
+                              (prevStatus in ["AUDIT_RATIFIED", "RATIFIED"] or priorState in ["AUDIT_RATIFIED", "RATIFIED"]) and
+                              manifest.getOrDefault("merge_tree_sha").getStr("") == treeSha and
+                              manifest.getOrDefault("gate_token").getStr("").len > 0
+  let gateToken = if key2Memoized and manifest != nil and manifest.getOrDefault("gate_token").getStr("").len > 0:
+                    manifest.getOrDefault("gate_token").getStr("")
+                  elif preserveRatifiedToken:
+                    manifest.getOrDefault("gate_token").getStr("")
+                  else:
+                    computeGateToken(treeSha, testOutputHash)
 
   res["status"] = %"green"
   res["clean"] = %true
@@ -1803,6 +1836,10 @@ proc doBraidGate*(
       extraObj["test_command"] = %testCmdParam
     elif res.hasKey("test_command") and res["test_command"].getStr().len > 0:
       extraObj["test_command"] = res["test_command"]
+    if (not isSkeleton) and (not skipTests) and testCmd.len > 0:
+      extraObj["verified_test_command"] = %testCmd
+    else:
+      extraObj["verified_test_command"] = %""
     if traceRef.compactJson.len > 0:
       extraObj["trace_ref"] = %traceRef.compactJson
       extraObj["trace_ref_sha256"] = %traceRef.sha256Hex
@@ -1898,7 +1935,8 @@ proc doStrandSubmit*(
   ownPathsParam: seq[string] = @[],
   sealPathsParam: seq[string] = @[],
   buildCmdParam: string = "",
-  traceRefParam: string = ""
+  traceRefParam: string = "",
+  forceRetest: bool = false
 ): tuple[output: JsonNode, exitCode: int] =
   let traceRef = resolveTraceRef(traceRefParam)
   if not traceRef.ok:
@@ -1976,7 +2014,8 @@ proc doStrandSubmit*(
     ownPathsParam = ownPathsParam,
     sealPathsParam = sealPathsParam,
     buildCmdParam = buildCmdParam,
-    traceRefParam = traceRefParam
+    traceRefParam = traceRefParam,
+    forceRetest = forceRetest
   )
 
   if gateCode != 0:
@@ -2021,6 +2060,8 @@ proc doStrandSubmit*(
       res["commit"] = %autoCommitSha
   if gateRes.hasKey("gate_report_path"):
     res["gate_report_path"] = gateRes["gate_report_path"]
+  if gateRes.hasKey("key2_memoized"):
+    res["key2_memoized"] = gateRes["key2_memoized"]
   if traceRef.node != nil:
     res["trace_ref"] = traceRef.node
     res["trace_ref_sha256"] = %traceRef.sha256Hex

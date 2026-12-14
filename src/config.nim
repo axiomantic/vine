@@ -16,6 +16,7 @@ type
     venvPolicy*: string
     vendorDirs*: seq[string]
     testCommand*: string
+    epicTestCommand*: string
     buildCommand*: string
     contractPrimitives*: seq[string]
     sealedPaths*: seq[string]
@@ -657,6 +658,7 @@ proc loadVineConfig*(configPath: string = "", startDir: string = ""): VineConfig
     venvPolicy: "prompt",
     vendorDirs: @["deps", "nimbledeps", "vendor", "node_modules", ".zig-cache"],
     testCommand: "",
+    epicTestCommand: "",
     buildCommand: "",
     contractPrimitives: @[],
     sealedPaths: @[],
@@ -748,6 +750,8 @@ proc loadVineConfig*(configPath: string = "", startDir: string = ""): VineConfig
           if v.len > 0: result.vendorDirs = parseStringList(v)
         of "test_command", "testcommand":
           if v.len > 0: result.testCommand = v
+        of "epic_test_command", "epictestcommand":
+          if v.len > 0: result.epicTestCommand = v
         of "build_command", "buildcommand":
           if v.len > 0: result.buildCommand = v
         of "gate_timeout", "gatetimeout", "timeout", "test_timeout", "testtimeout":
@@ -767,6 +771,9 @@ proc loadVineConfig*(configPath: string = "", startDir: string = ""): VineConfig
 
   let envTest = getEnv("VINE_TEST_COMMAND", "")
   if envTest.len > 0: result.testCommand = envTest
+
+  let envEpicTest = getEnv("VINE_EPIC_TEST_COMMAND", "")
+  if envEpicTest.len > 0: result.epicTestCommand = envEpicTest
 
   let envBuild = getEnv("VINE_BUILD_COMMAND", "")
   if envBuild.len > 0: result.buildCommand = envBuild

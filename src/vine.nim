@@ -23,11 +23,11 @@ proc printHelp*() =
   echo "  vine list [--repo <path>] [--all]"
   echo "  vine status [task_id|path] [--dir <path>] [--json]"
   echo "  vine collisions [--repo <path>] [--json]"
-  echo "  vine gate [branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--submit] [--author <name>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--timeout <sec>] [--skip-tests] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--skeleton] [--ensure-unreleased] [--test-command <cmd>] [--json] [-- <command...>]"
-  echo "  vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <name>] [--commit <msg>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--trace-ref <path|json>] [--skeleton] [--listen] [--timeout <sec>] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--test-command <cmd>] [--no-notify] [--json]"
+  echo "  vine gate [branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--submit] [--author <name>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--timeout <sec>] [--skip-tests] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--skeleton] [--ensure-unreleased] [--test-command <cmd>] [--json] [-- <command...>]"
+  echo "  vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <name>] [--commit <msg>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--trace-ref <path|json>] [--skeleton] [--listen] [--timeout <sec>] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--test-command <cmd>] [--no-notify] [--json]"
   echo "  vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--auditor <name>] [--ticket <hex>] [--evidence <text>] [--reason <text>] [--defect <tag>] [--notes <text>] [--findings <file>] [--since-last-reject] [--dir <path>] [--force] [--listen] [--no-notify] [--json]"
   echo "  vine sync [--dir <path>] [--base <ref>] [--parent <ref>] [--rebase]"
-  echo "  vine weave [branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--force] [--timeout <sec>] [--allow-no-tests] [--allow-no-changelog] [--allow-unaudited] [--test-command <cmd>] [--no-notify]"
+  echo "  vine weave [branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--force] [--force-retest] [--timeout <sec>] [--allow-no-tests] [--allow-no-changelog] [--allow-unaudited] [--test-command <cmd>] [--no-notify]"
   echo "  vine changelog [entry] [--dir <path>] [--section <sec>] [--ensure-unreleased] [--check]"
   echo "  vine prune [--repo <path>] [--max-age <hours>] [--apply]"
   echo "  vine update [--check] [--apply] [--skip <pkg@ver>] [--disable] [--enable] [--json]"
@@ -95,7 +95,7 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --json                Output collisions as JSON"
     return true
   of "gate", "check":
-    echo "Usage: vine gate [task_id|branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--submit] [--author <agent_id>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--timeout <sec>] [--skip-tests] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--allow-role-id] [--skeleton] [--ensure-unreleased] [--test-command <cmd>] [--json] [-- <command...>]"
+    echo "Usage: vine gate [task_id|branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--submit] [--author <agent_id>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--timeout <sec>] [--skip-tests] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--allow-role-id] [--skeleton] [--ensure-unreleased] [--test-command <cmd>] [--json] [-- <command...>]"
     echo ""
     echo "Options:"
     echo "  --task, --task-id        Target task ID"
@@ -108,6 +108,7 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --build-command <cmd>    Phase 1 compile/typecheck command for --skeleton"
     echo "  --timeout, -t <sec>      Semantic test execution timeout"
     echo "  --skip-tests             Skip semantic test suite"
+    echo "  --force-retest           Bypass Key 2 memoization and re-run test command"
     echo "  --allow-no-tests         Allow passing gate without tests"
     echo "  --allow-test-only        Allow test-only changes"
     echo "  --allow-no-changelog     Bypass mandatory changelog update check"
@@ -119,7 +120,7 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --json                   Output gate results as JSON"
     return true
   of "submit":
-    echo "Usage: vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <agent_id>] [--commit <msg>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--trace-ref <path|json>] [--listen] [--timeout <sec>] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--allow-role-id] [--skeleton] [--test-command <cmd>] [--no-notify] [--json]"
+    echo "Usage: vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <agent_id>] [--commit <msg>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--trace-ref <path|json>] [--listen] [--timeout <sec>] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--allow-role-id] [--skeleton] [--test-command <cmd>] [--no-notify] [--json]"
     echo ""
     echo "Options:"
     echo "  --task, --task-id        Target task ID (can be run from canonical repo root)"
@@ -133,6 +134,7 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --trace-ref <path|json>  Optional JSON file path or inline JSON object with advisory execution proof"
     echo "  --listen, -l             Arm single-shot rhizo listener after submission"
     echo "  --timeout, -t <sec>      Test timeout in seconds"
+    echo "  --force-retest           Bypass Key 2 memoization and re-run test command"
     echo "  --allow-no-tests         Allow passing without test runner"
     echo "  --allow-test-only        Allow test-only changes"
     echo "  --allow-no-changelog     Bypass mandatory changelog update check"
@@ -173,13 +175,14 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --rebase                 Rebase on top of base reference"
     return true
   of "weave":
-    echo "Usage: vine weave [task_id|branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--force] [--timeout <sec>] [--allow-no-tests] [--allow-no-changelog] [--allow-unaudited] [--test-command <cmd>] [--no-notify] [--json]"
+    echo "Usage: vine weave [task_id|branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--force] [--force-retest] [--timeout <sec>] [--allow-no-tests] [--allow-no-changelog] [--allow-unaudited] [--test-command <cmd>] [--no-notify] [--json]"
     echo ""
     echo "Options:"
     echo "  --task, --task-id        Target task ID (can be run from canonical repo root)"
     echo "  --base, --parent, -b <ref> Target base branch (default: strand parent_branch or main)"
     echo "  --dir, -d <path>         Path to strand directory"
     echo "  --force, -f              Force weave even if checks fail"
+    echo "  --force-retest           Bypass Key 2 memoization and re-run test command"
     echo "  --timeout, -t <sec>      Test execution timeout in seconds"
     echo "  --allow-unaudited, -u    Bypass Key 3 audit approval requirement"
     echo "  --allow-no-tests         Allow passing gate without tests"
@@ -441,6 +444,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     var strandDir = ""
     var target = ""
     var skipTests = false
+    var forceRetest = false
     var allowNoTests = false
     var allowTestOnly = false
     var allowNoChangelog = false
@@ -502,6 +506,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         try: timeoutSec = parseFloat(a[10..^1])
         except CatchableError: discard
       elif a == "--skip-tests": skipTests = true
+      elif a == "--force-retest": forceRetest = true
       elif a == "--allow-no-tests": allowNoTests = true
       elif a == "--allow-test-only": allowTestOnly = true
       elif a == "--allow-no-changelog": allowNoChangelog = true
@@ -515,11 +520,11 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         target = a
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine gate")
-        stderr.writeLine("Valid options: --task, --task-id, --strand, --base (--parent, -b), --dir (-d), --own, --seal, --build-command, --test-command, --author (--agent, --worker, --agent-id, --id), --timeout (-t), --skip-tests, --allow-no-tests, --allow-test-only, --allow-no-changelog, --allow-defeat-devices, --allow-role-id, --ensure-unreleased, --skeleton, --submit, --json")
+        stderr.writeLine("Valid options: --task, --task-id, --strand, --base (--parent, -b), --dir (-d), --own, --seal, --build-command, --test-command, --author (--agent, --worker, --agent-id, --id), --timeout (-t), --skip-tests, --force-retest, --allow-no-tests, --allow-test-only, --allow-no-changelog, --allow-defeat-devices, --allow-role-id, --ensure-unreleased, --skeleton, --submit, --json")
         quit(2)
       inc i
     let effectiveTarget = if target.len > 0: target else: branch
-    let (res, code) = doBraidGate(effectiveTarget, baseRef, strandDir, skipTests, testCmd, allowNoTests, allowTestOnly, timeoutSec, allowNoChangelog, autoEnsureUnreleased, submit, author, allowDefeatDevices, isSkeleton = isSkeleton, allowRoleId = allowRoleId, ownPathsParam = ownPaths, sealPathsParam = sealPaths, buildCmdParam = buildCmd)
+    let (res, code) = doBraidGate(effectiveTarget, baseRef, strandDir, skipTests, testCmd, allowNoTests, allowTestOnly, timeoutSec, allowNoChangelog, autoEnsureUnreleased, submit, author, allowDefeatDevices, isSkeleton = isSkeleton, allowRoleId = allowRoleId, ownPathsParam = ownPaths, sealPathsParam = sealPaths, buildCmdParam = buildCmd, forceRetest = forceRetest)
     if jsonOut:
       echo pretty(res)
     else:
@@ -586,6 +591,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     var author = ""
     var commitMsg = ""
     var listen = false
+    var forceRetest = false
     var allowNoTests = false
     var allowTestOnly = false
     var allowNoChangelog = false
@@ -653,6 +659,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a.startsWith("--timeout="):
         try: timeoutSec = parseFloat(a[10..^1])
         except CatchableError: discard
+      elif a == "--force-retest": forceRetest = true
       elif a == "--allow-no-tests": allowNoTests = true
       elif a == "--allow-test-only": allowTestOnly = true
       elif a == "--allow-no-changelog": allowNoChangelog = true
@@ -665,7 +672,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         target = a
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine submit")
-        stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --author (--agent, --worker, --agent-id, --id), --commit (-m, --message), --dir (-d), --own, --seal, --build-command, --trace-ref, --test-command, --timeout (-t), --listen (-l), --allow-no-tests, --allow-test-only, --allow-no-changelog, --allow-defeat-devices, --allow-role-id, --skeleton, --no-notify, --json")
+        stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --author (--agent, --worker, --agent-id, --id), --commit (-m, --message), --dir (-d), --own, --seal, --build-command, --trace-ref, --test-command, --timeout (-t), --listen (-l), --force-retest, --allow-no-tests, --allow-test-only, --allow-no-changelog, --allow-defeat-devices, --allow-role-id, --skeleton, --no-notify, --json")
         quit(2)
       inc i
     let effectiveTarget = if target.len > 0: target else: strandDir
@@ -687,7 +694,8 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       ownPathsParam = ownPaths,
       sealPathsParam = sealPaths,
       buildCmdParam = buildCmd,
-      traceRefParam = traceRef
+      traceRefParam = traceRef,
+      forceRetest = forceRetest
     )
     if jsonOut:
       echo pretty(res)
@@ -1025,6 +1033,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     var baseRef = ""
     var strandDir = ""
     var force = false
+    var forceRetest = false
     var allowNoTests = false
     var allowNoChangelog = false
     var allowUnaudited = false
@@ -1048,6 +1057,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a.startsWith("--task-id="): target = a[10..^1]
       elif a.startsWith("--strand="): target = a[9..^1]
       elif a in ["--force", "-f"]: force = true
+      elif a == "--force-retest": forceRetest = true
       elif (a == "--timeout" or a == "-t") and i + 1 < args.len:
         try: timeoutSec = parseFloat(args[i+1])
         except CatchableError: discard
@@ -1067,11 +1077,11 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         target = a
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine weave")
-        stderr.writeLine("Valid options: --task, --task-id, --strand, --base (--parent, -b), --dir (-d), --force (-f), --timeout (-t), --allow-unaudited (-u), --allow-no-tests, --allow-no-changelog, --test-command, --no-notify, --json")
+        stderr.writeLine("Valid options: --task, --task-id, --strand, --base (--parent, -b), --dir (-d), --force (-f), --force-retest, --timeout (-t), --allow-unaudited (-u), --allow-no-tests, --allow-no-changelog, --test-command, --no-notify, --json")
         quit(2)
       inc i
     let effectiveTarget = if target.len > 0: target else: (if branch.len > 0: branch else: strandDir)
-    let (res, code) = doBraidWeave(effectiveTarget, baseRef, strandDir, force, allowNoTests, allowNoChangelog, allowUnaudited, noNotify, testCmd, timeoutSecParam = timeoutSec)
+    let (res, code) = doBraidWeave(effectiveTarget, baseRef, strandDir, force, allowNoTests, allowNoChangelog, allowUnaudited, noNotify, testCmd, timeoutSecParam = timeoutSec, forceRetest = forceRetest)
     if code != 0:
       if res.hasKey("error"):
         let errMsg = res["error"].getStr()
@@ -1220,6 +1230,7 @@ vendor_dirs = ["deps", "nimbledeps", "vendor", "node_modules", ".zig-cache"]
       for d in cfg.vendorDirs: vdirs.add(%d)
       j["vendor_dirs"] = vdirs
       j["test_command"] = %cfg.testCommand
+      j["epic_test_command"] = %cfg.epicTestCommand
       j["build_command"] = %cfg.buildCommand
       j["contract_primitives"] = %cfg.contractPrimitives
       j["sealed_paths"] = %cfg.sealedPaths

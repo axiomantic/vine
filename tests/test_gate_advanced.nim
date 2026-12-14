@@ -1532,6 +1532,136 @@ writeFile(getEnv("VINE_EVAL_PROBE_OUT"),
       check foundRejectWithDefects
       check foundRejectWithoutDefects
 
+  test "Key 2 gate memoization by (merge_tree_sha, test_command) and --force-retest controls":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+
+      let repo = createTestGitRepo("vine_tw_memoize")
+      let counter1 = repo & "_counter1.log"
+      let counter2 = repo & "_counter2.log"
+      defer:
+        try: setCurrentDir(initialWorkingDir)
+        except CatchableError: discard
+        removeDir(repo)
+        if fileExists(counter1): removeFile(counter1)
+        if fileExists(counter2): removeFile(counter2)
+
+      let cmd1 = "sh -c " & quoteShell("echo run >> " & quoteShell(counter1))
+      let cmd2 = "sh -c " & quoteShell("echo run >> " & quoteShell(counter2))
+
+      writeFile(repo / "vine.toml", "[verification]\ntest_command = " & escapeJson(cmd1) & "\n")
+      gitRun(repo, "add vine.toml")
+      gitRun(repo, "commit -q -m \"Add verification config\"")
+
+      let taskId = "task-tw-memoize-" & $getCurrentProcessId()
+      let (sRes, sCode) = doStrandNew(
+        taskId = taskId,
+        repoDirParam = repo,
+        branchParam = "strand/" & taskId,
+        forceWorktree = true
+      )
+      check sCode == 0
+      let strandPath = sRes["strand_path"].getStr()
+      defer:
+        cleanupStrand(repo, strandPath)
+        discard pruneStrandRedis(taskId)
+
+      writeFile(strandPath / "feature.txt", "v1\n")
+      gitRun(strandPath, "add feature.txt")
+      gitRun(strandPath, "commit -q -m \"feat: initial feature\"")
+
+      proc countLines(p: string): int =
+        if not fileExists(p): return 0
+        for ln in readFile(p).splitLines():
+          if ln.strip().len > 0: inc result
+
+      # 1. First doBraidGate executes test command live (counter1 == 1)
+      let (g1Res, g1Code) = doBraidGate(
+        branchParam = "strand/" & taskId,
+        baseRefParam = "main",
+        strandDirParam = strandPath,
+        allowNoChangelog = true
+      )
+      check g1Code == 0
+      check g1Res["clean"].getBool() == true
+      check g1Res["key2_memoized"].getBool() == false
+      check countLines(counter1) == 1
+      let firstToken = g1Res["gate_token"].getStr()
+      check firstToken.len > 0
+
+      let m1 = findStrandManifest(strandPath)
+      check m1 != nil
+      check m1.getOrDefault("verified_test_command").getStr("") == cmd1
+
+      # 2. doStrandSubmit on unchanged tree + test command hits Key 2 memoization (counter1 stays 1)
+      let (subRes, subCode) = doStrandSubmit(
+        strandDirParam = strandPath,
+        authorParam = "vine-worker-memo",
+        allowNoChangelog = true,
+        noNotify = true
+      )
+      check subCode == 0
+      check subRes["key2_memoized"].getBool() == true
+      check subRes["gate_token"].getStr() == firstToken
+      check countLines(counter1) == 1
+
+      # 3. doBraidGate with forceRetest = true bypasses cache and executes live (counter1 == 2)
+      let (gForceRes, gForceCode) = doBraidGate(
+        branchParam = "strand/" & taskId,
+        baseRefParam = "main",
+        strandDirParam = strandPath,
+        allowNoChangelog = true,
+        forceRetest = true
+      )
+      check gForceCode == 0
+      check gForceRes["key2_memoized"].getBool() == false
+      check countLines(counter1) == 2
+
+      # 4. Changing testCmdParam causes a cache miss and executes cmd2 live (counter2 == 1)
+      let (gCmd2Res, gCmd2Code) = doBraidGate(
+        branchParam = "strand/" & taskId,
+        baseRefParam = "main",
+        strandDirParam = strandPath,
+        testCmdParam = cmd2,
+        allowNoChangelog = true
+      )
+      check gCmd2Code == 0
+      check gCmd2Res["key2_memoized"].getBool() == false
+      check countLines(counter1) == 2
+      check countLines(counter2) == 1
+
+      # 5. New commit changes merge_tree_sha and causes a cache miss (counter2 == 2)
+      writeFile(strandPath / "feature.txt", "v2\n")
+      gitRun(strandPath, "add feature.txt")
+      gitRun(strandPath, "commit -q -m \"feat: update feature\"")
+
+      let (gNewTreeRes, gNewTreeCode) = doBraidGate(
+        branchParam = "strand/" & taskId,
+        baseRefParam = "main",
+        strandDirParam = strandPath,
+        testCmdParam = cmd2,
+        allowNoChangelog = true
+      )
+      check gNewTreeCode == 0
+      check gNewTreeRes["key2_memoized"].getBool() == false
+      check countLines(counter2) == 2
+
+      # 6. Weave with allowUnaudited + forceRetest = true re-runs test command (counter2 == 3)
+      let (wRes, wCode) = doBraidWeave(
+        branchParam = "strand/" & taskId,
+        baseRefParam = "main",
+        strandDirParam = strandPath,
+        allowNoChangelog = true,
+        allowUnaudited = true,
+        noNotify = true,
+        testCmdParam = cmd2,
+        forceRetest = true
+      )
+      check wCode == 0
+      check wRes["status"].getStr() == "woven"
+      check countLines(counter2) == 3
+
+
 
 
 

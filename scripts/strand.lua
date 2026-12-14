@@ -15,7 +15,8 @@
 -- ARGV[1]: prefix (e.g. "rhizo:" or "vine:")
 -- ARGV[2]: action ("create", "submit", "ratify", "reject", "weave", "get", "list",
 --                  "resolve_path", "update_gate", "prune", "delete", "set_audit_ticket",
---                  "inspect", "seal_epic", "get_epic_seal", "mark_epic_pending", "sync_base")
+--                  "inspect", "seal_epic", "get_epic_seal", "mark_epic_pending",
+--                  "record_epic_verification", "sync_base")
 -- ARGV[3..]: action-specific parameters
 
 local prefix = ARGV[1]
@@ -634,7 +635,7 @@ elseif action == "submit" then
         "author", author,
         "author_pubkey", author_pubkey
     )
-    redis.call('HDEL', strand_key, "last_gate_error", "trace_ref", "trace_ref_sha256", "defect_codes")
+    redis.call('HDEL', strand_key, "last_gate_error", "trace_ref", "trace_ref_sha256", "defect_codes", "verified_test_command")
 
     local mirror_fields = {
         gate_token = gate_token,
@@ -679,7 +680,7 @@ elseif action == "submit" then
     end
 
     update_strand_state(strand_id, old_state, "SUBMITTED", project)
-    mirror_strand_fields(strand_id, old_state, "SUBMITTED", project, mirror_fields, {"last_gate_error", "trace_ref", "trace_ref_sha256", "defect_codes"})
+    mirror_strand_fields(strand_id, old_state, "SUBMITTED", project, mirror_fields, {"last_gate_error", "trace_ref", "trace_ref_sha256", "defect_codes", "verified_test_command"})
     publish_monitor("submit", strand_id, project, "SUBMITTED")
 
     return cjson.encode({
@@ -1506,22 +1507,26 @@ elseif action == "get_epic_seal" then
         return cjson.encode({ status = "NOT_FOUND", project = project, epic = epic })
     end
 
-    local emeta = redis.call('HMGET', epic_key, "sealed_hashes", "sealed_paths", "needs_full_gate", "sealed_by_strand", "sealed_at")
+    local emeta = redis.call('HMGET', epic_key, "sealed_hashes", "sealed_paths", "needs_full_gate", "sealed_by_strand", "sealed_at", "last_verified_tree_sha", "last_verified_test_command")
     local h_json = non_empty(emeta[1], "{}")
     local p_json = non_empty(emeta[2], "[]")
     local nfg = non_empty(emeta[3], "0")
     local sbs = emeta[4] or ""
     local sat = tonumber(emeta[5] or 0) or 0
+    local lvts = emeta[6] or ""
+    local lvtc = emeta[7] or ""
 
     return string.format(
-        '{"status":"OK","project":%s,"epic":%s,"sealed_hashes":%s,"sealed_paths":%s,"needs_full_gate":%s,"sealed_by_strand":%s,"sealed_at":%d}',
+        '{"status":"OK","project":%s,"epic":%s,"sealed_hashes":%s,"sealed_paths":%s,"needs_full_gate":%s,"sealed_by_strand":%s,"sealed_at":%d,"last_verified_tree_sha":%s,"last_verified_test_command":%s}',
         cjson.encode(project),
         cjson.encode(epic),
         h_json,
         p_json,
         cjson.encode(nfg),
         cjson.encode(sbs),
-        sat
+        sat,
+        cjson.encode(lvts),
+        cjson.encode(lvtc)
     )
 
 --------------------------------------------------------------------------------
@@ -1563,6 +1568,73 @@ elseif action == "mark_epic_pending" then
         "pending_reason", reason,
         "updated_at", tostring(now)
     )
+    if pending == "1" then
+        redis.call('HDEL', epic_key, "last_verified_tree_sha", "last_verified_test_command")
+    end
+
+    if mirror_to_vine then
+        local v_key = "vine:epic:" .. project .. ":" .. epic
+        copy_hash(epic_key, v_key)
+        if pending == "1" then
+            redis.call('HDEL', v_key, "last_verified_tree_sha", "last_verified_test_command")
+        end
+    elseif mirror_to_rhizo and redis.call('EXISTS', "rhizo:epic:" .. project .. ":" .. epic) == 1 then
+        local r_key = "rhizo:epic:" .. project .. ":" .. epic
+        copy_hash(epic_key, r_key)
+        if pending == "1" then
+            redis.call('HDEL', r_key, "last_verified_tree_sha", "last_verified_test_command")
+        end
+    end
+
+    return cjson.encode({
+        status = "OK",
+        project = project,
+        epic = epic,
+        needs_full_gate = pending,
+        reason = reason,
+        updated_at = now
+    })
+
+--------------------------------------------------------------------------------
+-- 15b. ACTION: record_epic_verification
+-- ARGV[3]: project
+-- ARGV[4]: epic
+-- ARGV[5]: last_verified_tree_sha
+-- ARGV[6]: last_verified_test_command
+--------------------------------------------------------------------------------
+elseif action == "record_epic_verification" then
+    local project = string.lower(ARGV[3] or "")
+    local epic = ARGV[4] or ""
+    if project == "" or epic == "" then
+        return redis.error_reply("ERR: Missing project or epic for record_epic_verification")
+    end
+    local tree_sha = ARGV[5] or ""
+    local test_cmd = ARGV[6] or ""
+    local epic_key = prefix .. "epic:" .. project .. ":" .. epic
+
+    if redis.call('EXISTS', epic_key) == 0 and can_cross_mirror then
+        local alt_pfx = (prefix ~= "vine:") and "vine:" or "rhizo:"
+        local alt_key = alt_pfx .. "epic:" .. project .. ":" .. epic
+        if redis.call('EXISTS', alt_key) == 1 then
+            copy_hash(alt_key, epic_key)
+        end
+    end
+
+    if redis.call('EXISTS', epic_key) == 0 then
+        redis.call('HSET', epic_key,
+            "project", project,
+            "epic", epic,
+            "sealed_hashes", "{}",
+            "sealed_paths", "[]",
+            "needs_full_gate", "0"
+        )
+    end
+
+    redis.call('HSET', epic_key,
+        "last_verified_tree_sha", tree_sha,
+        "last_verified_test_command", test_cmd,
+        "verified_at", tostring(now)
+    )
 
     if mirror_to_vine then
         copy_hash(epic_key, "vine:epic:" .. project .. ":" .. epic)
@@ -1574,9 +1646,9 @@ elseif action == "mark_epic_pending" then
         status = "OK",
         project = project,
         epic = epic,
-        needs_full_gate = pending,
-        reason = reason,
-        updated_at = now
+        last_verified_tree_sha = tree_sha,
+        last_verified_test_command = test_cmd,
+        verified_at = now
     })
 
 --------------------------------------------------------------------------------

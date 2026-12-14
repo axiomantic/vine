@@ -36,7 +36,8 @@ proc doBraidWeave*(
   allowUnaudited: bool = false,
   noNotify: bool = false,
   testCmdParam: string = "",
-  timeoutSecParam: float = 0.0
+  timeoutSecParam: float = 0.0,
+  forceRetest: bool = false
 ): tuple[output: JsonNode, exitCode: int] =
   var strandDir = if strandDirParam.len > 0: strandDirParam.normalizedPath else: getCurrentDir()
   var manifest = findStrandManifest(if strandDirParam.len > 0: strandDirParam else: branchParam)
@@ -113,6 +114,7 @@ proc doBraidWeave*(
     manifest.getOrDefault("is_skeleton").getStr("") == "true" or
     manifest.getOrDefault("is_skeleton").getBool(false)
   )
+  var weaveKey2Memoized = false
 
   if isEpicToMain:
     # --- EPIC-TO-MAIN INTEGRATION GATE (ExitGateEpicIntegration = 13) ---
@@ -224,8 +226,10 @@ proc doBraidWeave*(
                 errObj["message"] = %("Epic Integration Gate failed: contract stub marker '" & marker & "' remains in '" & curFile & "' on epic '" & branch & "' diff against '" & baseBranch & "'.")
                 return (errObj, ExitGateEpicIntegration)
 
-      # 5. Execute full test command (evalDir config precedes canonical config precedes detectTestCommand; scoped CLI overrides ignored)
-      let fullTestCmd = if evalCfg.testCommand.len > 0: evalCfg.testCommand
+      # 5. Execute full test command (evalDir epic_test_command -> cfg epic_test_command -> evalDir test_command -> cfg test_command -> detectTestCommand; scoped CLI overrides ignored)
+      let fullTestCmd = if evalCfg.epicTestCommand.len > 0: evalCfg.epicTestCommand
+                        elif cfg.epicTestCommand.len > 0: cfg.epicTestCommand
+                        elif evalCfg.testCommand.len > 0: evalCfg.testCommand
                         elif cfg.testCommand.len > 0: cfg.testCommand
                         else: detectTestCommand(evalDir)
       if fullTestCmd.len == 0:
@@ -234,41 +238,62 @@ proc doBraidWeave*(
         errObj["message"] = %("Epic Integration Gate failed: no full repository test runner detected for '" & branch & "' (scoped --allow-no-tests / --test-command overrides are ignored when weaving epic -> " & baseBranch & ").")
         return (errObj, ExitGateEpicIntegration)
 
-      let evalTimeout = if timeoutSecParam > 0.0: timeoutSecParam
-                        elif evalCfg.gateTimeout > 0.0: evalCfg.gateTimeout
-                        elif cfg.gateTimeout > 0.0: cfg.gateTimeout
-                        else: 180.0
-      let evalCacheEnv = buildBuildCacheEnv(evalDir, evalCfg)
-      let (tOut, tCode, timedOut, _) = try:
-        execCmdExWithTimeout(fullTestCmd, timeoutSec = evalTimeout, workingDir = evalDir, envOverrides = evalCacheEnv)
-      except CatchableError as e:
-        (e.msg, 1, false, 0.0)
-      var foundTestMarker = ""
-      for marker in evalMarkers:
-        if tOut.contains(marker):
-          foundTestMarker = marker
-          break
-      if timedOut or tCode != 0 or foundTestMarker.len > 0:
-        var errObj = newJObject()
-        errObj["status"] = %"epic_integration_failed"
-        errObj["test_command"] = %fullTestCmd
-        errObj["contract_primitives"] = %evalMarkers
-        errObj["timeout_sec"] = %evalTimeout
-        errObj["compiler_output"] = %tOut.strip()
-        errObj["message"] = %("Epic Integration Gate failed (exit " & $tCode & (if timedOut: ", timeout after " & $evalTimeout & "s" else: "") & (if foundTestMarker.len > 0: ", contract marker '" & foundTestMarker & "' found" else: "") & ") running full repository test suite '" & fullTestCmd & "':\n" & tOut.strip())
-        return (errObj, ExitGateEpicIntegration)
+      let epicSealResp = getEpicSealRedis(projectName, branch)
+      let canMemoizeEpic = (not forceRetest) and epicSealResp != nil and epicSealResp.kind == JObject and
+                           epicSealResp.getOrDefault("status").getStr("") == "OK" and
+                           epicSealResp.getOrDefault("last_verified_tree_sha").getStr("") == epicTreeSha and
+                           epicSealResp.getOrDefault("last_verified_test_command").getStr("") == fullTestCmd
+      if canMemoizeEpic:
+        weaveKey2Memoized = true
+      else:
+        let evalTimeout = if timeoutSecParam > 0.0: timeoutSecParam
+                          elif evalCfg.gateTimeout > 0.0: evalCfg.gateTimeout
+                          elif cfg.gateTimeout > 0.0: cfg.gateTimeout
+                          else: 180.0
+        let evalCacheEnv = buildBuildCacheEnv(evalDir, evalCfg)
+        let (tOut, tCode, timedOut, _) = try:
+          execCmdExWithTimeout(fullTestCmd, timeoutSec = evalTimeout, workingDir = evalDir, envOverrides = evalCacheEnv)
+        except CatchableError as e:
+          (e.msg, 1, false, 0.0)
+        var foundTestMarker = ""
+        for marker in evalMarkers:
+          if tOut.contains(marker):
+            foundTestMarker = marker
+            break
+        if timedOut or tCode != 0 or foundTestMarker.len > 0:
+          var errObj = newJObject()
+          errObj["status"] = %"epic_integration_failed"
+          errObj["test_command"] = %fullTestCmd
+          errObj["contract_primitives"] = %evalMarkers
+          errObj["timeout_sec"] = %evalTimeout
+          errObj["compiler_output"] = %tOut.strip()
+          errObj["message"] = %("Epic Integration Gate failed (exit " & $tCode & (if timedOut: ", timeout after " & $evalTimeout & "s" else: "") & (if foundTestMarker.len > 0: ", contract marker '" & foundTestMarker & "' found" else: "") & ") running full repository test suite '" & fullTestCmd & "':\n" & tOut.strip())
+          return (errObj, ExitGateEpicIntegration)
+        discard recordEpicVerificationRedis(projectName, branch, epicTreeSha, fullTestCmd)
   else:
     # Step 1: Run Gate check if not already verified green
     let currentTreeSha = getMergeTreeSha(strandDir, effectiveBase)
     let recTreeSha = if manifest != nil: manifest.getOrDefault("merge_tree_sha").getStr("") else: ""
     let recTreeMatches = recTreeSha.len > 0 and recTreeSha == currentTreeSha
-    let isAlreadyRatified = manifest != nil and (
+    let recVerifiedCmd = if manifest != nil: manifest.getOrDefault("verified_test_command").getStr("") else: ""
+    let manifestTestCmd = if manifest != nil and manifest.hasKey("test_command"): manifest["test_command"].getStr("") else: ""
+    let effectiveWeaveTestCmd = if testCmdParam.len > 0: testCmdParam
+                                elif manifestTestCmd.len > 0: manifestTestCmd
+                                elif cfg.testCommand.len > 0: cfg.testCommand
+                                else: detectTestCommand(strandDir)
+    let testCmdMatches = if recVerifiedCmd.len > 0:
+                           effectiveWeaveTestCmd == recVerifiedCmd
+                         elif testCmdParam.len > 0:
+                           false
+                         else:
+                           true
+    let isAlreadyRatified = (not forceRetest) and testCmdMatches and manifest != nil and (
       manifest.getOrDefault("status").getStr("") in ["AUDIT_RATIFIED", "RATIFIED"] or
       manifest.getOrDefault("lifecycle_state").getStr("") in ["AUDIT_RATIFIED", "RATIFIED"] or
       manifest.getOrDefault("state").getStr("") in ["AUDIT_RATIFIED", "RATIFIED"]
     ) and recTreeMatches
 
-    let isAlreadyPassedGate = manifest != nil and allowUnaudited and (
+    let isAlreadyPassedGate = (not forceRetest) and testCmdMatches and manifest != nil and allowUnaudited and (
       manifest.getOrDefault("state").getStr("") in ["GATE_PASSED", "SUBMITTED", "RATIFIED"] or
       manifest.getOrDefault("status").getStr("") in ["READY_FOR_WEAVE", "GATE_PASSED", "READY_FOR_AUDIT", "SUBMITTED", "AUDIT_RATIFIED", "RATIFIED"] or
       manifest.getOrDefault("lifecycle_state").getStr("") in ["GATE_PASSED", "SUBMITTED", "RATIFIED"]
@@ -281,7 +306,8 @@ proc doBraidWeave*(
         allowNoChangelog = allowNoChangelog,
         timeoutSecParam = timeoutSecParam,
         testCmdParam = testCmdParam,
-        isSkeleton = isSkelManifest
+        isSkeleton = isSkelManifest,
+        forceRetest = forceRetest
       )
       if gateCode != 0:
         var errObj = newJObject()
@@ -289,6 +315,8 @@ proc doBraidWeave*(
         errObj["message"] = %"Strand did not pass Key 1 or Key 2 of the Three-Key Gate. Resolve conflicts or compiler failures first."
         errObj["gate_results"] = gateRes
         return (errObj, gateCode)
+      if gateRes.getOrDefault("key2_memoized").getBool(false):
+        weaveKey2Memoized = true
 
     # Reload manifest from Redis in case doBraidGate updated it
     if tid.len > 0:
@@ -502,6 +530,8 @@ proc doBraidWeave*(
   res["branch"] = %branch
   res["base_branch"] = %baseBranch
   res["canonical_repo"] = %canonicalRepo
+  if weaveKey2Memoized:
+    res["key2_memoized"] = %true
 
   let weaveAuthor = if manifest != nil:
                       manifest.getOrDefault("author").getStr(

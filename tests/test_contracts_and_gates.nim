@@ -1314,4 +1314,198 @@ test_command = "sleep 1"
         "project": "mon-proj",
         "state": "WOVEN"
       }
+
+  test "Tiered [verification] epic_test_command, VINE_EPIC_TEST_COMMAND override, fallback, and epic memoization":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+      let origEpicCmdEnv = getEnv("VINE_EPIC_TEST_COMMAND")
+      defer:
+        if origEpicCmdEnv.len > 0: putEnv("VINE_EPIC_TEST_COMMAND", origEpicCmdEnv)
+        else: delEnv("VINE_EPIC_TEST_COMMAND")
+      delEnv("VINE_EPIC_TEST_COMMAND")
+
+      proc countLines(p: string): int =
+        if not fileExists(p): return 0
+        for ln in readFile(p).splitLines():
+          if ln.strip().len > 0: inc result
+
+      let repo = createRepo("tiered-epic-repo")
+      let fastLog = testTmpDir / "tiered_fast.log"
+      let fullLog = testTmpDir / "tiered_full.log"
+      let envLog = testTmpDir / "tiered_env.log"
+      let fastCmd = "sh -c " & quoteShell("echo fast >> " & quoteShell(fastLog))
+      let fullCmd = "sh -c " & quoteShell("echo full >> " & quoteShell(fullLog))
+      let envCmd = "sh -c " & quoteShell("echo env >> " & quoteShell(envLog))
+
+      commitFile(repo, "src/app.txt", "base\n", "add base app file")
+      commitFile(repo, "vine.toml",
+        "[project]\nprimary_branch = \"main\"\n\n" &
+        "[verification]\n" &
+        "test_command = " & escapeJson(fastCmd) & "\n" &
+        "epic_test_command = " & escapeJson(fullCmd) & "\n",
+        "configure tiered verification")
+
+      let cfg = loadVineConfig(startDir = repo)
+      check cfg.testCommand == fastCmd
+      check cfg.epicTestCommand == fullCmd
+
+      setCurrentDir(repo)
+      let showRes = runVineInProcess(["config", "show"])
+      check showRes.code == 0
+      let showJson = parseJson(showRes.outStr)
+      check showJson["test_command"].getStr() == fastCmd
+      check showJson["epic_test_command"].getStr() == fullCmd
+
+      # 1. Child strand on epic/tiered-a runs fast test_command, while epic/tiered-a -> main runs epic_test_command
+      let childId = nextId("tiered-child")
+      let (sRes, sCode) = doStrandNew(
+        taskId = childId,
+        repoDirParam = repo,
+        forceWorktree = true,
+        parentBranch = "epic/tiered-a",
+        workerParam = "worker-tiered"
+      )
+      check sCode == 0
+      let childDir = sRes["strand_path"].getStr()
+      commitFile(childDir, "src/app.txt", "hello\n", "update feature")
+      commitFile(childDir, "CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n- Add feature\n", "update changelog")
+
+      let (gRes, gCode) = doBraidGate(
+        branchParam = "strand/" & childId,
+        baseRefParam = "epic/tiered-a",
+        strandDirParam = childDir
+      )
+      check gCode == 0
+      check countLines(fastLog) == 1
+      check countLines(fullLog) == 0
+
+      let (wChildRes, wChildCode) = doBraidWeave(
+        branchParam = "strand/" & childId,
+        baseRefParam = "epic/tiered-a",
+        strandDirParam = childDir,
+        allowUnaudited = true,
+        noNotify = true
+      )
+      check wChildCode == 0
+      check wChildRes["status"].getStr() == "woven"
+
+      let (wEpicRes, wEpicCode) = doBraidWeave(
+        branchParam = "epic/tiered-a",
+        baseRefParam = "main",
+        strandDirParam = repo,
+        noNotify = true
+      )
+      check wEpicCode == 0
+      check wEpicRes["status"].getStr() == "woven"
+      check countLines(fastLog) == 1
+      check countLines(fullLog) == 1
+
+      # Verify epic verification metadata was persisted
+      let epicSeal = getEpicSealRedis("tiered-epic-repo", "epic/tiered-a")
+      check epicSeal != nil
+      check epicSeal["status"].getStr() == "OK"
+      check epicSeal["last_verified_test_command"].getStr() == fullCmd
+      check epicSeal["last_verified_tree_sha"].getStr().len > 0
+
+      # Re-weaving identical epic tree hits memoization (fullLog stays 1), while forceRetest re-runs (fullLog == 2)
+      let (wEpicMemoRes, wEpicMemoCode) = doBraidWeave(
+        branchParam = "epic/tiered-a",
+        baseRefParam = "main",
+        strandDirParam = repo,
+        noNotify = true
+      )
+      check wEpicMemoCode == 0
+      check wEpicMemoRes.getOrDefault("key2_memoized").getBool(false) == true
+      check countLines(fullLog) == 1
+
+      let (wEpicForceRes, wEpicForceCode) = doBraidWeave(
+        branchParam = "epic/tiered-a",
+        baseRefParam = "main",
+        strandDirParam = repo,
+        noNotify = true,
+        forceRetest = true
+      )
+      check wEpicForceCode == 0
+      check not wEpicForceRes.getOrDefault("key2_memoized").getBool(false)
+      check countLines(fullLog) == 2
+
+      # 2. VINE_EPIC_TEST_COMMAND overrides [verification].epic_test_command
+      putEnv("VINE_EPIC_TEST_COMMAND", envCmd)
+      let cfgEnv = loadVineConfig(startDir = repo)
+      check cfgEnv.epicTestCommand == envCmd
+
+      let childEnvId = nextId("tiered-env")
+      let (sEnvRes, sEnvCode) = doStrandNew(
+        taskId = childEnvId,
+        repoDirParam = repo,
+        forceWorktree = true,
+        parentBranch = "epic/tiered-env",
+        workerParam = "worker-tiered"
+      )
+      check sEnvCode == 0
+      let childEnvDir = sEnvRes["strand_path"].getStr()
+      commitFile(childEnvDir, "src/app.txt", "env\n", "update env feature")
+      commitFile(childEnvDir, "CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n- Add env feature\n", "update changelog")
+      let (_, wChildEnvCode) = doBraidWeave(
+        branchParam = "strand/" & childEnvId,
+        baseRefParam = "epic/tiered-env",
+        strandDirParam = childEnvDir,
+        allowUnaudited = true,
+        noNotify = true
+      )
+      check wChildEnvCode == 0
+
+      let (wEpicEnvRes, wEpicEnvCode) = doBraidWeave(
+        branchParam = "epic/tiered-env",
+        baseRefParam = "main",
+        strandDirParam = repo,
+        noNotify = true
+      )
+      check wEpicEnvCode == 0
+      check wEpicEnvRes["status"].getStr() == "woven"
+      check countLines(envLog) == 1
+      delEnv("VINE_EPIC_TEST_COMMAND")
+
+      # 3. Fallback when epic_test_command is unset runs test_command
+      let fbRepo = createRepo("tiered-fallback-repo")
+      let fbLog = testTmpDir / "tiered_fallback.log"
+      let fbCmd = "sh -c " & quoteShell("echo fallback >> " & quoteShell(fbLog))
+      commitFile(fbRepo, "src/app.txt", "base\n", "add base app file")
+      commitFile(fbRepo, "vine.toml",
+        "[project]\nprimary_branch = \"main\"\n\n" &
+        "[verification]\n" &
+        "test_command = " & escapeJson(fbCmd) & "\n",
+        "configure fallback test_command only")
+
+      let fbChildId = nextId("tiered-fb")
+      let (sFbRes, sFbCode) = doStrandNew(
+        taskId = fbChildId,
+        repoDirParam = fbRepo,
+        forceWorktree = true,
+        parentBranch = "epic/tiered-fb",
+        workerParam = "worker-tiered"
+      )
+      check sFbCode == 0
+      let fbChildDir = sFbRes["strand_path"].getStr()
+      commitFile(fbChildDir, "src/app.txt", "fb\n", "update fb feature")
+      commitFile(fbChildDir, "CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n- Add fb feature\n", "update changelog")
+      let (_, wFbChildCode) = doBraidWeave(
+        branchParam = "strand/" & fbChildId,
+        baseRefParam = "epic/tiered-fb",
+        strandDirParam = fbChildDir,
+        allowUnaudited = true,
+        noNotify = true
+      )
+      check wFbChildCode == 0
+      check countLines(fbLog) == 1
+
+      let (wFbEpicRes, wFbEpicCode) = doBraidWeave(
+        branchParam = "epic/tiered-fb",
+        baseRefParam = "main",
+        strandDirParam = fbRepo,
+        noNotify = true
+      )
+      check wFbEpicCode == 0
+      check wFbEpicRes["status"].getStr() == "woven"
+      check countLines(fbLog) == 2
 teardownSuite()
