@@ -209,7 +209,13 @@ vine gate
 
 # Output as structured JSON:
 vine gate --json
+
+# Allow intentional edits to files matching [contracts].sealed_paths (mutually exclusive with --skeleton):
+vine gate --amend-contract
+vine submit --author <agent_id> --amend-contract
 ```
+
+When `--amend-contract` is passed, Key 2 runs normally on a passing suite, records `contract_amended` and `amended_sealed_paths`, surfaces a `[CONTRACT AMENDMENT]` callout in `vine audit inspect` and audit reports, and refreshes `epic/*` `sealed_hashes` on `vine weave` so sibling strands detect `ExitGateStaleContract` until they run `vine sync`. Two-Point Diff remains active; pass `--allow-test-only` explicitly if the amendment only updates sealed contract tests.
 
 Once both keys pass:
 ```bash

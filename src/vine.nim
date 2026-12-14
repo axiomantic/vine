@@ -23,8 +23,8 @@ proc printHelp*() =
   echo "  vine list [--repo <path>] [--all]"
   echo "  vine status [task_id|path] [--dir <path>] [--json]"
   echo "  vine collisions [--repo <path>] [--json]"
-  echo "  vine gate [branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--submit] [--author <name>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--timeout <sec>] [--skip-tests] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--skeleton] [--ensure-unreleased] [--test-command <cmd>] [--json] [-- <command...>]"
-  echo "  vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <name>] [--commit <msg>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--trace-ref <path|json>] [--skeleton] [--listen] [--timeout <sec>] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--test-command <cmd>] [--no-notify] [--json]"
+  echo "  vine gate [branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--submit] [--author <name>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--timeout <sec>] [--skip-tests] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--skeleton] [--amend-contract] [--ensure-unreleased] [--test-command <cmd>] [--json] [-- <command...>]"
+  echo "  vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <name>] [--commit <msg>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--trace-ref <path|json>] [--skeleton] [--amend-contract] [--listen] [--timeout <sec>] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--test-command <cmd>] [--no-notify] [--json]"
   echo "  vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--auditor <name>] [--ticket <hex>] [--evidence <text>] [--reason <text>] [--defect <tag>] [--notes <text>] [--findings <file>] [--since-last-reject] [--dir <path>] [--force] [--listen] [--no-notify] [--json]"
   echo "  vine sync [--dir <path>] [--base <ref>] [--parent <ref>] [--rebase]"
   echo "  vine weave [branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--force] [--force-retest] [--timeout <sec>] [--allow-no-tests] [--allow-no-changelog] [--allow-unaudited] [--test-command <cmd>] [--no-notify]"
@@ -95,7 +95,7 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --json                Output collisions as JSON"
     return true
   of "gate", "check":
-    echo "Usage: vine gate [task_id|branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--submit] [--author <agent_id>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--timeout <sec>] [--skip-tests] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--allow-role-id] [--skeleton] [--ensure-unreleased] [--test-command <cmd>] [--json] [-- <command...>]"
+    echo "Usage: vine gate [task_id|branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--submit] [--author <agent_id>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--timeout <sec>] [--skip-tests] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--allow-role-id] [--skeleton] [--amend-contract] [--ensure-unreleased] [--test-command <cmd>] [--json] [-- <command...>]"
     echo ""
     echo "Options:"
     echo "  --task, --task-id        Target task ID"
@@ -115,12 +115,13 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --allow-defeat-devices   [Deprecated no-op] Heuristic enforcement moved to Key 3 Pillar 6"
     echo "  --allow-role-id          Allow generic role titles as agent ID"
     echo "  --skeleton               Two-Phase Red-Before-Green contract skeleton mode + Redis sealing"
+    echo "  --amend-contract         Allow intentional sealed contract amendments (surfaces audit callout; mutually exclusive with --skeleton)"
     echo "  --ensure-unreleased      Automatically ensure Unreleased section in changelog"
     echo "  --test-command <cmd>     Explicit command to execute tests"
     echo "  --json                   Output gate results as JSON"
     return true
   of "submit":
-    echo "Usage: vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <agent_id>] [--commit <msg>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--trace-ref <path|json>] [--listen] [--timeout <sec>] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--allow-role-id] [--skeleton] [--test-command <cmd>] [--no-notify] [--json]"
+    echo "Usage: vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <agent_id>] [--commit <msg>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--trace-ref <path|json>] [--listen] [--timeout <sec>] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--allow-role-id] [--skeleton] [--amend-contract] [--test-command <cmd>] [--no-notify] [--json]"
     echo ""
     echo "Options:"
     echo "  --task, --task-id        Target task ID (can be run from canonical repo root)"
@@ -141,6 +142,7 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --allow-defeat-devices   [Deprecated no-op] Heuristic enforcement moved to Key 3 Pillar 6"
     echo "  --allow-role-id          Allow generic role titles as agent ID"
     echo "  --skeleton               Two-Phase Red-Before-Green contract skeleton mode + Redis sealing"
+    echo "  --amend-contract         Allow intentional sealed contract amendments (surfaces audit callout; mutually exclusive with --skeleton)"
     echo "  --no-notify              Silence Redis notifications"
     echo "  --json                   Output submission result as JSON"
     return true
@@ -459,6 +461,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     var sealPaths: seq[string] = @[]
     var jsonOut = false
     var isSkeleton = false
+    var amendContract = false
     var allowRoleId = false
     var i = 1
     while i < args.len:
@@ -514,17 +517,18 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a == "--allow-role-id": allowRoleId = true
       elif a == "--ensure-unreleased": autoEnsureUnreleased = true
       elif a == "--skeleton": isSkeleton = true
+      elif a == "--amend-contract": amendContract = true
       elif a == "--submit": submit = true
       elif a == "--json": jsonOut = true
       elif not a.startsWith("-") and target.len == 0:
         target = a
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine gate")
-        stderr.writeLine("Valid options: --task, --task-id, --strand, --base (--parent, -b), --dir (-d), --own, --seal, --build-command, --test-command, --author (--agent, --worker, --agent-id, --id), --timeout (-t), --skip-tests, --force-retest, --allow-no-tests, --allow-test-only, --allow-no-changelog, --allow-defeat-devices, --allow-role-id, --ensure-unreleased, --skeleton, --submit, --json")
+        stderr.writeLine("Valid options: --task, --task-id, --strand, --base (--parent, -b), --dir (-d), --own, --seal, --build-command, --test-command, --author (--agent, --worker, --agent-id, --id), --timeout (-t), --skip-tests, --force-retest, --allow-no-tests, --allow-test-only, --allow-no-changelog, --allow-defeat-devices, --allow-role-id, --ensure-unreleased, --skeleton, --amend-contract, --submit, --json")
         quit(2)
       inc i
     let effectiveTarget = if target.len > 0: target else: branch
-    let (res, code) = doBraidGate(effectiveTarget, baseRef, strandDir, skipTests, testCmd, allowNoTests, allowTestOnly, timeoutSec, allowNoChangelog, autoEnsureUnreleased, submit, author, allowDefeatDevices, isSkeleton = isSkeleton, allowRoleId = allowRoleId, ownPathsParam = ownPaths, sealPathsParam = sealPaths, buildCmdParam = buildCmd, forceRetest = forceRetest)
+    let (res, code) = doBraidGate(effectiveTarget, baseRef, strandDir, skipTests, testCmd, allowNoTests, allowTestOnly, timeoutSec, allowNoChangelog, autoEnsureUnreleased, submit, author, allowDefeatDevices, isSkeleton = isSkeleton, allowRoleId = allowRoleId, ownPathsParam = ownPaths, sealPathsParam = sealPaths, buildCmdParam = buildCmd, forceRetest = forceRetest, amendContract = amendContract)
     if jsonOut:
       echo pretty(res)
     else:
@@ -541,6 +545,11 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
           echo "  Semantic  : " & statusLabel & " (" & res{"test_command"}.getStr() & " in " & $res{"test_duration_ms"}.getFloat() & " ms)"
         if res.hasKey("is_skeleton") and res["is_skeleton"].getBool(false):
           echo "  Skeleton  : Contract Skeleton Mode (Two-Phase Red-Before-Green + Sealed)"
+        if res.hasKey("contract_amended") and res["contract_amended"].getBool(false):
+          var apList: seq[string] = @[]
+          if res.hasKey("amended_sealed_paths") and res["amended_sealed_paths"].kind == JArray:
+            for p in res["amended_sealed_paths"]: apList.add(p.getStr())
+          echo "  Contract  : [CONTRACT AMENDMENT] " & apList.join(", ")
         if res.hasKey("changelog_gate"):
           echo "  Changelog : " & res{"changelog_gate"}.getStr()
         if res.hasKey("gate_token"):
@@ -560,8 +569,15 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         else:
           stderr.writeLine(pretty(res))
       elif code == 2:
-        stderr.writeLine("[FAILURE] Key 2 Semantic Compiler Gate Failed:")
-        stderr.writeLine(res{"compiler_output"}.getStr())
+        if res.hasKey("error"):
+          let errMsg = res["error"].getStr()
+          if errMsg.startsWith("Error:") or errMsg.startsWith("["):
+            stderr.writeLine(errMsg)
+          else:
+            stderr.writeLine("[ERROR] " & errMsg)
+        else:
+          stderr.writeLine("[FAILURE] Key 2 Semantic Compiler Gate Failed:")
+          stderr.writeLine(res{"compiler_output"}.getStr())
       elif code == 3:
         stderr.writeLine("[VIOLATION] Two-Point Diff Verification Failed:")
         stderr.writeLine(res{"two_point_diff_error"}.getStr())
@@ -605,6 +621,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     var sealPaths: seq[string] = @[]
     var allowRoleId = false
     var isSkeleton = false
+    var amendContract = false
     var jsonOut = false
     var i = 1
     while i < args.len:
@@ -666,13 +683,14 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a == "--allow-defeat-devices": allowDefeatDevices = true
       elif a == "--allow-role-id": allowRoleId = true
       elif a == "--skeleton": isSkeleton = true
+      elif a == "--amend-contract": amendContract = true
       elif a == "--no-notify": noNotify = true
       elif a == "--json": jsonOut = true
       elif not a.startsWith("-") and target.len == 0:
         target = a
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine submit")
-        stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --author (--agent, --worker, --agent-id, --id), --commit (-m, --message), --dir (-d), --own, --seal, --build-command, --trace-ref, --test-command, --timeout (-t), --listen (-l), --force-retest, --allow-no-tests, --allow-test-only, --allow-no-changelog, --allow-defeat-devices, --allow-role-id, --skeleton, --no-notify, --json")
+        stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --author (--agent, --worker, --agent-id, --id), --commit (-m, --message), --dir (-d), --own, --seal, --build-command, --trace-ref, --test-command, --timeout (-t), --listen (-l), --force-retest, --allow-no-tests, --allow-test-only, --allow-no-changelog, --allow-defeat-devices, --allow-role-id, --skeleton, --amend-contract, --no-notify, --json")
         quit(2)
       inc i
     let effectiveTarget = if target.len > 0: target else: strandDir
@@ -695,7 +713,8 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       sealPathsParam = sealPaths,
       buildCmdParam = buildCmd,
       traceRefParam = traceRef,
-      forceRetest = forceRetest
+      forceRetest = forceRetest,
+      amendContract = amendContract
     )
     if jsonOut:
       echo pretty(res)
@@ -710,6 +729,11 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
           echo "  Trace Ref : " & res{"trace_ref_sha256"}.getStr("")
         if res.hasKey("is_skeleton") and res["is_skeleton"].getBool(false):
           echo "  Skeleton  : Contract Skeleton Mode (Two-Phase Red-Before-Green + Sealed)"
+        if res.hasKey("contract_amended") and res["contract_amended"].getBool(false):
+          var apList: seq[string] = @[]
+          if res.hasKey("amended_sealed_paths") and res["amended_sealed_paths"].kind == JArray:
+            for p in res["amended_sealed_paths"]: apList.add(p.getStr())
+          echo "  Contract  : [CONTRACT AMENDMENT] " & apList.join(", ")
         if res.hasKey("commit"):
           echo "  Committed : " & res{"commit"}.getStr("")
         if res.hasKey("notification") and res["notification"].hasKey("primary_mode"):
@@ -926,6 +950,15 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
             for p in res["sealed_paths"]: spList.add(p.getStr())
             echo "  Sealed Paths      : " & spList.join(", ")
           echo "  Stamped in Redis  : Yes (ready for 'vine audit approve')"
+          if res.getOrDefault("contract_amended").getBool(false):
+            var apList: seq[string] = @[]
+            if res.hasKey("amended_sealed_paths") and res["amended_sealed_paths"].kind == JArray:
+              for p in res["amended_sealed_paths"]: apList.add(p.getStr())
+            echo "--------------------------------------------------------------------------------"
+            echo "[CONTRACT AMENDMENT] Sealed contract file(s) intentionally amended via --amend-contract:"
+            for ap in apList:
+              echo "  - " & ap
+            echo "Auditor MUST verify each amendment is intentional and does not weaken contract assertions."
           if res.hasKey("attached_execution_proof") and res["attached_execution_proof"].getStr("").len > 0:
             echo "--------------------------------------------------------------------------------"
             echo res["attached_execution_proof"].getStr("")

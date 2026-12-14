@@ -938,6 +938,16 @@ proc writeAuditMarkdownReport*(
   ]
   if isRatified and auditToken.len > 0:
     lines.add("- **Audit Token**: " & auditToken)
+  let contractAmended = (manifest != nil and manifest.hasKey("contract_amended") and (
+    (manifest["contract_amended"].kind == JBool and manifest["contract_amended"].getBool()) or
+    (manifest["contract_amended"].kind == JString and manifest["contract_amended"].getStr("").toLowerAscii == "true")
+  )) or (auditRes != nil and auditRes.getOrDefault("contract_amended").getBool(false))
+  if contractAmended:
+    var amendedPaths = if auditRes != nil: parseJsonStringList(auditRes, "amended_sealed_paths") else: @[]
+    if amendedPaths.len == 0 and manifest != nil:
+      amendedPaths = parseJsonStringList(manifest, "amended_sealed_paths")
+    let amendedDisplay = if amendedPaths.len > 0: amendedPaths.join(", ") else: "(none)"
+    lines.add("- **Contract Amended**: yes (" & amendedDisplay & ")")
   lines.add("")
   lines.add("## Verdict Details")
   lines.add("")
@@ -1006,8 +1016,14 @@ proc doBraidGate*(
   sealPathsParam: seq[string] = @[],
   buildCmdParam: string = "",
   traceRefParam: string = "",
-  forceRetest: bool = false
+  forceRetest: bool = false,
+  amendContract: bool = false
 ): tuple[output: JsonNode, exitCode: int] =
+  if isSkeleton and amendContract:
+    var errObj = newJObject()
+    errObj["status"] = %"error"
+    errObj["error"] = %"Error: --amend-contract and --skeleton are mutually exclusive."
+    return (errObj, 2)
   let traceRef = resolveTraceRef(traceRefParam)
   if not traceRef.ok:
     var errObj = newJObject()
@@ -1111,6 +1127,10 @@ proc doBraidGate*(
         journalDetails["trace_ref_sha256"] = %traceRef.sha256Hex
         if traceRef.traceUrl.len > 0:
           journalDetails["trace_url"] = %traceRef.traceUrl
+      if code == 0 and outRes.getOrDefault("contract_amended").getBool(false):
+        journalDetails["contract_amended"] = %true
+        if outRes.hasKey("amended_sealed_paths"):
+          journalDetails["amended_sealed_paths"] = outRes["amended_sealed_paths"]
       appendJournalEvent(
         event = evName,
         project = projectName,
@@ -1272,6 +1292,7 @@ proc doBraidGate*(
     res["error"] = %("Invalid sealed pattern: " & explicitSealParsed.err)
     return finishGate(res, ExitGateFailure)
   var effectiveSealedPaths = explicitSealParsed.patterns
+  var amendedSealedPaths: seq[string] = @[]
 
   if not isSkeleton:
     var epicHashes = initTable[string, string]()
@@ -1308,17 +1329,23 @@ proc doBraidGate*(
             break
         matched)
       if explicitlySealed:
-        res["status"] = %"contract_tampered"
-        res["clean"] = %false
-        res["contract_gate"] = %"FAIL"
-        res["contract_error"] = %("Contract Tampering Violation: Sealed contract file '" & p & "' cannot be modified, renamed, deleted, or symlinked in a non-skeleton strand.")
-        if strandTaskId.len > 0:
-          recordGateFailure(strandTaskId, priorState, res["contract_error"].getStr())
-        return finishGate(res, ExitGateContractTampered)
+        if amendContract:
+          if p notin amendedSealedPaths:
+            amendedSealedPaths.add(p)
+        else:
+          res["status"] = %"contract_tampered"
+          res["clean"] = %false
+          res["contract_gate"] = %"FAIL"
+          res["contract_error"] = %("Contract Tampering Violation: Sealed contract file '" & p & "' cannot be modified, renamed, deleted, or symlinked in a non-skeleton strand.")
+          if strandTaskId.len > 0:
+            recordGateFailure(strandTaskId, priorState, res["contract_error"].getStr())
+          return finishGate(res, ExitGateContractTampered)
 
     # Check 2: Stale Contract (ExitGateStaleContract = 10)
     for sealedRel, expectedHash in epicHashes:
       if expectedHash.len == 0: continue
+      if amendContract and sealedRel in amendedSealedPaths:
+        continue
       let containment = validatePathContainment(strandDir, sealedRel)
       if not containment.ok or containment.isSymlink:
         res["status"] = %"stale_contract"
@@ -1795,6 +1822,9 @@ proc doBraidGate*(
   # Both Keys and Two-Point Diff Passed!
   if isSkeleton:
     res["is_skeleton"] = %true
+  if amendedSealedPaths.len > 0:
+    res["contract_amended"] = %true
+    res["amended_sealed_paths"] = %amendedSealedPaths
 
   let testOutputHash = if key2Memoized and manifest != nil and manifest.getOrDefault("test_output_hash").getStr("").len > 0:
                          manifest.getOrDefault("test_output_hash").getStr("")
@@ -1824,6 +1854,12 @@ proc doBraidGate*(
     extraObj["gate_report_path"] = %(getVineReportDir(projectName, reportTaskId) / "gate-latest.md")
     if isSkeleton:
       extraObj["is_skeleton"] = %"true"
+    if amendedSealedPaths.len > 0:
+      extraObj["contract_amended"] = %"true"
+      extraObj["amended_sealed_paths"] = %($(%amendedSealedPaths))
+    elif not submit and manifest != nil and manifest.hasKey("contract_amended"):
+      extraObj["contract_amended"] = %"false"
+      extraObj["amended_sealed_paths"] = %"[]"
     if customTestUsed:
       extraObj["custom_test_used"] = %"true"
     if effectiveBuildCmd.len > 0:
@@ -1936,8 +1972,14 @@ proc doStrandSubmit*(
   sealPathsParam: seq[string] = @[],
   buildCmdParam: string = "",
   traceRefParam: string = "",
-  forceRetest: bool = false
+  forceRetest: bool = false,
+  amendContract: bool = false
 ): tuple[output: JsonNode, exitCode: int] =
+  if isSkeleton and amendContract:
+    var errObj = newJObject()
+    errObj["status"] = %"error"
+    errObj["error"] = %"Error: --amend-contract and --skeleton are mutually exclusive."
+    return (errObj, 2)
   let traceRef = resolveTraceRef(traceRefParam)
   if not traceRef.ok:
     var errObj = newJObject()
@@ -2015,7 +2057,8 @@ proc doStrandSubmit*(
     sealPathsParam = sealPathsParam,
     buildCmdParam = buildCmdParam,
     traceRefParam = traceRefParam,
-    forceRetest = forceRetest
+    forceRetest = forceRetest,
+    amendContract = amendContract
   )
 
   if gateCode != 0:
@@ -2034,6 +2077,13 @@ proc doStrandSubmit*(
     else:
       if manifest.hasKey("trace_ref"): manifest.delete("trace_ref")
       if manifest.hasKey("trace_ref_sha256"): manifest.delete("trace_ref_sha256")
+    if gateRes.getOrDefault("contract_amended").getBool(false):
+      manifest["contract_amended"] = %"true"
+      if gateRes.hasKey("amended_sealed_paths"):
+        manifest["amended_sealed_paths"] = %($gateRes["amended_sealed_paths"])
+    else:
+      if manifest.hasKey("contract_amended"): manifest.delete("contract_amended")
+      if manifest.hasKey("amended_sealed_paths"): manifest.delete("amended_sealed_paths")
 
   let effProject = resolveProjectName(strandDir, manifest)
 
@@ -2053,6 +2103,10 @@ proc doStrandSubmit*(
     res["sealed_hashes"] = gateRes["sealed_hashes"]
   if gateRes.hasKey("owned_paths"):
     res["owned_paths"] = gateRes["owned_paths"]
+  if gateRes.getOrDefault("contract_amended").getBool(false):
+    res["contract_amended"] = %true
+    if gateRes.hasKey("amended_sealed_paths"):
+      res["amended_sealed_paths"] = gateRes["amended_sealed_paths"]
   res["message"] = %"Strand passed Keys 1 & 2 and is submitted for independent Key 3 Adversarial Audit."
   if autoCommitted:
     res["auto_committed"] = %true
@@ -2161,6 +2215,19 @@ proc doStrandAuditInspect*(
   res["parent_branch"] = %parentBranch
   res["owned_paths"] = %ownedPaths
   res["sealed_paths"] = %sealedPaths
+  let contractAmended = manifest.hasKey("contract_amended") and (
+    (manifest["contract_amended"].kind == JBool and manifest["contract_amended"].getBool()) or
+    (manifest["contract_amended"].kind == JString and manifest["contract_amended"].getStr("").toLowerAscii == "true")
+  )
+  let amendedSealedPaths = parseJsonStringList(manifest, "amended_sealed_paths")
+  if contractAmended and amendedSealedPaths.len > 0:
+    res["contract_amended"] = %true
+    res["amended_sealed_paths"] = %amendedSealedPaths
+    res["contract_amendment_warning"] = %(
+      "[CONTRACT AMENDMENT] Sealed contract file(s) intentionally amended via --amend-contract: " &
+      amendedSealedPaths.join(", ") &
+      ". Auditor MUST verify each amendment is intentional and does not weaken contract assertions."
+    )
   if manifest.hasKey("is_skeleton"):
     let isSk = manifest["is_skeleton"]
     res["is_skeleton"] = %(isSk.kind == JBool and isSk.getBool or isSk.kind == JString and isSk.getStr == "true")

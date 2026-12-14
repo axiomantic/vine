@@ -194,6 +194,29 @@ proc buildStrandNotificationPayload*(
                       else: ""
     if traceRefSha.len > 0:
       payload["trace_ref_sha256"] = %traceRefSha
+    var contractAmended = false
+    if details != nil and details.hasKey("contract_amended"):
+      let ca = details["contract_amended"]
+      contractAmended = (ca.kind == JBool and ca.getBool()) or (ca.kind == JString and ca.getStr("").toLowerAscii == "true")
+    elif manifest != nil and manifest.hasKey("contract_amended"):
+      let ca = manifest["contract_amended"]
+      contractAmended = (ca.kind == JBool and ca.getBool()) or (ca.kind == JString and ca.getStr("").toLowerAscii == "true")
+    if contractAmended:
+      payload["contract_amended"] = %true
+      var amendedNode: JsonNode = nil
+      if details != nil and details.hasKey("amended_sealed_paths") and details["amended_sealed_paths"].kind == JArray and details["amended_sealed_paths"].len > 0:
+        amendedNode = details["amended_sealed_paths"]
+      elif manifest != nil and manifest.hasKey("amended_sealed_paths"):
+        if manifest["amended_sealed_paths"].kind == JArray and manifest["amended_sealed_paths"].len > 0:
+          amendedNode = manifest["amended_sealed_paths"]
+        elif manifest["amended_sealed_paths"].kind == JString and manifest["amended_sealed_paths"].getStr("").strip().len > 0:
+          try:
+            let parsed = parseJson(manifest["amended_sealed_paths"].getStr(""))
+            if parsed.kind == JArray and parsed.len > 0:
+              amendedNode = parsed
+          except CatchableError: discard
+      if amendedNode != nil:
+        payload["amended_sealed_paths"] = amendedNode
 
   of "AUDIT_RATIFIED":
     subject = "AUDIT_RATIFIED: " & taskId & " (Key 3 Gate Passed)"

@@ -1508,4 +1508,264 @@ test_command = "sleep 1"
       check wFbEpicCode == 0
       check wFbEpicRes["status"].getStr() == "woven"
       check countLines(fbLog) == 2
+
+  test "--amend-contract allows intentional sealed edits, surfaces audit callout, clears on re-submit, refreshes epic sealed_hashes, and rejects --skeleton":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+      let origJournalEnv = getEnv("GARDEN_JOURNAL_PATH")
+      let testJournalPath = testTmpDir / "amend_contract_journal.jsonl"
+      putEnv("GARDEN_JOURNAL_PATH", testJournalPath)
+      defer:
+        if origJournalEnv.len > 0: putEnv("GARDEN_JOURNAL_PATH", origJournalEnv)
+        else: delEnv("GARDEN_JOURNAL_PATH")
+
+      let repo = createRepo("amend-contract-repo")
+      commitFile(repo, "vine.toml", """
+primary_branch = "main"
+
+[contracts]
+sealed_paths = ["src/contract.nim", "src/contract_b.nim"]
+""", "configure sealed paths")
+      commitFile(repo, "src/contract.nim", "proc contractVal*(): int = 189\n", "contract a v1")
+      commitFile(repo, "src/contract_b.nim", "proc contractB*(): int = 1\n", "contract b v1")
+      commitFile(repo, "src/consumer.nim", "import contract, contract_b\nproc run*(): int = contractVal() + contractB()\n", "consumer")
+
+      let tidMain = nextId("amend-main")
+      let (mMain, cMain) = doStrandNew(tidMain, repoDirParam = repo, parentBranch = "main")
+      check cMain == 0
+      let dirMain = mMain["strand_path"].getStr()
+      commitFile(dirMain, "src/contract.nim", "proc contractVal*(): int = 190\n", "update sealed contract to 190")
+      commitFile(dirMain, "CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n\n- Update contract constant\n", "changelog")
+
+      # 1. Mutual exclusion: --skeleton and --amend-contract fail cleanly (direct & CLI)
+      let (mutGateRes, mutGateCode) = doBraidGate(
+        strandDirParam = dirMain,
+        baseRefParam = "main",
+        isSkeleton = true,
+        amendContract = true,
+        testCmdParam = "nim check --hints:off -p:src src/consumer.nim"
+      )
+      check mutGateCode == 2
+      check mutGateRes["status"].getStr() == "error"
+      check mutGateRes["error"].getStr().contains("mutually exclusive")
+
+      let (mutSubRes, mutSubCode) = doStrandSubmit(
+        strandDirParam = dirMain,
+        authorParam = "vine-siderite-test",
+        isSkeleton = true,
+        amendContract = true,
+        noNotify = true,
+        testCmdParam = "nim check --hints:off -p:src src/consumer.nim"
+      )
+      check mutSubCode == 2
+      check mutSubRes["status"].getStr() == "error"
+
+      setCurrentDir(dirMain)
+      let cliMutRes = runVineInProcess(["submit", "--author", "vine-siderite-test", "--skeleton", "--amend-contract", "--no-notify"])
+      check cliMutRes.code == 2
+      check cliMutRes.errStr.contains("mutually exclusive")
+
+      # 2. Default preserved: editing sealed_paths without --amend-contract fails ExitGateContractTampered (8)
+      let (gDefault, codeDefault) = doBraidGate(
+        strandDirParam = dirMain,
+        baseRefParam = "main",
+        testCmdParam = "nim check --hints:off -p:src src/consumer.nim"
+      )
+      check codeDefault == ExitGateContractTampered
+      check gDefault["status"].getStr() == "contract_tampered"
+      check gDefault["contract_gate"].getStr() == "FAIL"
+
+      # 3. Positive control: same edit with --amend-contract passes gate & submit, stamps metadata, callout, notification, report, and journal
+      let (gAmend, codeAmend) = doBraidGate(
+        strandDirParam = dirMain,
+        baseRefParam = "main",
+        amendContract = true,
+        testCmdParam = "nim check --hints:off -p:src src/consumer.nim"
+      )
+      check codeAmend == 0
+      check gAmend["status"].getStr() == "green"
+      check gAmend["contract_amended"].getBool() == true
+      check gAmend["amended_sealed_paths"] == % @["src/contract.nim"]
+
+      let (subAmend, codeSubAmend) = doStrandSubmit(
+        strandDirParam = dirMain,
+        authorParam = "vine-siderite-test",
+        amendContract = true,
+        noNotify = true,
+        testCmdParam = "nim check --hints:off -p:src src/consumer.nim"
+      )
+      check codeSubAmend == 0
+      check subAmend["status"].getStr() == "ready_for_audit"
+      check subAmend["contract_amended"].getBool() == true
+      check subAmend["amended_sealed_paths"] == % @["src/contract.nim"]
+
+      # Verify STRAND_SUBMITTED notification payload carries contract_amended + amended_sealed_paths
+      let manifestAfterSub = getStrandRedis(tidMain)
+      check manifestAfterSub["contract_amended"].getStr() == "true"
+      check parseJsonStringList(manifestAfterSub, "amended_sealed_paths") == @["src/contract.nim"]
+      let notif = buildStrandNotificationPayload(manifestAfterSub, "STRAND_SUBMITTED", subAmend)
+      check notif.payload["contract_amended"].getBool() == true
+      check notif.payload["amended_sealed_paths"] == % @["src/contract.nim"]
+
+      # Verify journal.jsonl strand_submitted event carries contract_amended + amended_sealed_paths
+      check fileExists(testJournalPath)
+      var foundAmendedJournal = false
+      for line in readFile(testJournalPath).splitLines():
+        if line.strip().len == 0: continue
+        let ev = parseJson(line)
+        if ev.getOrDefault("event").getStr() == "strand_submitted" and ev.getOrDefault("task_id").getStr() == tidMain:
+          let det = ev["details"]
+          if det.getOrDefault("contract_amended").getBool(false) and det["amended_sealed_paths"] == % @["src/contract.nim"]:
+            foundAmendedJournal = true
+      check foundAmendedJournal == true
+
+      # Verify vine audit inspect surfaces [CONTRACT AMENDMENT] in JSON and CLI output
+      let (inspAmend, codeInspAmend) = doStrandAuditInspect(strandDirParam = dirMain, taskIdParam = tidMain)
+      check codeInspAmend == 0
+      check inspAmend["contract_amended"].getBool() == true
+      check inspAmend["amended_sealed_paths"] == % @["src/contract.nim"]
+      check inspAmend["contract_amendment_warning"].getStr().contains("[CONTRACT AMENDMENT]")
+      check inspAmend["contract_amendment_warning"].getStr().contains("src/contract.nim")
+
+      setCurrentDir(dirMain)
+      let cliInspectRes = runVineInProcess(["audit", "inspect", tidMain])
+      check cliInspectRes.code == 0
+      check cliInspectRes.outStr.contains("[CONTRACT AMENDMENT]")
+      check cliInspectRes.outStr.contains("src/contract.nim")
+
+      # Reject round 1 and verify audit-round-1.md includes Contract Amended line
+      let (rejOut, rejCode) = doStrandAudit(
+        "reject",
+        strandDirParam = dirMain,
+        auditorParam = "vine-moose-test",
+        reasonParam = "Revert sealed edit and keep contract unchanged",
+        noNotify = true
+      )
+      check rejCode == 0
+      let round1Path = rejOut["audit_report_path"].getStr()
+      check fileExists(round1Path)
+      check readFile(round1Path).contains("- **Contract Amended**: yes (src/contract.nim)")
+
+      # 4. Re-submit without --amend-contract (after reverting sealed file) clears stale contract_amended metadata
+      commitFile(dirMain, "src/contract.nim", "proc contractVal*(): int = 189\n", "restore sealed contract")
+      commitFile(dirMain, "src/consumer.nim", "import contract, contract_b\nproc run*(): int = contractVal() + contractB() + 1\n", "non-sealed update")
+      let (subClean, codeSubClean) = doStrandSubmit(
+        strandDirParam = dirMain,
+        authorParam = "vine-siderite-test",
+        amendContract = false,
+        noNotify = true,
+        testCmdParam = "nim check --hints:off -p:src src/consumer.nim"
+      )
+      check codeSubClean == 0
+      check not subClean.hasKey("contract_amended")
+      check not subClean.hasKey("amended_sealed_paths")
+
+      let manifestClean = getStrandRedis(tidMain)
+      check not manifestClean.hasKey("contract_amended")
+      check not manifestClean.hasKey("amended_sealed_paths")
+      let notifClean = buildStrandNotificationPayload(manifestClean, "STRAND_SUBMITTED", subClean)
+      check not notifClean.payload.hasKey("contract_amended")
+      check not notifClean.payload.hasKey("amended_sealed_paths")
+      let (inspClean, codeInspClean) = doStrandAuditInspect(strandDirParam = dirMain, taskIdParam = tidMain)
+      check codeInspClean == 0
+      check not inspClean.hasKey("contract_amended")
+      check not inspClean.hasKey("amended_sealed_paths")
+
+      # 5. Epic sealed_hashes refresh on weave: amending a sealed file on epic/* updates Redis so sibling hits ExitGateStaleContract (10) until vine sync
+      discard gitOk(repo, "branch epic/amend-e main")
+      let hA1 = sha256(readFile(repo / "src/contract.nim"))
+      let hB1 = sha256(readFile(repo / "src/contract_b.nim"))
+      var initHashes = newJObject()
+      initHashes["src/contract.nim"] = %hA1
+      initHashes["src/contract_b.nim"] = %hB1
+      let initSeal = sealEpicRedis("amend-contract-repo", "epic/amend-e", $initHashes, $(% @["src/contract.nim", "src/contract_b.nim"]), "seed-skel", "0", true)
+      check initSeal["status"].getStr() == "OK"
+
+      let tidEpicAmend = nextId("epic-amend")
+      let (mEA, cEA) = doStrandNew(tidEpicAmend, repoDirParam = repo, parentBranch = "epic/amend-e")
+      check cEA == 0
+      let dirEA = mEA["strand_path"].getStr()
+
+      let tidEpicSib = nextId("epic-sib")
+      let (mES, cES) = doStrandNew(tidEpicSib, repoDirParam = repo, parentBranch = "epic/amend-e")
+      check cES == 0
+      let dirES = mES["strand_path"].getStr()
+      commitFile(dirES, "src/consumer.nim", "import contract, contract_b\nproc run*(): int = contractVal() + contractB() + 2\n", "sibling work")
+
+      commitFile(dirEA, "src/contract.nim", "proc contractVal*(): int = 200\n", "amend contract on epic child")
+      commitFile(dirEA, "CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n\n- Amend epic contract\n", "epic changelog")
+
+      let (subEA, codeSubEA) = doStrandSubmit(
+        strandDirParam = dirEA,
+        authorParam = "vine-siderite-test",
+        amendContract = true,
+        noNotify = true,
+        testCmdParam = "nim check --hints:off -p:src src/consumer.nim"
+      )
+      check codeSubEA == 0
+      check subEA["contract_amended"].getBool() == true
+
+      let (_, codeInspEA) = doStrandAuditInspect(strandDirParam = dirEA, taskIdParam = tidEpicAmend)
+      check codeInspEA == 0
+      let (appEA, codeAppEA) = doStrandAudit(
+        "approve",
+        strandDirParam = dirEA,
+        auditorParam = "vine-moose-test",
+        evidenceParam = "Verified intentional contract amendment in src/contract.nim (189 -> 200).",
+        noNotify = true
+      )
+      check codeAppEA == 0
+      let appRoundPath = appEA["audit_report_path"].getStr()
+      check fileExists(appRoundPath)
+      check readFile(appRoundPath).contains("- **Contract Amended**: yes (src/contract.nim)")
+
+      let expectedNewHash = sha256(readFile(dirEA / "src/contract.nim"))
+      check expectedNewHash != hA1
+
+      let (wEA, codeWeaveEA) = doBraidWeave(
+        branchParam = "strand/" & tidEpicAmend,
+        baseRefParam = "epic/amend-e",
+        strandDirParam = dirEA,
+        noNotify = true
+      )
+      check codeWeaveEA == 0
+      check wEA["status"].getStr() == "woven"
+
+      # Epic sealed_hashes in Redis must now hold expectedNewHash for src/contract.nim and hB1 for src/contract_b.nim
+      let refreshedSeal = getEpicSealRedis("amend-contract-repo", "epic/amend-e")
+      check refreshedSeal["status"].getStr() == "OK"
+      check refreshedSeal["sealed_hashes"]["src/contract.nim"].getStr() == expectedNewHash
+      check refreshedSeal["sealed_hashes"]["src/contract_b.nim"].getStr() == hB1
+
+      # Sibling child strand detects ExitGateStaleContract (10) on untouched src/contract.nim (even if --amend-contract is passed!)
+      let (gSibStale, codeSibStale) = doBraidGate(
+        strandDirParam = dirES,
+        baseRefParam = "epic/amend-e",
+        allowNoChangelog = true,
+        testCmdParam = "nim check --hints:off -p:src src/consumer.nim"
+      )
+      check codeSibStale == ExitGateStaleContract
+      check gSibStale["status"].getStr() == "stale_contract"
+
+      let (gSibStaleAmend, codeSibStaleAmend) = doBraidGate(
+        strandDirParam = dirES,
+        baseRefParam = "epic/amend-e",
+        allowNoChangelog = true,
+        amendContract = true,
+        testCmdParam = "nim check --hints:off -p:src src/consumer.nim"
+      )
+      check codeSibStaleAmend == ExitGateStaleContract
+      check gSibStaleAmend["status"].getStr() == "stale_contract"
+
+      # After vine sync, sibling strand passes cleanly (exit 0)
+      let (_, syncSibCode) = doStrandSync(dirES, baseRefParam = "epic/amend-e")
+      check syncSibCode == 0
+      let (gSibOk, codeSibOk) = doBraidGate(
+        strandDirParam = dirES,
+        baseRefParam = "epic/amend-e",
+        allowNoChangelog = true,
+        testCmdParam = "nim check --hints:off -p:src src/consumer.nim"
+      )
+      check codeSibOk == 0
+      check gSibOk["status"].getStr() == "green"
 teardownSuite()

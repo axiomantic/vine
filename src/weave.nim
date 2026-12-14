@@ -114,6 +114,10 @@ proc doBraidWeave*(
     manifest.getOrDefault("is_skeleton").getStr("") == "true" or
     manifest.getOrDefault("is_skeleton").getBool(false)
   )
+  let isContractAmendedManifest = manifest != nil and (
+    manifest.getOrDefault("contract_amended").getStr("") == "true" or
+    manifest.getOrDefault("contract_amended").getBool(false)
+  )
   var weaveKey2Memoized = false
 
   if isEpicToMain:
@@ -307,7 +311,8 @@ proc doBraidWeave*(
         timeoutSecParam = timeoutSecParam,
         testCmdParam = testCmdParam,
         isSkeleton = isSkelManifest,
-        forceRetest = forceRetest
+        forceRetest = forceRetest,
+        amendContract = isContractAmendedManifest
       )
       if gateCode != 0:
         var errObj = newJObject()
@@ -473,9 +478,61 @@ proc doBraidWeave*(
     manifest.getOrDefault("custom_test_used").getStr("") == "true" or
     manifest.getOrDefault("custom_test_used").getBool(false)
   )
+  let amendedSealedPaths = if manifest != nil: parseJsonStringList(manifest, "amended_sealed_paths") else: @[]
+  let contractAmendedOnManifest = manifest != nil and (
+    manifest.getOrDefault("contract_amended").getStr("") == "true" or
+    manifest.getOrDefault("contract_amended").getBool(false)
+  ) and amendedSealedPaths.len > 0
+
   if isEpicToMain:
     discard markEpicPendingRedis(projectName, branch, "0", "epic_woven")
   elif baseBranch.startsWith("epic/"):
+    if contractAmendedOnManifest and headSha.len > 0:
+      var sealedPatterns: seq[string] = @[]
+      let existingSeal = getEpicSealRedis(projectName, baseBranch)
+      var existingHashKeys: seq[string] = @[]
+      if existingSeal != nil and existingSeal.kind == JObject and existingSeal.getOrDefault("status").getStr("") == "OK":
+        for sp in parseJsonStringList(existingSeal, "sealed_paths"):
+          let normSp = normalizeRelPath(sp)
+          if normSp.len > 0 and normSp notin sealedPatterns:
+            sealedPatterns.add(normSp)
+        if existingSeal.hasKey("sealed_hashes") and existingSeal["sealed_hashes"].kind == JObject:
+          for k, _ in existingSeal["sealed_hashes"]:
+            let nk = normalizeRelPath(k)
+            if nk.len > 0:
+              if nk notin existingHashKeys: existingHashKeys.add(nk)
+              if nk notin sealedPatterns: sealedPatterns.add(nk)
+      for ap in amendedSealedPaths:
+        let normAp = normalizeRelPath(ap)
+        if normAp.len > 0 and normAp notin sealedPatterns:
+          sealedPatterns.add(normAp)
+
+      let (lsOut, lsCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " ls-tree -r --name-only -z " & quoteShell(headSha))
+      var treeFiles: seq[string] = @[]
+      if lsCode == 0 and lsOut.len > 0:
+        for tok in splitZOutput(lsOut):
+          let np = normalizeRelPath(tok)
+          if np.len > 0 and not isEphemeralMetadataPath(np):
+            treeFiles.add(np)
+
+      var targetFiles: seq[string] = @[]
+      for pat in sealedPatterns:
+        for candidate in treeFiles:
+          if matchPathPattern(pat, candidate) and candidate notin targetFiles:
+            targetFiles.add(candidate)
+      for k in existingHashKeys:
+        if k in treeFiles and k notin targetFiles:
+          targetFiles.add(k)
+
+      var refreshedHashes = newJObject()
+      var finalSealedPaths = sealedPatterns
+      for sf in targetFiles:
+        let (blobOut, blobCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " cat-file blob " & quoteShell(headSha & ":" & sf))
+        if blobCode == 0:
+          refreshedHashes[sf] = %sha256(blobOut)
+          if sf notin finalSealedPaths:
+            finalSealedPaths.add(sf)
+      discard sealEpicRedis(projectName, baseBranch, $refreshedHashes, $(%finalSealedPaths), tid, replace = true)
     let pendingReason = if customTestUsedOnManifest or testCmdParam.len > 0: "custom_test_used" else: "child_woven"
     discard markEpicPendingRedis(projectName, baseBranch, "1", pendingReason)
   elif customTestUsedOnManifest or testCmdParam.len > 0:

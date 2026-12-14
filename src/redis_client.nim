@@ -357,6 +357,8 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
       if s.hasKey("trace_ref_sha256"): s.delete("trace_ref_sha256")
       if s.hasKey("defect_codes"): s.delete("defect_codes")
       if s.hasKey("verified_test_command"): s.delete("verified_test_command")
+      if s.hasKey("contract_amended"): s.delete("contract_amended")
+      if s.hasKey("amended_sealed_paths"): s.delete("amended_sealed_paths")
       s["inspected_tree_sha"] = %""
       if args.len > 6 and args[6].len > 0:
         if args[6] == "1" or args[6].toLowerAscii == "true":

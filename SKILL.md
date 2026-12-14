@@ -129,7 +129,7 @@ Rhizo, Garden, and Vine coordinate all multi-agent work through the **Work Item 
 | `vine status [<task_id>] [--json]` / `vine list` | Inspect commits ahead/behind, `owned_paths`, `sealed_paths`, and lifecycle state. |
 | `vine collisions [--json]` | Forecast overlapping file footprints across active strands before merge. |
 | `vine changelog [entry]` | Record changes under `## [Unreleased]` (`--ensure-unreleased`, `--section`, `--check`). |
-| `vine gate [--skeleton] [--json] [-- <cmd...>]` | Evaluate Keys 1 & 2 (merge-tree, build/tests, changelog, `--own`, `--seal`). |
+| `vine gate [--skeleton] [--amend-contract] [--json] [-- <cmd...>]` | Evaluate Keys 1 & 2 (merge-tree, build/tests, changelog, `--own`, `--seal`). |
 | `vine submit [task_id\|path] --author <agent_id> [...]` | Evaluate Keys 1–2, mark `READY_FOR_AUDIT`, and emit Rhizo `STRAND_SUBMITTED` tickets. |
 | `vine audit inspect [task_id\|path] [--json]` | Print live `<parentBranch>...HEAD` diff & Six-Pillar Rubric; stamp `inspected_tree_sha`. |
 | `vine audit approve <task_id> --auditor <id> --ticket <hex> --evidence <text>` | Ratify Key 3 (`AUDIT_RATIFIED`); `--force` and `--weave` are strictly banned. |
@@ -154,7 +154,7 @@ Rhizo, Garden, and Vine coordinate all multi-agent work through the **Work Item 
 - **Cache & Timeouts**: `[cache]` in `vine.toml` and `VINE_CACHE_*` variables control ccache shims, prefix-map, sccache and Go `-trimpath` (see `docs/cache_normalization.md`). Test timeout (default 180s) comes from `--timeout/-t` on `vine gate`, `vine submit` and `vine weave`, `VINE_GATE_TIMEOUT`, `VINE_TEST_TIMEOUT`, or `[verification] timeout`.
 - **Exit `5` (`GATE_CHANGELOG_VIOLATION`)**: Missing `## [Unreleased]` changelog update (bypass only via `--allow-no-changelog`).
 - **Exit `6` (`ExitGateAuditViolation`)**: Self-audit attempt or invalid/missing auditor ratification.
-- **Exit `8` (`ExitGateContractTampered`)**: Child strand edited, renamed, or deleted a sealed file (`--seal` / `[contracts].sealed_paths`).
+- **Exit `8` (`ExitGateContractTampered`)**: Child strand edited, renamed, or deleted a sealed file (`--seal` / `[contracts].sealed_paths`) without `--amend-contract`. Pass `--amend-contract` on `vine gate` / `vine submit` for intentional contract updates (mutually exclusive with `--skeleton`; surfaces `[CONTRACT AMENDMENT]` in `vine audit inspect` and refreshes `epic/*` `sealed_hashes` on weave).
 - **Exit `9` (`ExitGateOwnershipViolation`)**: Child strand modified paths outside `--own` / `[ownership]` or overlapped an active sibling strand.
 - **Exit `10` (`ExitGateStaleContract`)**: Upstream parent epic seal changed since strand creation; run `vine sync`.
 - **Exit `12` (`ExitGateRedMirage`)**: `--skeleton` failed Phase 1 compile, passed vacuously, missed `UNIMPLEMENTED_CONTRACT` markers, or contained passing/skipped cases.

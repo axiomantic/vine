@@ -635,7 +635,7 @@ elseif action == "submit" then
         "author", author,
         "author_pubkey", author_pubkey
     )
-    redis.call('HDEL', strand_key, "last_gate_error", "trace_ref", "trace_ref_sha256", "defect_codes", "verified_test_command")
+    redis.call('HDEL', strand_key, "last_gate_error", "trace_ref", "trace_ref_sha256", "defect_codes", "verified_test_command", "contract_amended", "amended_sealed_paths")
 
     local mirror_fields = {
         gate_token = gate_token,
@@ -680,7 +680,7 @@ elseif action == "submit" then
     end
 
     update_strand_state(strand_id, old_state, "SUBMITTED", project)
-    mirror_strand_fields(strand_id, old_state, "SUBMITTED", project, mirror_fields, {"last_gate_error", "trace_ref", "trace_ref_sha256", "defect_codes", "verified_test_command"})
+    mirror_strand_fields(strand_id, old_state, "SUBMITTED", project, mirror_fields, {"last_gate_error", "trace_ref", "trace_ref_sha256", "defect_codes", "verified_test_command", "contract_amended", "amended_sealed_paths"})
     publish_monitor("submit", strand_id, project, "SUBMITTED")
 
     return cjson.encode({

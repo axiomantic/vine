@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Sanctioned Contract Amendment Flag (`--amend-contract`) (`src/vine.nim`, `src/gate.nim`, `src/weave.nim`, `src/notify.nim`, `scripts/strand.lua`, `src/redis_client.nim`, `docs/configuration.md`, `skills/vine/SKILL.md`, `SKILL.md`, `skills/vine/references/cli_and_sop.md`, `tests/test_contracts_and_gates.nim`)**: Added `--amend-contract` to `vine gate` and `vine submit` (mutually exclusive with `--skeleton`) so intentional edits to files matching `[contracts].sealed_paths` or epic `sealed_hashes` pass Key 2 on a green suite while recording `contract_amended` and `amended_sealed_paths` on the strand manifest (cleared across re-submit rounds without amendments), `STRAND_SUBMITTED` notifications, `journal.jsonl`, `audit-round-<N>.md` / `audit-latest.md`, and a `[CONTRACT AMENDMENT]` callout in `vine audit inspect`; weaving an amended strand into an `epic/*` branch recomputes and refreshes `sealed_hashes` from the updated epic tree so sibling strands detect `ExitGateStaleContract` until they run `vine sync`.
+
 ## [0.2.34] - 2026-12-13
 
 ### Added
