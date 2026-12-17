@@ -314,6 +314,50 @@ local function patterns_overlap(pat_a, pat_b)
     return solve(1, 1)
 end
 
+local function seg_covered_by(sub_seg, super_seg)
+    if super_seg == "*" or sub_seg == super_seg then return true end
+    if string.find(sub_seg, "*", 1, true) or string.find(sub_seg, "?", 1, true) then
+        return false
+    end
+    return seg_intersect(sub_seg, super_seg)
+end
+
+local function pattern_covered_by(sub_pat, super_pat)
+    if sub_pat == super_pat then return true end
+    local segs_a = tokenize_pattern(sub_pat)
+    local segs_b = tokenize_pattern(super_pat)
+    if not segs_a or not segs_b then return false end
+    local m = #segs_a
+    local n = #segs_b
+    local stride = n + 1
+    local memo = {}
+    local function solve(i, j)
+        local key = i * stride + j
+        if memo[key] ~= nil then return memo[key] end
+        local ans = false
+        if i > m and j > n then
+            ans = true
+        elseif j <= n and segs_b[j] == "**" then
+            ans = solve(i, j + 1) or (i <= m and solve(i + 1, j))
+        elseif i <= m and j <= n and segs_a[i] ~= "**" and seg_covered_by(segs_a[i], segs_b[j]) then
+            ans = solve(i + 1, j + 1)
+        end
+        memo[key] = ans
+        return ans
+    end
+    return solve(1, 1)
+end
+
+local function is_pattern_covered_by_list(pat, pat_list)
+    if not pat_list or #pat_list == 0 then return false end
+    for _, sp in ipairs(pat_list) do
+        if pattern_covered_by(pat, sp) then
+            return true
+        end
+    end
+    return false
+end
+
 local function parse_pattern_list(raw)
     if not raw or raw == "" then return {}, nil end
     local s = string.match(raw, "^%s*(.-)%s*$")
@@ -398,6 +442,7 @@ end
 -- ARGV[19]: sealed_paths (optional JSON array or comma-separated)
 -- ARGV[20]: build_command (optional)
 -- ARGV[21]: seed_id (optional)
+-- ARGV[22]: shared_paths (optional JSON array or comma-separated)
 --------------------------------------------------------------------------------
 if action == "create" then
     local strand_id = string.lower(ARGV[3] or "")
@@ -435,6 +480,7 @@ if action == "create" then
     local sealed_raw = ARGV[19] or ""
     local build_command = ARGV[20] or ""
     local seed_id = ARGV[21] or ""
+    local shared_raw = ARGV[22] or ""
 
     local owned_list, owned_err = parse_pattern_list(owned_raw)
     if not owned_list then
@@ -443,6 +489,10 @@ if action == "create" then
     local sealed_list, sealed_err = parse_pattern_list(sealed_raw)
     if not sealed_list then
         return redis.error_reply("ERR: " .. sealed_err)
+    end
+    local shared_list, shared_err = parse_pattern_list(shared_raw)
+    if not shared_list then
+        return redis.error_reply("ERR: " .. shared_err)
     end
 
     -- Enforce pairwise ownership disjointness against active siblings on same parent_branch
@@ -462,7 +512,7 @@ if action == "create" then
                     checked_sids[sid_low] = true
                     local sk = pfx .. "strand:" .. sid_low
                     if redis.call('EXISTS', sk) == 1 then
-                        local smeta = redis.call('HMGET', sk, "state", "parent_branch", "base_branch", "project", "canonical_repo", "owned_paths")
+                        local smeta = redis.call('HMGET', sk, "state", "parent_branch", "base_branch", "project", "canonical_repo", "owned_paths", "shared_paths")
                         local sst = smeta[1] or ""
                         if not is_inactive_state(sst) then
                             local sparent = non_empty(smeta[2], smeta[3] or "main")
@@ -476,11 +526,16 @@ if action == "create" then
                             end
                             if same_repo and sparent == parent_branch and smeta[6] and smeta[6] ~= "" then
                                 local sib_owned = parse_pattern_list(smeta[6])
+                                local sib_shared = parse_pattern_list(smeta[7] or "") or {}
                                 if sib_owned and #sib_owned > 0 then
                                     for _, p1 in ipairs(owned_list) do
                                         for _, p2 in ipairs(sib_owned) do
                                             if patterns_overlap(p1, p2) then
-                                                return redis.error_reply("ERR: Ownership overlap on parent_branch '" .. parent_branch .. "' with active strand '" .. sid_low .. "': '" .. p1 .. "' overlaps '" .. p2 .. "'")
+                                                local overlap_shared = (is_pattern_covered_by_list(p1, shared_list) and is_pattern_covered_by_list(p1, sib_shared)) or
+                                                                       (is_pattern_covered_by_list(p2, shared_list) and is_pattern_covered_by_list(p2, sib_shared))
+                                                if not overlap_shared then
+                                                    return redis.error_reply("ERR: Ownership overlap on parent_branch '" .. parent_branch .. "' with active strand '" .. sid_low .. "': '" .. p1 .. "' overlaps '" .. p2 .. "'")
+                                                end
                                             end
                                         end
                                     end
@@ -495,6 +550,7 @@ if action == "create" then
 
     local owned_json = encode_json_array(owned_list)
     local sealed_json = encode_json_array(sealed_list)
+    local shared_json = encode_json_array(shared_list)
 
     redis.call('HSET', strand_key,
         "id", strand_id,
@@ -516,6 +572,7 @@ if action == "create" then
         "tool", tool,
         "owned_paths", owned_json,
         "sealed_paths", sealed_json,
+        "shared_paths", shared_json,
         "build_command", build_command,
         "seed_id", seed_id,
         "custom_test_used", "false",
@@ -572,6 +629,7 @@ if action == "create" then
         tool = tool,
         owned_paths = owned_json,
         sealed_paths = sealed_json,
+        shared_paths = shared_json,
         build_command = build_command,
         seed_id = seed_id,
         created_at = now

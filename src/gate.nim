@@ -1017,7 +1017,8 @@ proc doBraidGate*(
   buildCmdParam: string = "",
   traceRefParam: string = "",
   forceRetest: bool = false,
-  amendContract: bool = false
+  amendContract: bool = false,
+  sharedPathsParam: seq[string] = @[]
 ): tuple[output: JsonNode, exitCode: int] =
   if isSkeleton and amendContract:
     var errObj = newJObject()
@@ -1189,7 +1190,30 @@ proc doBraidGate*(
       recordGateFailure(strandTaskId, priorState, changes.err)
     return finishGate(res, ExitGateOwnershipViolation)
 
-  # Normalize authoritative owned_paths and sealed_paths
+  # Normalize authoritative owned_paths, shared_paths, and sealed_paths
+  let repoSharedParsed = parsePatternList(strandDir, cfg.sharedPaths)
+  if not repoSharedParsed.ok:
+    res["status"] = %"ownership_violation"
+    res["clean"] = %false
+    res["ownership_gate"] = %"FAIL"
+    res["ownership_error"] = %("Invalid [ownership].shared_paths pattern: " & repoSharedParsed.err)
+    if strandTaskId.len > 0:
+      recordGateFailure(strandTaskId, priorState, res["ownership_error"].getStr())
+    return finishGate(res, ExitGateOwnershipViolation)
+  let repoSharedPaths = repoSharedParsed.patterns
+
+  let manifestShared = parseJsonStringList(manifest, "shared_paths")
+  let sharedParsed = parsePatternList(strandDir, sharedPathsParam & manifestShared & cfg.sharedPaths)
+  if not sharedParsed.ok:
+    res["status"] = %"ownership_violation"
+    res["clean"] = %false
+    res["ownership_gate"] = %"FAIL"
+    res["ownership_error"] = %("Invalid --shared path pattern: " & sharedParsed.err)
+    if strandTaskId.len > 0:
+      recordGateFailure(strandTaskId, priorState, res["ownership_error"].getStr())
+    return finishGate(res, ExitGateOwnershipViolation)
+  let effectiveSharedPaths = sharedParsed.patterns
+
   let manifestOwned = parseJsonStringList(manifest, "owned_paths")
   let registeredOwned = if manifestOwned.len > 0: manifestOwned
                         elif strandTaskId.len > 0 and cfg.ownership.hasKey(strandTaskId.toLowerAscii): cfg.ownership[strandTaskId.toLowerAscii]
@@ -1273,16 +1297,20 @@ proc doBraidGate*(
           let sibParent = s.getOrDefault("parent_branch").getStr(s.getOrDefault("base_branch").getStr("main"))
           if sibParent != effectiveEpic: continue
           let sibOwned = parseJsonStringList(s, "owned_paths")
+          let sibShared = parseJsonStringList(s, "shared_paths") & repoSharedPaths
           for p1 in effectiveOwnedPaths:
             for p2 in sibOwned:
               if patternsOverlap(p1, p2):
-                res["status"] = %"ownership_violation"
-                res["clean"] = %false
-                res["ownership_gate"] = %"FAIL"
-                res["ownership_error"] = %("Ownership Conflict Violation: Ad-hoc --own '" & p1 & "' overlaps active sibling strand '" & sid & "' ('" & p2 & "') on '" & effectiveEpic & "'.")
-                if strandTaskId.len > 0:
-                  recordGateFailure(strandTaskId, priorState, res["ownership_error"].getStr())
-                return finishGate(res, ExitGateOwnershipViolation)
+                let overlapShared = (patternCoveredByList(p1, effectiveSharedPaths) and patternCoveredByList(p1, sibShared)) or
+                                    (patternCoveredByList(p2, effectiveSharedPaths) and patternCoveredByList(p2, sibShared))
+                if not overlapShared:
+                  res["status"] = %"ownership_violation"
+                  res["clean"] = %false
+                  res["ownership_gate"] = %"FAIL"
+                  res["ownership_error"] = %("Ownership Conflict Violation: Ad-hoc --own '" & p1 & "' overlaps active sibling strand '" & sid & "' ('" & p2 & "') on '" & effectiveEpic & "'.")
+                  if strandTaskId.len > 0:
+                    recordGateFailure(strandTaskId, priorState, res["ownership_error"].getStr())
+                  return finishGate(res, ExitGateOwnershipViolation)
 
   let manifestSealed = parseJsonStringList(manifest, "sealed_paths")
   let explicitSealParsed = parsePatternList(strandDir, sealPathsParam & manifestSealed & cfg.sealedPaths)
@@ -1375,18 +1403,17 @@ proc doBraidGate*(
           recordGateFailure(strandTaskId, priorState, res["stale_contract_error"].getStr())
         return finishGate(res, ExitGateStaleContract)
 
-  # Check 3: Disjoint Write-Set Ownership (ExitGateOwnershipViolation = 9)
+  # Check 3: Disjoint Write-Set Ownership & Shared-Path Sibling Overlap (ExitGateOwnershipViolation = 9)
+  if effectiveSharedPaths.len > 0:
+    res["shared_paths"] = %effectiveSharedPaths
+
   if effectiveOwnedPaths.len > 0:
     res["owned_paths"] = %effectiveOwnedPaths
     var outOfScope: seq[string] = @[]
     for p in changes.allPaths:
       if isEphemeralMetadataPath(p): continue
       if isChangelogRelPath(p): continue
-      var allowed = false
-      for op in effectiveOwnedPaths:
-        if matchPathPattern(op, p):
-          allowed = true
-          break
+      let allowed = matchesAnyPattern(effectiveOwnedPaths, p) or matchesAnyPattern(effectiveSharedPaths, p)
       if not allowed and p notin outOfScope:
         outOfScope.add(p)
     if outOfScope.len > 0:
@@ -1398,6 +1425,69 @@ proc doBraidGate*(
       if strandTaskId.len > 0:
         recordGateFailure(strandTaskId, priorState, res["ownership_error"].getStr())
       return finishGate(res, ExitGateOwnershipViolation)
+
+  # Sibling strand overlap check (allows declared shared_paths overlaps, rejects undeclared overlaps)
+  var sharedOverlapFiles: seq[string] = @[]
+  var modifiedNonMeta: seq[string] = @[]
+  for p in changes.allPaths:
+    if isEphemeralMetadataPath(p) or isChangelogRelPath(p): continue
+    if p notin modifiedNonMeta:
+      modifiedNonMeta.add(p)
+
+  if modifiedNonMeta.len > 0:
+    let canonicalRepoDir = if manifest != nil and manifest.hasKey("canonical_repo"): manifest["canonical_repo"].getStr("")
+                           else:
+                             let (cdOut, cdCode) = execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse --git-common-dir")
+                             if cdCode == 0 and cdOut.strip().len > 0:
+                               let rawC = cdOut.strip()
+                               let absC = if isAbsolute(rawC): rawC.normalizedPath else: (strandDir / rawC).normalizedPath
+                               if absC.splitPath.tail == ".git": absC.parentDir() else: ""
+                             else: ""
+    let redisSibList = listStrandsRedis("", projectName)
+    if redisSibList != nil and redisSibList.kind == JObject and redisSibList.hasKey("strands") and redisSibList["strands"].kind == JArray:
+      for s in redisSibList["strands"]:
+        let sid = s.getOrDefault("id").getStr(s.getOrDefault("task_id").getStr("")).toLowerAscii
+        if sid.len == 0 or (strandTaskId.len > 0 and sid == strandTaskId.toLowerAscii): continue
+        let sst = s.getOrDefault("state").getStr(s.getOrDefault("status").getStr("")).toUpperAscii
+        if sst in ["WOVEN", "MERGED", "WEAVED", "CLOSED", "ABANDONED"]: continue
+        let sibCanon = s.getOrDefault("canonical_repo").getStr("")
+        let sameRepo = if sibCanon.len > 0 and canonicalRepoDir.len > 0: canonicalizePath(sibCanon) == canonicalizePath(canonicalRepoDir)
+                       else: s.getOrDefault("project").getStr("").toLowerAscii == projectName.toLowerAscii
+        if not sameRepo: continue
+        let sibParent = s.getOrDefault("parent_branch").getStr(s.getOrDefault("base_branch").getStr("main"))
+        if sibParent != effectiveEpic: continue
+
+        let sibOwned = parseJsonStringList(s, "owned_paths")
+        let sibShared = parseJsonStringList(s, "shared_paths")
+        let ownershipActive = effectiveOwnedPaths.len > 0 or effectiveSharedPaths.len > 0 or sibOwned.len > 0 or sibShared.len > 0
+        if not ownershipActive: continue
+
+        let sibPath = s.getOrDefault("strand_path").getStr("")
+        let sibBranch = s.getOrDefault("branch").getStr("")
+        let sibDiffRef = if sibParent.len > 0: sibParent else: s.getOrDefault("base_commit").getStr("")
+        let sibTouched = collectStrandTouchedFiles(sibPath, sibDiffRef, sibBranch)
+
+        for p in modifiedNonMeta:
+          let overlapsSib = matchesAnyPattern(sibOwned, p) or (p in sibTouched)
+          if overlapsSib:
+            let mySharedOk = matchesAnyPattern(effectiveSharedPaths, p)
+            let sibSharedOk = matchesAnyPattern(sibShared, p) or matchesAnyPattern(repoSharedPaths, p)
+            if mySharedOk and sibSharedOk:
+              if p notin sharedOverlapFiles:
+                sharedOverlapFiles.add(p)
+            else:
+              res["status"] = %"ownership_violation"
+              res["clean"] = %false
+              res["ownership_gate"] = %"FAIL"
+              res["ownership_error"] = %("Ownership Overlap Violation: Modified file '" & p & "' overlaps active sibling strand '" & sid & "' on '" & effectiveEpic & "' without shared_paths declaration.")
+              if strandTaskId.len > 0:
+                recordGateFailure(strandTaskId, priorState, res["ownership_error"].getStr())
+              return finishGate(res, ExitGateOwnershipViolation)
+
+  if sharedOverlapFiles.len > 0:
+    sharedOverlapFiles.sort()
+    res["shared_overlap_files"] = %sharedOverlapFiles
+  if effectiveOwnedPaths.len > 0 or sharedOverlapFiles.len > 0:
     res["ownership_gate"] = %"PASS"
 
   # --- TWO-POINT DIFF & CONSUMER CALL-SITE VERIFICATION ---
@@ -1866,6 +1956,8 @@ proc doBraidGate*(
       extraObj["build_command"] = %effectiveBuildCmd
     if registeredOwned.len == 0 and effectiveOwnedPaths.len > 0:
       extraObj["owned_paths"] = %($(%effectiveOwnedPaths))
+    if effectiveSharedPaths.len > 0:
+      extraObj["shared_paths"] = %($(%effectiveSharedPaths))
     if effectiveSealedPaths.len > 0:
       extraObj["sealed_paths"] = %($(%effectiveSealedPaths))
     if testCmdParam.len > 0:
@@ -1973,7 +2065,8 @@ proc doStrandSubmit*(
   buildCmdParam: string = "",
   traceRefParam: string = "",
   forceRetest: bool = false,
-  amendContract: bool = false
+  amendContract: bool = false,
+  sharedPathsParam: seq[string] = @[]
 ): tuple[output: JsonNode, exitCode: int] =
   if isSkeleton and amendContract:
     var errObj = newJObject()
@@ -2058,7 +2151,8 @@ proc doStrandSubmit*(
     buildCmdParam = buildCmdParam,
     traceRefParam = traceRefParam,
     forceRetest = forceRetest,
-    amendContract = amendContract
+    amendContract = amendContract,
+    sharedPathsParam = sharedPathsParam
   )
 
   if gateCode != 0:
@@ -2103,6 +2197,10 @@ proc doStrandSubmit*(
     res["sealed_hashes"] = gateRes["sealed_hashes"]
   if gateRes.hasKey("owned_paths"):
     res["owned_paths"] = gateRes["owned_paths"]
+  if gateRes.hasKey("shared_paths"):
+    res["shared_paths"] = gateRes["shared_paths"]
+  if gateRes.hasKey("shared_overlap_files"):
+    res["shared_overlap_files"] = gateRes["shared_overlap_files"]
   if gateRes.getOrDefault("contract_amended").getBool(false):
     res["contract_amended"] = %true
     if gateRes.hasKey("amended_sealed_paths"):
@@ -2194,6 +2292,7 @@ proc doStrandAuditInspect*(
         lastRejectionReason = inspRes.getOrDefault("last_rejection_reason").getStr("")
 
   let ownedPaths = parseJsonStringList(manifest, "owned_paths")
+  let sharedPaths = parseJsonStringList(manifest, "shared_paths")
   var sealedPaths = parseJsonStringList(manifest, "sealed_paths")
   let projName = resolveProjectName(strandDir, manifest)
   let epicSeal = getEpicSealRedis(projName, parentBranch)
@@ -2214,6 +2313,8 @@ proc doStrandAuditInspect*(
   res["base_ref"] = %diffBase
   res["parent_branch"] = %parentBranch
   res["owned_paths"] = %ownedPaths
+  if sharedPaths.len > 0:
+    res["shared_paths"] = %sharedPaths
   res["sealed_paths"] = %sealedPaths
   let contractAmended = manifest.hasKey("contract_amended") and (
     (manifest["contract_amended"].kind == JBool and manifest["contract_amended"].getBool()) or

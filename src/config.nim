@@ -20,6 +20,7 @@ type
     buildCommand*: string
     contractPrimitives*: seq[string]
     sealedPaths*: seq[string]
+    sharedPaths*: seq[string]
     ownership*: Table[string, seq[string]]
     activeConfigFile*: string
     gateTimeout*: float
@@ -558,6 +559,18 @@ proc patternSubset*(subPat, superPat: string): bool =
 
   return true
 
+proc matchesAnyPattern*(patterns: seq[string], relPath: string): bool =
+  for pat in patterns:
+    if matchPathPattern(pat, relPath):
+      return true
+  return false
+
+proc patternCoveredByList*(pat: string, patterns: seq[string]): bool =
+  for sp in patterns:
+    if pat == sp or patternSubset(pat, sp):
+      return true
+  return false
+
 proc isPathInsideRoot(canonRepo, candidateAbs: string): bool =
   let cRepo = when defined(windows): canonRepo.replace('\\', '/').toLowerAscii else: canonRepo.replace('\\', '/')
   let cCand = when defined(windows): candidateAbs.replace('\\', '/').toLowerAscii else: candidateAbs.replace('\\', '/')
@@ -662,6 +675,7 @@ proc loadVineConfig*(configPath: string = "", startDir: string = ""): VineConfig
     buildCommand: "",
     contractPrimitives: @[],
     sealedPaths: @[],
+    sharedPaths: @[],
     ownership: initTable[string, seq[string]](),
     activeConfigFile: "",
     gateTimeout: 180.0,
@@ -694,8 +708,12 @@ proc loadVineConfig*(configPath: string = "", startDir: string = ""): VineConfig
     for secName, dict in toml:
       if secName == "ownership":
         for k, v in dict:
+          let low = k.toLowerAscii.replace("-", "_")
           let pats = parseStringList(v)
-          if pats.len > 0:
+          if low in ["shared_paths", "sharedpaths"]:
+            if pats.len > 0:
+              result.sharedPaths = pats
+          elif pats.len > 0:
             result.ownership[k.toLowerAscii] = pats
         continue
       elif secName == "contracts":

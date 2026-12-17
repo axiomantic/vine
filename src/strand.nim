@@ -69,7 +69,8 @@ proc doStrandNew*(
   ownPaths: seq[string] = @[],
   sealPaths: seq[string] = @[],
   buildCmdParam: string = "",
-  seedIdParam: string = ""
+  seedIdParam: string = "",
+  sharedPaths: seq[string] = @[]
 ): tuple[manifest: JsonNode, exitCode: int] =
   if taskId.len == 0 or taskId.startsWith("-"):
     var errObj = newJObject()
@@ -107,6 +108,20 @@ proc doStrandNew*(
     errObj["message"] = %("Invalid --seal path pattern: " & sealParsed.err)
     return (errObj, 1)
   let effectiveSealPaths = sealParsed.patterns
+  let repoSharedParsed = parsePatternList(repoDir, cfg.sharedPaths)
+  if not repoSharedParsed.ok:
+    var errObj = newJObject()
+    errObj["status"] = %"error"
+    errObj["message"] = %("Invalid [ownership].shared_paths pattern: " & repoSharedParsed.err)
+    return (errObj, 9)
+  let repoSharedPaths = repoSharedParsed.patterns
+  let sharedParsed = parsePatternList(repoDir, sharedPaths & cfg.sharedPaths)
+  if not sharedParsed.ok:
+    var errObj = newJObject()
+    errObj["status"] = %"error"
+    errObj["message"] = %("Invalid --shared path pattern: " & sharedParsed.err)
+    return (errObj, 9)
+  let effectiveSharedPaths = sharedParsed.patterns
   let effectiveBuildCmd = if buildCmdParam.len > 0: buildCmdParam else: cfg.buildCommand
 
   let workspacesBase = getWorkspacesBaseDir() / projectName / taskId
@@ -143,13 +158,17 @@ proc doStrandNew*(
                        else: s.getOrDefault("project").getStr("").toLowerAscii == projectName.toLowerAscii
         if sameRepo and sibParent == effectiveParent:
           let sibOwned = parseJsonStringList(s, "owned_paths")
+          let sibShared = parseJsonStringList(s, "shared_paths") & repoSharedPaths
           for p1 in effectiveOwnPaths:
             for p2 in sibOwned:
               if patternsOverlap(p1, p2):
-                var errObj = newJObject()
-                errObj["status"] = %"ownership_conflict"
-                errObj["message"] = %("Ownership conflict on parent_branch '" & effectiveParent & "' with active strand '" & sid & "': '" & p1 & "' overlaps '" & p2 & "'")
-                return (errObj, 9)
+                let overlapShared = (patternCoveredByList(p1, effectiveSharedPaths) and patternCoveredByList(p1, sibShared)) or
+                                    (patternCoveredByList(p2, effectiveSharedPaths) and patternCoveredByList(p2, sibShared))
+                if not overlapShared:
+                  var errObj = newJObject()
+                  errObj["status"] = %"ownership_conflict"
+                  errObj["message"] = %("Ownership conflict on parent_branch '" & effectiveParent & "' with active strand '" & sid & "': '" & p1 & "' overlaps '" & p2 & "'")
+                  return (errObj, 9)
 
     for otherTask, otherRawPats in cfg.ownership:
       let otherLow = otherTask.toLowerAscii
@@ -169,10 +188,13 @@ proc doStrandNew*(
       for p1 in effectiveOwnPaths:
         for p2 in otherParsed.patterns:
           if patternsOverlap(p1, p2):
-            var errObj = newJObject()
-            errObj["status"] = %"ownership_conflict"
-            errObj["message"] = %("Ownership conflict against vine.toml [ownership] entry '" & otherTask & "': '" & p1 & "' overlaps '" & p2 & "'")
-            return (errObj, 9)
+            let overlapShared = (patternCoveredByList(p1, effectiveSharedPaths) and patternCoveredByList(p1, repoSharedPaths)) or
+                                (patternCoveredByList(p2, effectiveSharedPaths) and patternCoveredByList(p2, repoSharedPaths))
+            if not overlapShared:
+              var errObj = newJObject()
+              errObj["status"] = %"ownership_conflict"
+              errObj["message"] = %("Ownership conflict against vine.toml [ownership] entry '" & otherTask & "': '" & p1 & "' overlaps '" & p2 & "'")
+              return (errObj, 9)
 
   # Auto-create missing epic/* parent branch from cfg.primaryBranch if needed
   let (_, parentVerifyCode) = execCmdEx("git -C " & quoteShell(repoDir) & " rev-parse --verify --quiet " & quoteShell("refs/heads/" & effectiveParent))
@@ -393,7 +415,8 @@ proc doStrandNew*(
     ownedPaths = effectiveOwnPaths,
     sealedPaths = effectiveSealPaths,
     buildCommand = effectiveBuildCmd,
-    seedId = seedIdParam
+    seedId = seedIdParam,
+    sharedPaths = effectiveSharedPaths
   )
   if createRes != nil and createRes.kind == JObject and createRes.hasKey("error"):
     let errText = createRes["error"].getStr("Redis strand registration failed")
@@ -438,6 +461,8 @@ proc doStrandNew*(
     res["owned_paths"] = %effectiveOwnPaths
   if effectiveSealPaths.len > 0:
     res["sealed_paths"] = %effectiveSealPaths
+  if effectiveSharedPaths.len > 0:
+    res["shared_paths"] = %effectiveSharedPaths
   if effectiveBuildCmd.len > 0:
     res["build_command"] = %effectiveBuildCmd
   if seedIdParam.len > 0:
@@ -455,6 +480,7 @@ proc doStrandNew*(
       "parent_branch": baseBranch,
       "owned_paths": effectiveOwnPaths,
       "sealed_paths": effectiveSealPaths,
+      "shared_paths": effectiveSharedPaths,
       "build_command": effectiveBuildCmd,
       "strand_path": canonicalStrandDir,
       "tool": toolUsed
@@ -960,6 +986,8 @@ proc doStrandStatus*(strandDirOrId: string = ""): tuple[status: JsonNode, exitCo
     if ownedP.len > 0: res["owned_paths"] = %ownedP
     let sealedP = parseJsonStringList(manifest, "sealed_paths")
     if sealedP.len > 0: res["sealed_paths"] = %sealedP
+    let sharedP = parseJsonStringList(manifest, "shared_paths")
+    if sharedP.len > 0: res["shared_paths"] = %sharedP
     if manifest.hasKey("build_command") and manifest["build_command"].getStr("").len > 0:
       res["build_command"] = manifest["build_command"]
     if manifest.hasKey("custom_test_used"):
@@ -968,57 +996,69 @@ proc doStrandStatus*(strandDirOrId: string = ""): tuple[status: JsonNode, exitCo
 
   return (res, 0)
 
+proc collectStrandTouchedFiles*(sPath, diffRef, branch: string): seq[string] =
+  if sPath.len == 0 or not dirExists(sPath):
+    return @[]
+  var touchedFiles = initHashSet[string]()
+  if diffRef.len > 0 and branch.len > 0:
+    let (dOut, dCode) = execCmdEx("git -C " & quoteShell(sPath) & " diff --name-only " & quoteShell(diffRef) & "..." & quoteShell(branch))
+    if dCode == 0:
+      for f in dOut.splitLines():
+        let tf = normalizeRelPath(f)
+        if tf.len > 0: touchedFiles.incl(tf)
+
+  let (sOut, sCode) = execCmdEx("git -C " & quoteShell(sPath) & " diff --name-only HEAD")
+  if sCode == 0:
+    for f in sOut.splitLines():
+      let tf = normalizeRelPath(f)
+      if tf.len > 0: touchedFiles.incl(tf)
+
+  let (uOut, uCode) = execCmdEx("git -C " & quoteShell(sPath) & " status --porcelain")
+  if uCode == 0:
+    for line in uOut.splitLines():
+      if line.len >= 3:
+        let f = normalizeRelPath(line[3..^1].strip())
+        if f.len > 0 and f notin [".envrc", ".venv", ".git"] and not f.startsWith(".rhizo"):
+          touchedFiles.incl(f)
+
+  for f in touchedFiles:
+    result.add(f)
+  result.sort()
+
 proc doStrandCollisions*(repoDirParam: string = ""): JsonNode =
   let repoDir = if repoDirParam.len > 0: repoDirParam.normalizedPath else: getRepoRoot()
   let projectName = repoDir.splitPath.tail
+  let cfg = loadVineConfig(startDir = repoDir)
+  let repoSharedParsed = parsePatternList(repoDir, cfg.sharedPaths)
+  let repoSharedPaths = if repoSharedParsed.ok: repoSharedParsed.patterns else: cfg.sharedPaths
   let listData = doStrandList(repoDir, includeAll = false)
   let activeStrands = listData{"strands"}
 
   var fileToTaskIds = initTable[string, seq[string]]()
+  var strandSharedByTask = initTable[string, seq[string]]()
   var strandFootprints = newJObject()
 
   for item in activeStrands:
     let status = item{"status"}.getStr("").toUpperAscii
     let lifecycleState = item{"lifecycle_state"}.getStr("").toUpperAscii
-    if status in ["MERGED", "WEAVED", "CLOSED", "ABANDONED"] or
-       lifecycleState in ["MERGED", "WEAVED", "CLOSED", "ABANDONED"]:
+    if status in ["MERGED", "WEAVED", "WOVEN", "CLOSED", "ABANDONED"] or
+       lifecycleState in ["MERGED", "WEAVED", "WOVEN", "CLOSED", "ABANDONED"]:
       continue
 
     let taskId = item{"task_id"}.getStr("")
     let sPath = item{"strand_path"}.getStr("")
     let branch = item{"branch"}.getStr("")
-    let baseBranch = item{"base_branch"}.getStr("main")
+    let parentBranch = item{"parent_branch"}.getStr(item{"base_branch"}.getStr("main"))
     let baseCommit = item{"base_commit"}.getStr("")
 
     if not dirExists(sPath): continue
 
-    var touchedFiles = initHashSet[string]()
+    let rawShared = parseJsonStringList(item, "shared_paths")
+    let parsedShared = parsePatternList(repoDir, rawShared)
+    strandSharedByTask[taskId] = if parsedShared.ok: parsedShared.patterns else: rawShared
 
-    let diffRef = if baseBranch.len > 0: baseBranch else: baseCommit
-    if diffRef.len > 0:
-      let (dOut, dCode) = execCmdEx("git -C " & quoteShell(sPath) & " diff --name-only " & quoteShell(diffRef) & "..." & quoteShell(branch))
-      if dCode == 0:
-        for f in dOut.splitLines():
-          let tf = f.strip()
-          if tf.len > 0: touchedFiles.incl(tf)
-
-    let (sOut, sCode) = execCmdEx("git -C " & quoteShell(sPath) & " diff --name-only HEAD")
-    if sCode == 0:
-      for f in sOut.splitLines():
-        let tf = f.strip()
-        if tf.len > 0: touchedFiles.incl(tf)
-
-    let (uOut, uCode) = execCmdEx("git -C " & quoteShell(sPath) & " status --porcelain")
-    if uCode == 0:
-      for line in uOut.splitLines():
-        if line.len >= 3:
-          let f = line[3..^1].strip()
-          if f.len > 0 and f notin [".envrc", ".venv", ".git"] and not f.startsWith(".rhizo"):
-            touchedFiles.incl(f)
-
-    var sortedFiles: seq[string] = @[]
-    for f in touchedFiles: sortedFiles.add(f)
-    sortedFiles.sort()
+    let diffRef = if parentBranch.len > 0: parentBranch else: baseCommit
+    let sortedFiles = collectStrandTouchedFiles(sPath, diffRef, branch)
 
     var fpArr = newJArray()
     for f in sortedFiles:
@@ -1035,6 +1075,7 @@ proc doStrandCollisions*(repoDirParam: string = ""): JsonNode =
   sortedCollisionFiles.sort()
 
   var collisions = newJArray()
+  var sharedOverlaps = newJArray()
   for f in sortedCollisionFiles:
     let tids = fileToTaskIds[f]
     var cObj = newJObject()
@@ -1043,7 +1084,19 @@ proc doStrandCollisions*(repoDirParam: string = ""): JsonNode =
     for tid in tids: strandsArr.add(%tid)
     cObj["strands"] = strandsArr
     cObj["count"] = %(tids.len)
-    collisions.add(cObj)
+
+    var isDeclaredShared = matchesAnyPattern(repoSharedPaths, f)
+    if not isDeclaredShared:
+      isDeclaredShared = true
+      for tid in tids:
+        if not matchesAnyPattern(strandSharedByTask.getOrDefault(tid), f):
+          isDeclaredShared = false
+          break
+
+    if isDeclaredShared:
+      sharedOverlaps.add(cObj)
+    else:
+      collisions.add(cObj)
 
   var res = newJObject()
   res["project"] = %projectName
@@ -1051,6 +1104,9 @@ proc doStrandCollisions*(repoDirParam: string = ""): JsonNode =
   res["has_collisions"] = %(collisions.len > 0)
   res["collision_count"] = %(collisions.len)
   res["collisions"] = collisions
+  res["has_shared_overlaps"] = %(sharedOverlaps.len > 0)
+  res["shared_overlap_count"] = %(sharedOverlaps.len)
+  res["shared_overlaps"] = sharedOverlaps
   res["strand_footprints"] = strandFootprints
   return res
 

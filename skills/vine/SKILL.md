@@ -125,11 +125,11 @@ Rhizo, Garden, and Vine coordinate all multi-agent work through the **Work Item 
 
 | Command | Purpose |
 | :--- | :--- |
-| `vine new <task_id> [--parent <ref>] [--own <paths>] [--seal <paths>]` | Provision an isolated Rift strand outside canonical trunk (`--worktree` fallback). |
-| `vine status [<task_id>] [--json]` / `vine list` | Inspect commits ahead/behind, `owned_paths`, `sealed_paths`, and lifecycle state. |
-| `vine collisions [--json]` | Forecast overlapping file footprints across active strands before merge. |
+| `vine new <task_id> [--parent <ref>] [--own <paths>] [--shared <paths>] [--seal <paths>]` | Provision an isolated Rift strand outside canonical trunk (`--worktree` fallback). |
+| `vine status [<task_id>] [--json]` / `vine list` | Inspect commits ahead/behind, `owned_paths`, `shared_paths`, `sealed_paths`, and lifecycle state. |
+| `vine collisions [--json]` | Forecast undeclared `collisions` and declared `shared_overlaps` across active strands before merge. |
 | `vine changelog [entry]` | Record changes under `## [Unreleased]` (`--ensure-unreleased`, `--section`, `--check`). |
-| `vine gate [--skeleton] [--amend-contract] [--json] [-- <cmd...>]` | Evaluate Keys 1 & 2 (merge-tree, build/tests, changelog, `--own`, `--seal`). |
+| `vine gate [--skeleton] [--amend-contract] [--shared <paths>] [--json] [-- <cmd...>]` | Evaluate Keys 1 & 2 (merge-tree, build/tests, changelog, `--own`, `--shared`, `--seal`). |
 | `vine submit [task_id\|path] --author <agent_id> [...]` | Evaluate Keys 1–2, mark `READY_FOR_AUDIT`, and emit Rhizo `STRAND_SUBMITTED` tickets. |
 | `vine audit inspect [task_id\|path] [--json]` | Print live `<parentBranch>...HEAD` diff & Six-Pillar Rubric; stamp `inspected_tree_sha`. |
 | `vine audit approve <task_id> --auditor <id> --ticket <hex> --evidence <text>` | Ratify Key 3 (`AUDIT_RATIFIED`); `--force` and `--weave` are strictly banned. |
@@ -155,7 +155,7 @@ Rhizo, Garden, and Vine coordinate all multi-agent work through the **Work Item 
 - **Exit `5` (`GATE_CHANGELOG_VIOLATION`)**: Missing `## [Unreleased]` changelog update (bypass only via `--allow-no-changelog`).
 - **Exit `6` (`ExitGateAuditViolation`)**: Self-audit attempt or invalid/missing auditor ratification.
 - **Exit `8` (`ExitGateContractTampered`)**: Child strand edited, renamed, or deleted a sealed file (`--seal` / `[contracts].sealed_paths`) without `--amend-contract`. Pass `--amend-contract` on `vine gate` / `vine submit` for intentional contract updates (mutually exclusive with `--skeleton`; surfaces `[CONTRACT AMENDMENT]` in `vine audit inspect` and refreshes `epic/*` `sealed_hashes` on weave).
-- **Exit `9` (`ExitGateOwnershipViolation`)**: Child strand modified paths outside `--own` / `[ownership]` or overlapped an active sibling strand.
+- **Exit `9` (`ExitGateOwnershipViolation`)**: Child strand modified paths outside `--own` / `--shared` / `[ownership]` or had an undeclared overlap with an active sibling strand (mutually or repo-declared `shared_paths` overlaps pass Key 2 and populate `shared_overlap_files`; sealed paths still take precedence unless `--amend-contract` is passed).
 - **Exit `10` (`ExitGateStaleContract`)**: Upstream parent epic seal changed since strand creation; run `vine sync`.
 - **Exit `12` (`ExitGateRedMirage`)**: `--skeleton` failed Phase 1 compile, passed vacuously, missed `UNIMPLEMENTED_CONTRACT` markers, or contained passing/skipped cases.
 - **Exit `13` (`ExitGateEpicIntegration`)**: Epic-to-Main weave failed (unwoven child strands, remaining `contract_primitives`, or full-suite failure).

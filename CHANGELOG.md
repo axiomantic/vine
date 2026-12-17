@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Shared-Path Ownership Tier (`--shared`, `[ownership].shared_paths`) & Split `vine collisions` (`src/config.nim`, `src/strand.nim`, `src/gate.nim`, `src/vine.nim`, `scripts/strand.lua`, `src/redis_client.nim`, `docs/configuration.md`, `skills/vine/SKILL.md`, `SKILL.md`, `skills/vine/references/cli_and_sop.md`, `tests/test_contracts_and_gates.nim`)**: Added `[ownership].shared_paths` in `vine.toml` (surfaced in `vine config show`) and `--shared <paths>` on `vine new`, `vine gate`, and `vine submit` persisted in Redis and strand manifests (`vine new`, `vine status`, `vine list`); updated sibling overlap checks on `vine new` and Key 2 (`doBraidGate`) to allow declared shared overlaps (recording them in `shared_overlap_files`) while still rejecting undeclared overlaps with `ExitGateOwnershipViolation` (9) and preserving sealed-path precedence unless `--amend-contract` is passed; split `vine collisions` into undeclared `collisions` and declared `shared_overlaps` (with separate `[SHARED OVERLAP]` human-readable output and clean exit code).
+
 ## [0.2.35] - 2026-12-14
 
 ### Added

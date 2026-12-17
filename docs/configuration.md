@@ -71,6 +71,13 @@ prefix_map = "debug"
 sccache = "auto"
 # Add -trimpath to GOFLAGS when go.mod or go.work exists
 go_trimpath = true
+
+[ownership]
+# Shared paths that multiple active strands may intentionally modify concurrently
+# (sealed paths still take precedence unless --amend-contract is passed)
+shared_paths = ["CHANGELOG.md", "src/registry.nim"]
+# Per-task disjoint write-set globs
+# task-example = ["src/example/**", "tests/test_example.nim"]
 ```
 
 ### Scaffolding Configuration
@@ -213,7 +220,14 @@ vine gate --json
 # Allow intentional edits to files matching [contracts].sealed_paths (mutually exclusive with --skeleton):
 vine gate --amend-contract
 vine submit --author <agent_id> --amend-contract
+
+# Declare shared paths permitted across concurrent sibling strands:
+vine new <task_id> --own "src/feature/**" --shared "src/registry.nim"
+vine gate --shared "src/registry.nim"
+vine submit --author <agent_id> --shared "src/registry.nim"
 ```
+
+When `--shared` or `[ownership].shared_paths` is configured, Key 2 permits modified files matching `owned_paths` or `shared_paths` (sealed-path protection still takes precedence unless `--amend-contract` is passed), allows mutually or repo-declared shared overlaps with active sibling strands while recording them in `shared_overlap_files`, and `vine collisions` separates undeclared `collisions` from declared `shared_overlaps`.
 
 When `--amend-contract` is passed, Key 2 runs normally on a passing suite, records `contract_amended` and `amended_sealed_paths`, surfaces a `[CONTRACT AMENDMENT]` callout in `vine audit inspect` and audit reports, and refreshes `epic/*` `sealed_hashes` on `vine weave` so sibling strands detect `ExitGateStaleContract` until they run `vine sync`. Two-Point Diff remains active; pass `--allow-test-only` explicitly if the amendment only updates sealed contract tests.
 

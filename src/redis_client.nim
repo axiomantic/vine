@@ -244,9 +244,11 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
       let sealedRaw = if args.len > 16: args[16] else: ""
       let buildCommand = if args.len > 17: args[17] else: ""
       let seedId = if args.len > 18: args[18] else: ""
+      let sharedRaw = if args.len > 19: args[19] else: ""
 
       let ownedParsed = if ownedRaw.len > 0: parseJsonStringList(%*{"p": ownedRaw}, "p") else: @[]
       let sealedParsed = if sealedRaw.len > 0: parseJsonStringList(%*{"p": sealedRaw}, "p") else: @[]
+      let sharedParsed = if sharedRaw.len > 0: parseJsonStringList(%*{"p": sharedRaw}, "p") else: @[]
       var normOwned: seq[string] = @[]
       for p in ownedParsed:
         let np = normalizeRelPath(p)
@@ -259,6 +261,18 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
         if np.len == 0:
           var err = newJObject(); err["error"] = %("ERR: Invalid sealed pattern: " & p); return err
         if np notin normSealed: normSealed.add(np)
+      var normShared: seq[string] = @[]
+      for p in sharedParsed:
+        let np = normalizeRelPath(p)
+        if np.len == 0:
+          var err = newJObject(); err["error"] = %("ERR: Invalid shared pattern: " & p); return err
+        if np notin normShared: normShared.add(np)
+
+      proc isPatternCoveredByList(pat: string, pats: seq[string]): bool =
+        for sp in pats:
+          if pat == sp or patternSubset(pat, sp):
+            return true
+        return false
 
       if normOwned.len > 0:
         for sid, sib in gFallbackStrands:
@@ -271,15 +285,20 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
           let sameRepo = if canonicalRepo.len > 0 and sibCanon.len > 0: sibCanon == canonicalRepo else: sibProj == project
           if sameRepo and sibParent == parentBranch:
             let sibOwned = parseJsonStringList(sib, "owned_paths")
+            let sibShared = parseJsonStringList(sib, "shared_paths")
             for p1 in normOwned:
               for p2 in sibOwned:
                 if patternsOverlap(p1, p2):
-                  var err = newJObject()
-                  err["error"] = %("ERR: Ownership overlap on parent_branch '" & parentBranch & "' with active strand '" & sid & "': '" & p1 & "' overlaps '" & p2 & "'")
-                  return err
+                  let overlapShared = (isPatternCoveredByList(p1, normShared) and isPatternCoveredByList(p1, sibShared)) or
+                                      (isPatternCoveredByList(p2, normShared) and isPatternCoveredByList(p2, sibShared))
+                  if not overlapShared:
+                    var err = newJObject()
+                    err["error"] = %("ERR: Ownership overlap on parent_branch '" & parentBranch & "' with active strand '" & sid & "': '" & p1 & "' overlaps '" & p2 & "'")
+                    return err
 
       let ownedJsonStr = $(%normOwned)
       let sealedJsonStr = $(%normSealed)
+      let sharedJsonStr = $(%normShared)
 
       var s = %*{
         "id": strandId,
@@ -301,6 +320,7 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
         "tool": tool,
         "owned_paths": ownedJsonStr,
         "sealed_paths": sealedJsonStr,
+        "shared_paths": sharedJsonStr,
         "build_command": buildCommand,
         "seed_id": seedId,
         "custom_test_used": "false",
@@ -797,7 +817,8 @@ proc createStrandRedis*(
   ownedPaths: seq[string] = @[],
   sealedPaths: seq[string] = @[],
   buildCommand: string = "",
-  seedId: string = ""
+  seedId: string = "",
+  sharedPaths: seq[string] = @[]
 ): JsonNode =
   let effMachine = if machineId.len > 0: machineId else: getMachineId()
   let effParent = if parentBranch.len > 0: parentBranch else: baseBranch
@@ -805,11 +826,12 @@ proc createStrandRedis*(
   let effCreatedBy = if createdBy.len > 0: createdBy else: orchestrator
   let ownedJson = $(%ownedPaths)
   let sealedJson = $(%sealedPaths)
+  let sharedJson = $(%sharedPaths)
   return evalStrandLua("create", [
     strandId, project, strandPath, branch, baseBranch, baseCommit,
     author, authorPubkey, orchestrator, canonicalRepo,
     effMachine, tool, effParent, effMergeBase, effCreatedBy,
-    ownedJson, sealedJson, buildCommand, seedId
+    ownedJson, sealedJson, buildCommand, seedId, sharedJson
   ])
 
 proc submitStrandRedis*(

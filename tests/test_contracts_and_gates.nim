@@ -1768,4 +1768,196 @@ sealed_paths = ["src/contract.nim", "src/contract_b.nim"]
       )
       check codeSibOk == 0
       check gSibOk["status"].getStr() == "green"
+
+  test "shared_paths config, --shared CLI/gate/submit, sibling overlap tiers, sealed precedence, and split vine collisions":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+      let repo = createRepo("shared-paths-repo")
+      commitFile(repo, "vine.toml", """
+primary_branch = "main"
+
+[contracts]
+sealed_paths = ["src/sealed_shared.nim"]
+
+[ownership]
+shared_paths = [
+  "src/registry.nim",
+]
+task-static = ["src/static_only.nim"]
+""", "add vine.toml with shared_paths and sealed_paths")
+      commitFile(repo, "src/feat_a.nim", "proc featA*(): int = 1\n", "feat_a")
+      commitFile(repo, "src/feat_b.nim", "proc featB*(): int = 1\n", "feat_b")
+      commitFile(repo, "src/registry.nim", "const RegVer* = 1\n", "registry")
+      commitFile(repo, "src/cli_shared.nim", "const CliShared* = 1\n", "cli_shared")
+      commitFile(repo, "src/undeclared.nim", "const Undeclared* = 1\n", "undeclared")
+      commitFile(repo, "src/sealed_shared.nim", "const SealedVal* = 1\n", "sealed_shared")
+
+      # 1. Config parsing & vine config show surface shared_paths without polluting ownership table
+      let cfg = loadVineConfig(startDir = repo)
+      check cfg.sharedPaths == @["src/registry.nim"]
+      check not cfg.ownership.hasKey("shared_paths")
+      check cfg.ownership["task-static"] == @["src/static_only.nim"]
+
+      setCurrentDir(repo)
+      let showRes = runVineInProcess(["config", "show"])
+      check showRes.code == 0
+      let showJson = parseJson(showRes.outStr)
+      check showJson["shared_paths"] == % @["src/registry.nim"]
+      check not showJson["ownership"].hasKey("shared_paths")
+
+      # 2. CLI vine new with --shared persists shared_paths in new, status, and list JSON
+      let tidA = nextId("sh-a")
+      let newARes = runVineInProcess([
+        "new", tidA, "--repo", repo, "--parent", "epic/shared-tier",
+        "--own", "src/feat_a.nim,src/registry.nim",
+        "--shared", "src/cli_shared.nim"
+      ])
+      check newARes.code == 0
+      let newAJson = parseJson(newARes.outStr)
+      check newAJson["shared_paths"] == % @["src/cli_shared.nim", "src/registry.nim"]
+      let dirA = newAJson["strand_path"].getStr()
+
+      let statusARes = runVineInProcess(["status", tidA, "--json"])
+      check statusARes.code == 0
+      let statusAJson = parseJson(statusARes.outStr)
+      check statusAJson["shared_paths"] == % @["src/cli_shared.nim", "src/registry.nim"]
+
+      let listRes = runVineInProcess(["list", "--repo", repo, "--json"])
+      check listRes.code == 0
+      let listJson = parseJson(listRes.outStr)
+      var foundAInList = false
+      for s in listJson["strands"]:
+        if s.getOrDefault("task_id").getStr("") == tidA:
+          foundAInList = true
+          check parseJsonStringList(s, "shared_paths") == @["src/cli_shared.nim", "src/registry.nim"]
+      check foundAInList == true
+
+      # 3. Negative control on vine new: undeclared owned_paths overlap still rejected (exit 9)
+      let tidBadNew = nextId("sh-bad-new")
+      let badNewRes = runVineInProcess([
+        "new", tidBadNew, "--repo", repo, "--parent", "epic/shared-tier",
+        "--own", "src/feat_a.nim"
+      ])
+      check badNewRes.code == ExitGateOwnershipViolation
+
+      # 4. Positive control on vine new: overlap on declared shared_paths (src/registry.nim) is allowed
+      let tidB = nextId("sh-b")
+      let newBRes = runVineInProcess([
+        "new", tidB, "--repo", repo, "--parent", "epic/shared-tier",
+        "--own", "src/feat_b.nim,src/registry.nim",
+        "--shared", "src/cli_shared.nim"
+      ])
+      check newBRes.code == 0
+      let dirB = parseJson(newBRes.outStr)["strand_path"].getStr()
+
+      # Commit changes in Strand A: owned file + repo shared + mutually declared cli_shared
+      commitFile(dirA, "src/feat_a.nim", "proc featA*(): int = 2\n", "update feat_a")
+      commitFile(dirA, "src/registry.nim", "const RegVer* = 2\n", "update registry in A")
+      commitFile(dirA, "src/cli_shared.nim", "const CliShared* = 2\n", "update cli_shared in A")
+
+      # Commit changes in Strand B: owned file + repo shared + mutually declared cli_shared
+      commitFile(dirB, "src/feat_b.nim", "proc featB*(): int = 2\n", "update feat_b")
+      commitFile(dirB, "src/registry.nim", "const RegVer* = 3\n", "update registry in B")
+      commitFile(dirB, "src/cli_shared.nim", "const CliShared* = 3\n", "update cli_shared in B")
+
+      # 5. Positive control on Key 2 (gate & submit): declared shared overlaps pass and populate shared_overlap_files
+      let gateBRes = runVineInProcess([
+        "gate", tidB, "--dir", dirB, "--parent", "epic/shared-tier",
+        "--allow-no-changelog", "--json",
+        "--test-command", "nim check --hints:off src/feat_b.nim"
+      ])
+      check gateBRes.code == 0
+      let gateBJson = parseJson(gateBRes.outStr)
+      check gateBJson["status"].getStr() == "green"
+      check gateBJson["ownership_gate"].getStr() == "PASS"
+      check gateBJson["shared_overlap_files"] == % @["src/cli_shared.nim", "src/registry.nim"]
+
+      let submitBRes = runVineInProcess([
+        "submit", tidB, "--dir", dirB, "--parent", "epic/shared-tier",
+        "--author", "vine-siderite-test", "--allow-no-changelog", "--no-notify", "--json",
+        "--shared", "src/cli_shared.nim",
+        "--test-command", "nim check --hints:off src/feat_b.nim"
+      ])
+      check submitBRes.code == 0
+      let submitBJson = parseJson(submitBRes.outStr)
+      check submitBJson["status"].getStr() == "ready_for_audit"
+      check submitBJson["shared_overlap_files"] == % @["src/cli_shared.nim", "src/registry.nim"]
+
+      # 6. vine collisions with ONLY declared shared overlaps: collisions=[], shared_overlaps has both, exit 0
+      let colCleanRes = runVineInProcess(["collisions", "--repo", repo, "--json"])
+      check colCleanRes.code == 0
+      let colCleanJson = parseJson(colCleanRes.outStr)
+      check colCleanJson["has_collisions"].getBool() == false
+      check colCleanJson["collision_count"].getInt() == 0
+      check colCleanJson["collisions"].len == 0
+      check colCleanJson["has_shared_overlaps"].getBool() == true
+      check colCleanJson["shared_overlap_count"].getInt() == 2
+      check colCleanJson["shared_overlaps"][0]["file"].getStr() == "src/cli_shared.nim"
+      check colCleanJson["shared_overlaps"][1]["file"].getStr() == "src/registry.nim"
+
+      let colCleanHuman = runVineInProcess(["collisions", "--repo", repo])
+      check colCleanHuman.code == 0
+      check colCleanHuman.outStr.contains("[SHARED OVERLAP]")
+      check colCleanHuman.outStr.contains("[CLEAN] No undeclared file collisions")
+      check not colCleanHuman.outStr.contains("[COLLISION WARNING]")
+
+      # 7. Negative control on Key 2 & split vine collisions: undeclared overlap fails exit 9 and appears in collisions
+      commitFile(dirA, "src/undeclared.nim", "const Undeclared* = 2\n", "undeclared edit in A")
+      commitFile(dirB, "src/undeclared.nim", "const Undeclared* = 3\n", "undeclared edit in B")
+
+      # Even if Strand B unilaterally passes --shared src/undeclared.nim on gate, Strand A did not declare it -> exit 9
+      let gateUnilateralRes = runVineInProcess([
+        "gate", tidB, "--dir", dirB, "--parent", "epic/shared-tier",
+        "--allow-no-changelog", "--json",
+        "--shared", "src/undeclared.nim",
+        "--test-command", "nim check --hints:off src/feat_b.nim"
+      ])
+      check gateUnilateralRes.code == ExitGateOwnershipViolation
+      let gateUnilateralJson = parseJson(gateUnilateralRes.outStr)
+      check gateUnilateralJson["status"].getStr() == "ownership_violation"
+      check gateUnilateralJson["ownership_gate"].getStr() == "FAIL"
+
+      let colMixedRes = runVineInProcess(["collisions", "--repo", repo, "--json"])
+      check colMixedRes.code == 0
+      let colMixedJson = parseJson(colMixedRes.outStr)
+      check colMixedJson["has_collisions"].getBool() == true
+      check colMixedJson["collision_count"].getInt() == 1
+      check colMixedJson["collisions"][0]["file"].getStr() == "src/undeclared.nim"
+      check colMixedJson["has_shared_overlaps"].getBool() == true
+      check colMixedJson["shared_overlap_count"].getInt() == 2
+
+      let colMixedHuman = runVineInProcess(["collisions", "--repo", repo])
+      check colMixedHuman.code == 0
+      check colMixedHuman.outStr.contains("[COLLISION WARNING]")
+      check colMixedHuman.outStr.contains("src/undeclared.nim")
+      check colMixedHuman.outStr.contains("[SHARED OVERLAP]")
+      check colMixedHuman.outStr.contains("src/registry.nim")
+
+      discard gitOk(dirA, "reset --hard HEAD~1")
+      discard gitOk(dirB, "reset --hard HEAD~1")
+
+      # 8. Sealed-path precedence over --shared: sealed file fails ExitGateContractTampered (8) even with --shared
+      commitFile(dirA, "src/sealed_shared.nim", "const SealedVal* = 99\n", "modify sealed file")
+      let gateSealedRes = runVineInProcess([
+        "gate", tidA, "--dir", dirA, "--parent", "epic/shared-tier",
+        "--allow-no-changelog", "--json",
+        "--shared", "src/sealed_shared.nim",
+        "--test-command", "nim check --hints:off src/feat_a.nim"
+      ])
+      check gateSealedRes.code == ExitGateContractTampered
+      let gateSealedJson = parseJson(gateSealedRes.outStr)
+      check gateSealedJson["status"].getStr() == "contract_tampered"
+      check gateSealedJson["contract_gate"].getStr() == "FAIL"
+
+      # With --amend-contract AND --shared, sealed file amendment is allowed through Key 2
+      let gateSealedAmendRes = runVineInProcess([
+        "gate", tidA, "--dir", dirA, "--parent", "epic/shared-tier",
+        "--allow-no-changelog", "--amend-contract", "--json",
+        "--shared", "src/sealed_shared.nim",
+        "--test-command", "nim check --hints:off src/feat_a.nim"
+      ])
+      check gateSealedAmendRes.code == 0
+      let gateSealedAmendJson = parseJson(gateSealedAmendRes.outStr)
+      check gateSealedAmendJson["status"].getStr() == "green"
+      check gateSealedAmendJson["contract_amended"].getBool() == true
 teardownSuite()

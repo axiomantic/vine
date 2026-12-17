@@ -19,12 +19,12 @@ proc printHelp*() =
   echo "Vine v" & Version & " — Sub-Second Rift Workspaces & Zero-Mirage Git Weaving"
   echo ""
   echo "Usage:"
-  echo "  vine new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--seed <id>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--rift] [--worktree]"
+  echo "  vine new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--seed <id>] [--own <paths>] [--shared <paths>] [--seal <paths>] [--build-command <cmd>] [--rift] [--worktree]"
   echo "  vine list [--repo <path>] [--all]"
   echo "  vine status [task_id|path] [--dir <path>] [--json]"
   echo "  vine collisions [--repo <path>] [--json]"
-  echo "  vine gate [branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--submit] [--author <name>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--timeout <sec>] [--skip-tests] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--skeleton] [--amend-contract] [--ensure-unreleased] [--test-command <cmd>] [--json] [-- <command...>]"
-  echo "  vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <name>] [--commit <msg>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--trace-ref <path|json>] [--skeleton] [--amend-contract] [--listen] [--timeout <sec>] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--test-command <cmd>] [--no-notify] [--json]"
+  echo "  vine gate [branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--submit] [--author <name>] [--own <paths>] [--shared <paths>] [--seal <paths>] [--build-command <cmd>] [--timeout <sec>] [--skip-tests] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--skeleton] [--amend-contract] [--ensure-unreleased] [--test-command <cmd>] [--json] [-- <command...>]"
+  echo "  vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <name>] [--commit <msg>] [--own <paths>] [--shared <paths>] [--seal <paths>] [--build-command <cmd>] [--trace-ref <path|json>] [--skeleton] [--amend-contract] [--listen] [--timeout <sec>] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--test-command <cmd>] [--no-notify] [--json]"
   echo "  vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--auditor <name>] [--ticket <hex>] [--evidence <text>] [--reason <text>] [--defect <tag>] [--notes <text>] [--findings <file>] [--since-last-reject] [--dir <path>] [--force] [--listen] [--no-notify] [--json]"
   echo "  vine sync [--dir <path>] [--base <ref>] [--parent <ref>] [--rebase]"
   echo "  vine weave [branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--force] [--force-retest] [--timeout <sec>] [--allow-no-tests] [--allow-no-changelog] [--allow-unaudited] [--test-command <cmd>] [--no-notify]"
@@ -51,9 +51,9 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
   case cmd
   of "new", "create", "strand":
     if args.len > 0 and args[0].toLowerAscii in ["new", "create"]:
-      echo "Usage: vine strand new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--seed <id>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--rift] [--worktree] [--worker <agent_id>] [--orchestrator <name>] [--created-by <name>]"
+      echo "Usage: vine strand new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--seed <id>] [--own <paths>] [--shared <paths>] [--seal <paths>] [--build-command <cmd>] [--rift] [--worktree] [--worker <agent_id>] [--orchestrator <name>] [--created-by <name>]"
     else:
-      echo "Usage: vine new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--seed <id>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--rift] [--worktree] [--worker <agent_id>] [--orchestrator <name>] [--created-by <name>]"
+      echo "Usage: vine new <task_id> [--repo <path>] [--branch <name>] [--base <ref>] [--parent <ref>] [--seed <id>] [--own <paths>] [--shared <paths>] [--seal <paths>] [--build-command <cmd>] [--rift] [--worktree] [--worker <agent_id>] [--orchestrator <name>] [--created-by <name>]"
     echo ""
     echo "Options:"
     echo "  --task, --name           Task ID identifier"
@@ -63,6 +63,7 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --parent, --from <ref>   Explicit parent branch (auto-creates epic/* from primary_branch)"
     echo "  --seed <id>              Linked Garden seed ID (.garden/seeds/<id>.toml)"
     echo "  --own <paths>            Owned relative path/glob write-set (comma-separated or repeatable)"
+    echo "  --shared <paths>         Declared shared relative path/glob tier (comma-separated or repeatable)"
     echo "  --seal <paths>           Sealed contract relative path/glob (comma-separated or repeatable)"
     echo "  --build-command <cmd>    Phase 1 compile/typecheck command for contract skeletons"
     echo "  --worker, --author, --agent-id <id> Unique worker agent ID (e.g. rhizo-sequoia from 'rhizo name', not a role name)"
@@ -95,7 +96,7 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --json                Output collisions as JSON"
     return true
   of "gate", "check":
-    echo "Usage: vine gate [task_id|branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--submit] [--author <agent_id>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--timeout <sec>] [--skip-tests] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--allow-role-id] [--skeleton] [--amend-contract] [--ensure-unreleased] [--test-command <cmd>] [--json] [-- <command...>]"
+    echo "Usage: vine gate [task_id|branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--submit] [--author <agent_id>] [--own <paths>] [--shared <paths>] [--seal <paths>] [--build-command <cmd>] [--timeout <sec>] [--skip-tests] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--allow-role-id] [--skeleton] [--amend-contract] [--ensure-unreleased] [--test-command <cmd>] [--json] [-- <command...>]"
     echo ""
     echo "Options:"
     echo "  --task, --task-id        Target task ID"
@@ -104,6 +105,7 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --submit                 Submit strand for Key 3 audit upon passing Keys 1 & 2"
     echo "  --author, --agent-id <id> Unique author agent ID (e.g. rhizo-sequoia; not a role name)"
     echo "  --own <paths>            Owned relative path/glob write-set (comma-separated or repeatable)"
+    echo "  --shared <paths>         Declared shared relative path/glob tier (comma-separated or repeatable)"
     echo "  --seal <paths>           Sealed contract relative path/glob (comma-separated or repeatable)"
     echo "  --build-command <cmd>    Phase 1 compile/typecheck command for --skeleton"
     echo "  --timeout, -t <sec>      Semantic test execution timeout"
@@ -121,7 +123,7 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --json                   Output gate results as JSON"
     return true
   of "submit":
-    echo "Usage: vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <agent_id>] [--commit <msg>] [--own <paths>] [--seal <paths>] [--build-command <cmd>] [--trace-ref <path|json>] [--listen] [--timeout <sec>] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--allow-role-id] [--skeleton] [--amend-contract] [--test-command <cmd>] [--no-notify] [--json]"
+    echo "Usage: vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <agent_id>] [--commit <msg>] [--own <paths>] [--shared <paths>] [--seal <paths>] [--build-command <cmd>] [--trace-ref <path|json>] [--listen] [--timeout <sec>] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--allow-role-id] [--skeleton] [--amend-contract] [--test-command <cmd>] [--no-notify] [--json]"
     echo ""
     echo "Options:"
     echo "  --task, --task-id        Target task ID (can be run from canonical repo root)"
@@ -130,6 +132,7 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --author, --agent-id <id> Unique agent ID (e.g. rhizo-sequoia from 'rhizo name'; never a role title like implementer)"
     echo "  --commit, -m <msg>       Commit message for dirty changes"
     echo "  --own <paths>            Owned relative path/glob write-set (comma-separated or repeatable)"
+    echo "  --shared <paths>         Declared shared relative path/glob tier (comma-separated or repeatable)"
     echo "  --seal <paths>           Sealed contract relative path/glob (comma-separated or repeatable)"
     echo "  --build-command <cmd>    Phase 1 compile/typecheck command for --skeleton"
     echo "  --trace-ref <path|json>  Optional JSON file path or inline JSON object with advisory execution proof"
@@ -263,6 +266,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     var orchName = ""
     var createdBy = ""
     var ownPaths: seq[string] = @[]
+    var sharedPaths: seq[string] = @[]
     var sealPaths: seq[string] = @[]
     var buildCmd = ""
     var seedId = ""
@@ -306,6 +310,9 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a == "--own" and i + 1 < args.len:
         appendCsvOption(ownPaths, args[i+1]); inc i
       elif a.startsWith("--own="): appendCsvOption(ownPaths, a[6..^1])
+      elif a == "--shared" and i + 1 < args.len:
+        appendCsvOption(sharedPaths, args[i+1]); inc i
+      elif a.startsWith("--shared="): appendCsvOption(sharedPaths, a[9..^1])
       elif a == "--seal" and i + 1 < args.len:
         appendCsvOption(sealPaths, args[i+1]); inc i
       elif a.startsWith("--seal="): appendCsvOption(sealPaths, a[7..^1])
@@ -337,10 +344,10 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a == "--worktree": forceWorktree = true
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine new")
-        stderr.writeLine("Valid options: --task (--task-id, --name), --repo (-r), --branch (-b), --base, --parent (--from), --seed, --own, --seal, --build-command, --worker (--author, --agent, --agent-id, --id), --orchestrator, --created-by, --rift, --worktree")
+        stderr.writeLine("Valid options: --task (--task-id, --name), --repo (-r), --branch (-b), --base, --parent (--from), --seed, --own, --shared, --seal, --build-command, --worker (--author, --agent, --agent-id, --id), --orchestrator, --created-by, --rift, --worktree")
         quit(2)
       inc i
-    let (res, code) = doStrandNew(taskId, repoDir, branch, baseRef, forceRift, forceWorktree, parentBranch, workerName, orchName, createdBy, ownPaths, sealPaths, buildCmd, seedId)
+    let (res, code) = doStrandNew(taskId, repoDir, branch, baseRef, forceRift, forceWorktree, parentBranch, workerName, orchName, createdBy, ownPaths, sealPaths, buildCmd, seedId, sharedPaths)
     if code != 0:
       stderr.writeLine(pretty(res))
       quit(code)
@@ -429,15 +436,24 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       echo pretty(res)
     else:
       let cCount = res{"collision_count"}.getInt(0)
+      let soCount = res{"shared_overlap_count"}.getInt(0)
       let sCount = res{"active_strands"}.getInt(0)
       if cCount > 0:
-        echo "[COLLISION WARNING] " & $cCount & " potential file collision(s) detected across " & $sCount & " active strands:"
+        echo "[COLLISION WARNING] " & $cCount & " undeclared file collision(s) detected across " & $sCount & " active strands:"
         for c in res{"collisions"}:
           var sNames: seq[string] = @[]
           for s in c{"strands"}: sNames.add(s.getStr)
           echo "  " & c{"file"}.getStr & " -> " & sNames.join(", ")
-      else:
+      if soCount > 0:
+        echo "[SHARED OVERLAP] " & $soCount & " declared shared file overlap(s) across " & $sCount & " active strands:"
+        for c in res{"shared_overlaps"}:
+          var sNames: seq[string] = @[]
+          for s in c{"strands"}: sNames.add(s.getStr)
+          echo "  " & c{"file"}.getStr & " -> " & sNames.join(", ")
+      if cCount == 0 and soCount == 0:
         echo "[CLEAN] No file collisions detected across " & $sCount & " active strand(s)."
+      elif cCount == 0 and soCount > 0:
+        echo "[CLEAN] No undeclared file collisions detected across " & $sCount & " active strand(s)."
     quit(0)
 
   of "gate", "check":
@@ -458,6 +474,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     var testCmd = ""
     var buildCmd = ""
     var ownPaths: seq[string] = @[]
+    var sharedPaths: seq[string] = @[]
     var sealPaths: seq[string] = @[]
     var jsonOut = false
     var isSkeleton = false
@@ -491,6 +508,9 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a == "--own" and i + 1 < args.len:
         appendCsvOption(ownPaths, args[i+1]); inc i
       elif a.startsWith("--own="): appendCsvOption(ownPaths, a[6..^1])
+      elif a == "--shared" and i + 1 < args.len:
+        appendCsvOption(sharedPaths, args[i+1]); inc i
+      elif a.startsWith("--shared="): appendCsvOption(sharedPaths, a[9..^1])
       elif a == "--seal" and i + 1 < args.len:
         appendCsvOption(sealPaths, args[i+1]); inc i
       elif a.startsWith("--seal="): appendCsvOption(sealPaths, a[7..^1])
@@ -524,11 +544,11 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         target = a
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine gate")
-        stderr.writeLine("Valid options: --task, --task-id, --strand, --base (--parent, -b), --dir (-d), --own, --seal, --build-command, --test-command, --author (--agent, --worker, --agent-id, --id), --timeout (-t), --skip-tests, --force-retest, --allow-no-tests, --allow-test-only, --allow-no-changelog, --allow-defeat-devices, --allow-role-id, --ensure-unreleased, --skeleton, --amend-contract, --submit, --json")
+        stderr.writeLine("Valid options: --task, --task-id, --strand, --base (--parent, -b), --dir (-d), --own, --shared, --seal, --build-command, --test-command, --author (--agent, --worker, --agent-id, --id), --timeout (-t), --skip-tests, --force-retest, --allow-no-tests, --allow-test-only, --allow-no-changelog, --allow-defeat-devices, --allow-role-id, --ensure-unreleased, --skeleton, --amend-contract, --submit, --json")
         quit(2)
       inc i
     let effectiveTarget = if target.len > 0: target else: branch
-    let (res, code) = doBraidGate(effectiveTarget, baseRef, strandDir, skipTests, testCmd, allowNoTests, allowTestOnly, timeoutSec, allowNoChangelog, autoEnsureUnreleased, submit, author, allowDefeatDevices, isSkeleton = isSkeleton, allowRoleId = allowRoleId, ownPathsParam = ownPaths, sealPathsParam = sealPaths, buildCmdParam = buildCmd, forceRetest = forceRetest, amendContract = amendContract)
+    let (res, code) = doBraidGate(effectiveTarget, baseRef, strandDir, skipTests, testCmd, allowNoTests, allowTestOnly, timeoutSec, allowNoChangelog, autoEnsureUnreleased, submit, author, allowDefeatDevices, isSkeleton = isSkeleton, allowRoleId = allowRoleId, ownPathsParam = ownPaths, sealPathsParam = sealPaths, buildCmdParam = buildCmd, forceRetest = forceRetest, amendContract = amendContract, sharedPathsParam = sharedPaths)
     if jsonOut:
       echo pretty(res)
     else:
@@ -618,6 +638,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     var buildCmd = ""
     var traceRef = ""
     var ownPaths: seq[string] = @[]
+    var sharedPaths: seq[string] = @[]
     var sealPaths: seq[string] = @[]
     var allowRoleId = false
     var isSkeleton = false
@@ -666,6 +687,9 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a == "--own" and i + 1 < args.len:
         appendCsvOption(ownPaths, args[i+1]); inc i
       elif a.startsWith("--own="): appendCsvOption(ownPaths, a[6..^1])
+      elif a == "--shared" and i + 1 < args.len:
+        appendCsvOption(sharedPaths, args[i+1]); inc i
+      elif a.startsWith("--shared="): appendCsvOption(sharedPaths, a[9..^1])
       elif a == "--seal" and i + 1 < args.len:
         appendCsvOption(sealPaths, args[i+1]); inc i
       elif a.startsWith("--seal="): appendCsvOption(sealPaths, a[7..^1])
@@ -690,7 +714,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         target = a
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine submit")
-        stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --author (--agent, --worker, --agent-id, --id), --commit (-m, --message), --dir (-d), --own, --seal, --build-command, --trace-ref, --test-command, --timeout (-t), --listen (-l), --force-retest, --allow-no-tests, --allow-test-only, --allow-no-changelog, --allow-defeat-devices, --allow-role-id, --skeleton, --amend-contract, --no-notify, --json")
+        stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --author (--agent, --worker, --agent-id, --id), --commit (-m, --message), --dir (-d), --own, --shared, --seal, --build-command, --trace-ref, --test-command, --timeout (-t), --listen (-l), --force-retest, --allow-no-tests, --allow-test-only, --allow-no-changelog, --allow-defeat-devices, --allow-role-id, --skeleton, --amend-contract, --no-notify, --json")
         quit(2)
       inc i
     let effectiveTarget = if target.len > 0: target else: strandDir
@@ -714,7 +738,8 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       buildCmdParam = buildCmd,
       traceRefParam = traceRef,
       forceRetest = forceRetest,
-      amendContract = amendContract
+      amendContract = amendContract,
+      sharedPathsParam = sharedPaths
     )
     if jsonOut:
       echo pretty(res)
@@ -1251,6 +1276,7 @@ vendor_dirs = ["deps", "nimbledeps", "vendor", "node_modules", ".zig-cache"]
 # sealed_paths = ["src/contracts/**", "tests/contracts/**"]
 
 [ownership]
+# shared_paths = ["CHANGELOG.md", "src/registry.nim"]
 # task-example = ["src/example/**", "tests/test_example.nim"]
 """)
         echo "Initialized: " & target
@@ -1267,6 +1293,7 @@ vendor_dirs = ["deps", "nimbledeps", "vendor", "node_modules", ".zig-cache"]
       j["build_command"] = %cfg.buildCommand
       j["contract_primitives"] = %cfg.contractPrimitives
       j["sealed_paths"] = %cfg.sealedPaths
+      j["shared_paths"] = %cfg.sharedPaths
       var ownObj = newJObject()
       for k, v in cfg.ownership:
         ownObj[k] = %v
