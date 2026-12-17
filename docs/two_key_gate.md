@@ -64,6 +64,10 @@ git merge-tree --write-tree "$BASE_BRANCH" HEAD
   - `merge_commits`: `{sha, subject, diff_cc}` entries for merge commits on the strand since `orig_base_commit`, capturing `git show --cc --format= --patch <sha>` so Key 3 auditors see exact conflict resolutions.
 - Whenever any of `upstream_commits_since_fork`, `shared_overlap_files`, or `merge_commits` is non-empty, `vine audit inspect` and `audit-round-<N>.md` / `audit-latest.md` render a `## Merge & Shared-File Forensics` section.
 
+### Key 3 Six-Pillar Audit Rubric & Pillar 4 (`CRIT-UNPURGED-LEGACY`)
+- `vine audit inspect` (human-readable output and `--json` `audit_rubric`) emits the Six-Pillar Audit Rubric enforced at Key 3.
+- Under **Pillar 4 (Aggressive Replacement Purge)**, all superseded legacy code, shims, and fallbacks must be deleted in the same strand. Key 3 `@auditor` MUST reject (`vine audit reject --defect CRIT-UNPURGED-LEGACY ...`) whenever any `DELETE`-disposition legacy path, dual-write shim, or fallback remains in the diff or untouched in base files.
+
 ---
 
 ## 3. Key 2: Live Compiler & Test Suite Gate

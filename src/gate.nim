@@ -762,7 +762,7 @@ proc collectStrandChanges*(
 const Key3AuditRubric* = """1. Pillar 1 (Closed-Circuit Two-Point Diff): Provider wired to a live production Consumer call-site.
 2. Pillar 2 (Holistic Integration & Zero Silent Mock Fallbacks): Real state/error handling; zero hollow mocks/stubs; missing dependencies must halt with BLOCKER: MISSING_DEPENDENCY.
 3. Pillar 3 (Literal Fidelity & Reference Parity — Subordinate to Pillar 6): Exact specification adherence, EXCEPT that Pillar 6 (Anti-Heuristic) strictly overrides Literal Fidelity if a task prompt/spec/addendum itself prescribed a heuristic hand-wave (CRIT-HEURISTIC-SPEC).
-4. Pillar 4 (Aggressive Replacement Purge): All superseded legacy code, shims, and fallbacks deleted in the same strand.
+4. Pillar 4 (Aggressive Replacement Purge): All superseded legacy code, shims, and fallbacks deleted in the same strand. Key 3 @auditor MUST reject (`vine audit reject --defect CRIT-UNPURGED-LEGACY ...`) whenever any DELETE-disposition legacy path, dual-write shim, or fallback remains in the diff or untouched in base files.
 5. Pillar 5 (Structural Assertion Rigor): Complete structural equality (actual == expected) and negative controls; zero loose partial assertions.
 6. Pillar 6 (Anti-Heuristic & Non-Arbitrary Decision Logic): Reject (CRIT-HEURISTIC-HANDWAVE / CRIT-HEURISTIC-SPEC) any diff that relies on:
    - Arbitrary "sufficiency" concepts or magic count/score/hop thresholds (count >= N, score > X, "hasSufficient...") as a proxy for structural or semantic completeness;

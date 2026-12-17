@@ -1378,9 +1378,12 @@ writeFile(getEnv("VINE_EVAL_PROBE_OUT"),
       check subMsg.payload["trace_ref_sha256"].getStr() == expectedSha
       check subMsg.payload["trace_ref"]["trace_url"].getStr() == "http://127.0.0.1:8080/session/sess-42"
 
-      # Verify vine audit inspect renders Attached Execution Proof
+      # Verify vine audit inspect renders Attached Execution Proof and Pillar 4 CRIT-UNPURGED-LEGACY rubric
       let (inspRes1, inspCode1) = doStrandAuditInspect(strandDirParam = strandPath, taskIdParam = taskId)
       check inspCode1 == 0
+      check inspRes1["audit_rubric"].getStr() == Key3AuditRubric
+      let rubricLines = inspRes1["audit_rubric"].getStr().splitLines()
+      check rubricLines[3] == "4. Pillar 4 (Aggressive Replacement Purge): All superseded legacy code, shims, and fallbacks deleted in the same strand. Key 3 @auditor MUST reject (`vine audit reject --defect CRIT-UNPURGED-LEGACY ...`) whenever any DELETE-disposition legacy path, dual-write shim, or fallback remains in the diff or untouched in base files."
       check inspRes1["trace_ref_sha256"].getStr() == expectedSha
       let inspProof = inspRes1["attached_execution_proof"].getStr()
       check inspProof.contains("## Attached Execution Proof")
