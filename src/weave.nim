@@ -149,6 +149,20 @@ proc doBraidWeave*(
         errObj["unwoven_children"] = %unwovenChildren
         return (errObj, ExitGateEpicIntegration)
 
+    # 1b. Require epic changelog queue to be assembled & cleared before weaving to main
+    if not force:
+      let clQueueResp = changelogListRedis(projectName, branch)
+      if clQueueResp != nil and clQueueResp.kind == JObject and not clQueueResp.hasKey("error"):
+        let clEntries = clQueueResp.getOrDefault("entries")
+        if clEntries != nil and clEntries.kind == JArray and clEntries.len > 0:
+          var errObj = newJObject()
+          errObj["status"] = %"epic_integration_failed"
+          errObj["epic_branch"] = %branch
+          errObj["pending_changelog_entries"] = clEntries
+          errObj["remediation"] = %("Run 'vine changelog --assemble --epic " & branch & "' and commit CHANGELOG.md before weaving to main.")
+          errObj["message"] = %("Epic Integration Gate failed: epic '" & branch & "' has " & $clEntries.len & " un-assembled changelog entr" & (if clEntries.len == 1: "y" else: "ies") & " in Redis. Run 'vine changelog --assemble --epic " & branch & "' and commit CHANGELOG.md before weaving to main.")
+          return (errObj, ExitGateEpicIntegration)
+
     # 2. Key 1 merge-tree check against primary/base branch
     let (mtOut, mtCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " merge-tree --write-tree " & quoteShell(baseBranch) & " " & quoteShell(branch))
     if mtCode != 0:

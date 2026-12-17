@@ -151,16 +151,229 @@ proc addChangelogEntry*(content: string, entry: string, section: string = "Added
 
   return lines.join("\n")
 
+proc hasUnreleasedEntry*(content: string, entry: string): bool =
+  let needle = entry.strip()
+  if needle.len == 0:
+    return false
+  let lines = content.splitLines()
+  var inUnreleased = false
+  for line in lines:
+    let t = line.strip()
+    if t.startsWith("## "):
+      var heading = t[3..^1].strip().toLowerAscii
+      if heading.startsWith("[") and heading.find(']') > 0:
+        heading = heading[1 ..< heading.find(']')].strip()
+      if heading == "unreleased" or heading.startsWith("unreleased"):
+        inUnreleased = true
+      elif inUnreleased:
+        break
+    elif inUnreleased:
+      if t == "- " & needle or t == "* " & needle:
+        return true
+  return false
+
+proc resolveProjectName*(strandDir: string, manifest: JsonNode = nil): string
+
 proc doChangelogOperation*(
   dir: string = "",
   entry: string = "",
   section: string = "Added",
   ensureUnreleased: bool = false,
   checkOnly: bool = false,
-  baseRefParam: string = ""
+  baseRefParam: string = "",
+  epicParam: string = "",
+  localOnly: bool = false,
+  listQueued: bool = false,
+  assembleQueued: bool = false,
+  jsonOut: bool = false
 ): tuple[output: string, exitCode: int] =
   let targetDir = if dir.len > 0: dir.normalizedPath else: getCurrentDir()
   var changelogFile = findChangelogFile(targetDir)
+
+  let isGitDir = dirExists(targetDir / ".git") or fileExists(targetDir / ".git")
+  let needsEpicResolution = listQueued or assembleQueued or epicParam.len > 0 or (entry.len > 0 and (not localOnly) and isGitDir)
+
+  var manifest: JsonNode = nil
+  var projectName = ""
+  var parentBranch = ""
+  var curBranch = ""
+  var effectiveEpic = ""
+  var taskId = ""
+  var author = ""
+
+  if needsEpicResolution:
+    manifest = findStrandManifest(targetDir)
+    projectName = resolveProjectName(targetDir, manifest)
+
+    if manifest != nil:
+      parentBranch = manifest.getOrDefault("parent_branch").getStr(manifest.getOrDefault("base_branch").getStr(""))
+    if parentBranch.len == 0 and isGitDir:
+      let (pbOut, pbCode) = execCmdEx("git -C " & quoteShell(targetDir) & " config vine.parentBranch")
+      if pbCode == 0:
+        parentBranch = pbOut.strip()
+
+    if isGitDir:
+      let (cbOut, cbCode) = execCmdEx("git -C " & quoteShell(targetDir) & " rev-parse --abbrev-ref HEAD")
+      if cbCode == 0:
+        curBranch = cbOut.strip()
+
+    effectiveEpic = if epicParam.len > 0: epicParam
+                    elif parentBranch.startsWith("epic/"): parentBranch
+                    elif (listQueued or assembleQueued) and curBranch.startsWith("epic/"): curBranch
+                    else: ""
+
+    if manifest != nil:
+      taskId = manifest.getOrDefault("task_id").getStr(manifest.getOrDefault("id").getStr(""))
+    if taskId.len == 0 and isGitDir:
+      let (tidOut, tidCode) = execCmdEx("git -C " & quoteShell(targetDir) & " config vine.taskId")
+      if tidCode == 0:
+        taskId = tidOut.strip()
+    if taskId.len == 0:
+      if curBranch.len > 0 and curBranch != "HEAD":
+        taskId = curBranch
+      else:
+        taskId = targetDir.splitPath.tail
+
+    author = getEnv("RHIZO_AGENT_ID", "").strip()
+    if author.len == 0:
+      author = getEnv("RHIZO_AGENT_NAME", "").strip()
+    if author.len == 0 and manifest != nil:
+      author = manifest.getOrDefault("author").getStr("")
+    if author.len == 0:
+      author = resolveSessionAgent()
+
+  if listQueued:
+    if effectiveEpic.len == 0:
+      let msg = "No epic branch detected. Pass --epic <epic_branch> or run inside an epic strand/branch."
+      if jsonOut:
+        return (pretty(%*{"status": "error", "error": msg}), 1)
+      return (msg, 1)
+    let res = changelogListRedis(projectName, effectiveEpic)
+    if res == nil or res.kind != JObject or res.hasKey("error"):
+      let errMsg = if res != nil and res.kind == JObject and res.hasKey("error"): res["error"].getStr() else: "Failed to query epic changelog queue."
+      if jsonOut:
+        return (pretty(%*{"status": "error", "error": errMsg}), 1)
+      return (errMsg, 1)
+    if jsonOut:
+      return (pretty(res), 0)
+    let entries = res.getOrDefault("entries")
+    if entries == nil or entries.kind != JArray or entries.len == 0:
+      return ("[CHANGELOG] No queued entries for '" & effectiveEpic & "'.", 0)
+    var lines = @["[CHANGELOG] Queued entries for '" & effectiveEpic & "' (" & $entries.len & "):"]
+    for item in entries:
+      let sec = item.getOrDefault("section").getStr("Added")
+      let ent = item.getOrDefault("entry").getStr("")
+      let tid = item.getOrDefault("task_id").getStr("")
+      lines.add("  - [" & sec & "] " & ent & " (task: " & tid & ")")
+    return (lines.join("\n"), 0)
+
+  if assembleQueued:
+    if effectiveEpic.len == 0:
+      let msg = "No epic branch detected. Pass --epic <epic_branch> or run inside an epic strand/branch."
+      if jsonOut:
+        return (pretty(%*{"status": "error", "error": msg}), 1)
+      return (msg, 1)
+    let res = changelogListRedis(projectName, effectiveEpic)
+    if res == nil or res.kind != JObject or res.hasKey("error"):
+      let errMsg = if res != nil and res.kind == JObject and res.hasKey("error"): res["error"].getStr() else: "Failed to query epic changelog queue."
+      if jsonOut:
+        return (pretty(%*{"status": "error", "error": errMsg}), 1)
+      return (errMsg, 1)
+    let entries = res.getOrDefault("entries")
+    if entries == nil or entries.kind != JArray or entries.len == 0:
+      if jsonOut:
+        return (pretty(%*{
+          "status": "OK",
+          "epic_branch": effectiveEpic,
+          "assembled": 0,
+          "skipped_duplicates": 0,
+          "cleared": false,
+          "changelog_file": (if changelogFile.len > 0: changelogFile else: "CHANGELOG.md")
+        }), 0)
+      return ("[CHANGELOG] No queued entries to assemble for '" & effectiveEpic & "'.", 0)
+
+    if changelogFile.len == 0:
+      changelogFile = "CHANGELOG.md"
+    let fullPath = targetDir / changelogFile
+    var content = if fileExists(fullPath):
+                    try: readFile(fullPath)
+                    except CatchableError as e:
+                      let msg = "Error reading " & fullPath & ": " & e.msg
+                      if jsonOut: return (pretty(%*{"status": "error", "error": msg}), 1)
+                      return (msg, 1)
+                  else:
+                    "# Changelog\n\nAll notable changes to this project will be documented in this file.\n\n## [Unreleased]\n\n"
+    content = ensureUnreleasedSection(content)
+
+    # Group entries by section while preserving task_id sort order within each section
+    var bySection = initTable[string, seq[string]]()
+    var sectionCanonical = initTable[string, string]()
+    for item in entries:
+      let rawSec = item.getOrDefault("section").getStr("Added").strip()
+      let sec = if rawSec.len > 0: rawSec else: "Added"
+      let secKey = sec.toLowerAscii
+      let ent = item.getOrDefault("entry").getStr("").strip()
+      if ent.len == 0: continue
+      if not sectionCanonical.hasKey(secKey):
+        sectionCanonical[secKey] = sec
+      if not bySection.hasKey(secKey):
+        bySection[secKey] = @[]
+      bySection[secKey].add(ent)
+
+    const standardSections = ["added", "changed", "deprecated", "removed", "fixed", "security"]
+    var orderedSecKeys: seq[string] = @[]
+    for ss in standardSections:
+      if bySection.hasKey(ss):
+        orderedSecKeys.add(ss)
+    var extraSecKeys: seq[string] = @[]
+    for sk in bySection.keys:
+      if sk notin orderedSecKeys:
+        extraSecKeys.add(sk)
+    extraSecKeys.sort()
+    for sk in extraSecKeys:
+      orderedSecKeys.add(sk)
+
+    var assembledCount = 0
+    var skippedDuplicates = 0
+    for sk in orderedSecKeys:
+      let secLabel = sectionCanonical[sk]
+      for ent in bySection[sk]:
+        if hasUnreleasedEntry(content, ent):
+          inc skippedDuplicates
+        else:
+          content = addChangelogEntry(content, ent, secLabel)
+          inc assembledCount
+
+    try:
+      writeFile(fullPath, content)
+    except CatchableError as e:
+      let msg = "Error writing " & fullPath & ": " & e.msg
+      if jsonOut: return (pretty(%*{"status": "error", "error": msg}), 1)
+      return (msg, 1)
+
+    let clearRes = changelogClearRedis(projectName, effectiveEpic)
+    if clearRes == nil or clearRes.kind != JObject or clearRes.hasKey("error"):
+      let errMsg = if clearRes != nil and clearRes.kind == JObject and clearRes.hasKey("error"): clearRes["error"].getStr() else: "Failed to clear epic changelog queue after assembly."
+      if jsonOut: return (pretty(%*{"status": "error", "error": errMsg}), 1)
+      return (errMsg, 1)
+
+    if jsonOut:
+      return (pretty(%*{
+        "status": "OK",
+        "epic_branch": effectiveEpic,
+        "changelog_file": changelogFile,
+        "assembled": assembledCount,
+        "skipped_duplicates": skippedDuplicates,
+        "cleared": true
+      }), 0)
+    return ("[CHANGELOG] Assembled " & $assembledCount & " entry(ies) from '" & effectiveEpic & "' into " & changelogFile & (if skippedDuplicates > 0: " (skipped " & $skippedDuplicates & " duplicate(s))" else: "") & " and cleared Redis queue.", 0)
+
+  if entry.len > 0 and (not localOnly) and (epicParam.len > 0 or parentBranch.startsWith("epic/")):
+    let qRes = changelogAddRedis(projectName, effectiveEpic, taskId, section, entry, author)
+    if qRes == nil or qRes.kind != JObject or qRes.hasKey("error"):
+      let errMsg = if qRes != nil and qRes.kind == JObject and qRes.hasKey("error"): qRes["error"].getStr() else: "Failed to queue changelog entry in Redis."
+      return (pretty(%*{"status": "error", "error": errMsg}), 1)
+    return (pretty(qRes), 0)
 
   if checkOnly:
     if changelogFile.len == 0:
@@ -1960,6 +2173,10 @@ proc doBraidGate*(
       # --- CHANGELOG GATE (Unreleased Section Verification) ---
       let changelogFile = findChangelogFile(strandDir)
       let effectiveAllowNoChangelog = allowNoChangelog or cfg.allowNoChangelog
+      let parentBranchForChangelog = if baseRef.len > 0 and baseRef != "HEAD": baseRef
+                                     elif manifest != nil: manifest.getOrDefault("parent_branch").getStr(manifest.getOrDefault("base_branch").getStr(""))
+                                     else: ""
+      let isEpicChild = parentBranchForChangelog.startsWith("epic/")
 
       if changelogFile.len > 0:
         res["changelog_file"] = %changelogFile
@@ -1971,35 +2188,57 @@ proc doBraidGate*(
             break
 
         if not effectiveAllowNoChangelog:
-          if not changelogChanged:
+          var changelogQueued = false
+          if not changelogChanged and isEpicChild:
+            let lookupTaskId = if strandTaskId.len > 0: strandTaskId else: branch
+            let clResp = changelogListRedis(projectName, parentBranchForChangelog)
+            if clResp != nil and clResp.kind == JObject and not clResp.hasKey("error"):
+              let clEntries = clResp.getOrDefault("entries")
+              if clEntries != nil and clEntries.kind == JArray:
+                for item in clEntries:
+                  if item.getOrDefault("task_id").getStr("").toLowerAscii == lookupTaskId.toLowerAscii and
+                     item.getOrDefault("entry").getStr("").strip().len > 0:
+                    changelogQueued = true
+                    break
+
+          if changelogQueued:
+            res["changelog_queued"] = %true
+            res["changelog_epic"] = %parentBranchForChangelog
+            res["changelog_gate"] = %"PASS (queued in epic changelog)"
+          elif not changelogChanged:
             res["status"] = %"changelog_violation"
             res["clean"] = %false
             res["changelog_gate"] = %"FAIL"
-            res["changelog_error"] = %("Changelog Gate Violation: Repository contains '" & changelogFile &
-              "', but this strand diff does not include a changelog update. Record your deliverable under the '## [Unreleased]' section (or run 'vine changelog \"<entry>\"' or pass --allow-no-changelog).")
+            if isEpicChild:
+              res["changelog_error"] = %("Changelog Gate Violation: Repository contains '" & changelogFile &
+                "', and this epic child strand has neither a changelog diff nor a queued entry for '" & parentBranchForChangelog &
+                "'. Run 'vine changelog \"<entry>\"' to queue your entry in Redis (or update " & changelogFile & " or pass --allow-no-changelog).")
+            else:
+              res["changelog_error"] = %("Changelog Gate Violation: Repository contains '" & changelogFile &
+                "', but this strand diff does not include a changelog update. Record your deliverable under the '## [Unreleased]' section (or run 'vine changelog \"<entry>\"' or pass --allow-no-changelog).")
             if strandTaskId.len > 0:
               recordGateFailure(strandTaskId, priorState, res["changelog_error"].getStr())
             return finishGate(res, ExitGateChangelogViolation)
-
-          let changelogFullPath = strandDir / changelogFile
-          if fileExists(changelogFullPath):
-            let clContent = readFile(changelogFullPath)
-            if not hasUnreleasedSection(clContent):
-              if autoEnsureUnreleased:
-                let updated = ensureUnreleasedSection(clContent)
-                writeFile(changelogFullPath, updated)
-                res["changelog_gate"] = %"PASS (auto-ensured unreleased section)"
+          else:
+            let changelogFullPath = strandDir / changelogFile
+            if fileExists(changelogFullPath):
+              let clContent = readFile(changelogFullPath)
+              if not hasUnreleasedSection(clContent):
+                if autoEnsureUnreleased:
+                  let updated = ensureUnreleasedSection(clContent)
+                  writeFile(changelogFullPath, updated)
+                  res["changelog_gate"] = %"PASS (auto-ensured unreleased section)"
+                else:
+                  res["status"] = %"changelog_violation"
+                  res["clean"] = %false
+                  res["changelog_gate"] = %"FAIL"
+                  res["changelog_error"] = %("Changelog Gate Violation: '" & changelogFile &
+                    "' is modified in strand, but is missing an '## [Unreleased]' section. Add or run 'vine changelog --ensure-unreleased'.")
+                  if strandTaskId.len > 0:
+                    recordGateFailure(strandTaskId, priorState, res["changelog_error"].getStr())
+                  return finishGate(res, ExitGateChangelogViolation)
               else:
-                res["status"] = %"changelog_violation"
-                res["clean"] = %false
-                res["changelog_gate"] = %"FAIL"
-                res["changelog_error"] = %("Changelog Gate Violation: '" & changelogFile &
-                  "' is modified in strand, but is missing an '## [Unreleased]' section. Add or run 'vine changelog --ensure-unreleased'.")
-                if strandTaskId.len > 0:
-                  recordGateFailure(strandTaskId, priorState, res["changelog_error"].getStr())
-                return finishGate(res, ExitGateChangelogViolation)
-            else:
-              res["changelog_gate"] = %"PASS"
+                res["changelog_gate"] = %"PASS"
         else:
           res["changelog_gate"] = %"SKIPPED (allow-no-changelog)"
       else:

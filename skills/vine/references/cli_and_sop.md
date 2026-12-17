@@ -14,7 +14,7 @@
 | `vine audit reject [task_id\|path] --auditor <agent_id> --reason <text> [--ticket <hex>] [--findings <file>]` | Independent Auditor command: marks strand `AUDIT_REJECTED` and records defects for worker remediation (`--force` / `-f` allowed on `reject` only). | `vine audit reject <task_id> --auditor rhizo-kestrel --ticket <hex> --reason "Missing consumer wire"` |
 | `vine audit set-ticket <task_id\|path> <ticket_hex> [--auditor <agent_id>]` | Stores SHA-256 hash of a delivery ticket in Redis strand metadata (`audit_ticket_hash` and optional `audit_ticket_hash:<auditor>`). | `vine audit set-ticket <task_id> <16-hex> --auditor rhizo-kestrel` |
 | `vine weave [--base <ref>] [--allow-unaudited]` | Fast-forwards ratified strand into `--base` (in-place `git fetch . <branch>:<base>` when `base` is an un-checked-out `epic/*`, leaving trunk on `main`) and prunes child workspace. Weaving `epic/*` into `main`/`master` enforces the **Epic-to-Main Integration Gate** (exit `13`). | `vine weave` |
-| `vine changelog [entry]` | Appends entry to changelog under `## [Unreleased]`. Supports `--ensure-unreleased`, `--section <sec>`, and `--check`. | `vine changelog "Add feature"` |
+| `vine changelog [entry]` | Appends entry to changelog under `## [Unreleased]`, or queues idempotently in Redis on `epic/*` child strands without touching `CHANGELOG.md`. Supports `--ensure-unreleased`, `--section <sec>`, `--epic <branch>`, `--local`, `--list`, `--assemble`, `--check`, and `--json`. | `vine changelog "Add feature"` |
 | `vine list` | Displays active strands, branch mappings, and manifests. | `vine list` |
 | `vine sync [--parent <ref>] [--rebase]` | Re-synchronizes diverged parent/epic changes into active strand (merge by default, surfacing `conflicted_files` and next steps on conflict) and calls `sync_base` in Redis to refresh `base_commit` / `intended_merge_base` and clear stale Key 2/Key 3 fields (clearing `ExitGateStaleContract` and `ExitGateBaseDiverged`). | `vine sync` |
 | `vine prune [--max-age <hours>]` | Garbage collects stale, merged, or abandoned strands. | `vine prune` |
@@ -78,7 +78,9 @@ If the repository has a changelog (`CHANGELOG.md`), record your changes under `#
 ```bash
 vine changelog "feat: add capability X with consumer Y"
 ```
-Or ensure the section is scaffolded with `vine changelog --ensure-unreleased`.
+- On `epic/*` child strands (or with `--epic <epic_branch>`), `vine changelog` queues the entry idempotently in Redis by `task_id` without editing `CHANGELOG.md` on disk (pass `--local` to force an on-disk edit), satisfying Key 2 with `changelog_queued: true`.
+- Before weaving `epic/*` into `main`, inspect with `vine changelog --list --epic <epic_branch>` and assemble with `vine changelog --assemble --epic <epic_branch>` (which writes entries grouped by section under `## [Unreleased]` and clears the Redis queue), then commit `CHANGELOG.md`.
+- Or ensure the section is scaffolded with `vine changelog --ensure-unreleased`.
 
 ### Step 3: Worker Verification & Strand Submission (`vine submit`)
 When work is complete and passes tests inside the strand:
@@ -139,7 +141,7 @@ vine weave <task_id> --base epic/<slug>
 vine weave epic/<slug> --base main
 ```
 - **In-Place Epic Weaving**: When `--base` (e.g., `epic/<slug>`) is not checked out in canonical trunk, `vine weave` verifies ancestry and updates `refs/heads/<base>` via `git fetch . <branch>:<base>` without disrupting `main`. Weaving with a custom `--test-command` or into `epic/*` sets `needs_full_gate = "1"` on the epic.
-- **Epic-to-Main Integration Gate (`ExitGateEpicIntegration = 13`)**: Weaving `epic/*` into `main`, `master`, or configured `primary_branch` requires all child strands on that epic to be `WOVEN`, forbids configured `contract_primitives` (`UNIMPLEMENTED_CONTRACT` plus `[contracts].contract_primitives`), ignores scoped `--test-command`/`--allow-no-tests` overrides, and runs the full test suite from the materialized `evalDir` `vine.toml` `[verification].test_command` (or `detectTestCommand`) before fast-forwarding trunk and clearing `needs_full_gate`.
+- **Epic-to-Main Integration Gate (`ExitGateEpicIntegration = 13`)**: Weaving `epic/*` into `main`, `master`, or configured `primary_branch` requires all child strands on that epic to be `WOVEN`, requires the epic's Redis changelog queue to be empty (returning `pending_changelog_entries` and remediation if un-assembled entries remain), forbids configured `contract_primitives` (`UNIMPLEMENTED_CONTRACT` plus `[contracts].contract_primitives`), ignores scoped `--test-command`/`--allow-no-tests` overrides, and runs the full test suite from the materialized `evalDir` `vine.toml` `[verification].test_command` (or `detectTestCommand`) before fast-forwarding trunk and clearing `needs_full_gate`.
 - **Post-Push CI Verification Timer (Loose Guideline)**: After weaving and pushing (`git push`) to a remote repository where CI is triggered, if your coding harness supports timers/scheduling (e.g. `schedule`), set a periodic timer to check CI status (`gh run list --limit 3`) — defaulting to every **5 minutes** (`DurationSeconds=300` or `CronExpression="*/5 * * * *"`) for a maximum of **12 checks (1 hour total, `MaxIterations=12`)**, cancelling early once CI finishes (pass or fail).
 
 ---
@@ -157,6 +159,6 @@ See [`docs/configuration.md`](docs/configuration.md) for full details on:
   - `10` (`ExitGateStaleContract`): Upstream parent epic contract seal changed since strand creation; run `vine sync` to refresh `intended_merge_base`.
   - `11` (`ExitGateBaseDiverged`): Parent/base branch moved ahead (`commits_behind > 0`); checked before Key 2 on `vine gate`/`vine submit` and before `audit_token` verification on `vine weave`. Run `vine sync` (or manual `git merge <base>`, which auto-heals Redis `base_commit` on the next gate), resolve any conflicts, re-run `vine submit` for a fresh full Key 2 run, and obtain a fresh Key 3 audit.
   - `12` (`ExitGateRedMirage`): Two-Phase `--skeleton` failed Phase 1 compile, compiled/passed vacuously (`exit 0`), omitted `contract_primitives` markers, matched zero `--seal` targets, had fewer marker hits than failed cases, or contained passing (`[OK]`/`PASSED`/TAP `ok `) or skipped (`SKIPPED`) cases.
-  - `13` (`ExitGateEpicIntegration`): Epic-to-Main integration gate failed (unwoven child strands, remaining `UNIMPLEMENTED_CONTRACT`, or full test suite failure).
-- **Redis Strand & Epic Manifest**: Tracks strand lifecycle (`PROVISIONED`, `IN_PROGRESS`, `GATE_EVALUATING`, `CONFLICTED`, `GATE_FAILED`, `GATE_PASSED`, `WOVEN`), `orig_base_commit`, `owned_paths`, `shared_paths`, `sealed_paths`, `build_command`, `custom_test_used`, `intended_merge_base`, and epic seals at `<prefix>epic:<project>:<epic>`.
+  - `13` (`ExitGateEpicIntegration`): Epic-to-Main integration gate failed (unwoven child strands, un-assembled Redis changelog entries, remaining `UNIMPLEMENTED_CONTRACT`, or full test suite failure).
+- **Redis Strand & Epic Manifest**: Tracks strand lifecycle (`PROVISIONED`, `IN_PROGRESS`, `GATE_EVALUATING`, `CONFLICTED`, `GATE_FAILED`, `GATE_PASSED`, `WOVEN`), `orig_base_commit`, `owned_paths`, `shared_paths`, `sealed_paths`, `build_command`, `custom_test_used`, `intended_merge_base`, epic seals at `<prefix>epic:<project>:<epic>`, and epic changelog queues at `<prefix>epic:<project>:<epic>:changelog`.
 

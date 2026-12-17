@@ -16,7 +16,8 @@
 -- ARGV[2]: action ("create", "submit", "ratify", "reject", "weave", "get", "list",
 --                  "resolve_path", "update_gate", "prune", "delete", "set_audit_ticket",
 --                  "inspect", "seal_epic", "get_epic_seal", "mark_epic_pending",
---                  "record_epic_verification", "sync_base")
+--                  "record_epic_verification", "sync_base", "changelog_add",
+--                  "changelog_list", "changelog_clear")
 -- ARGV[3..]: action-specific parameters
 
 local prefix = ARGV[1]
@@ -1784,6 +1785,141 @@ elseif action == "sync_base" then
         base_commit = base_commit,
         intended_merge_base = intended_merge_base,
         synced_at = now
+    })
+
+--------------------------------------------------------------------------------
+-- 17. ACTION: changelog_add
+-- ARGV[3]: project
+-- ARGV[4]: epic_branch
+-- ARGV[5]: task_id
+-- ARGV[6]: section (default "Added")
+-- ARGV[7]: entry
+-- ARGV[8]: author (optional)
+--------------------------------------------------------------------------------
+elseif action == "changelog_add" then
+    local project = string.lower(ARGV[3] or "")
+    local epic = ARGV[4] or ""
+    local task_id = string.lower(ARGV[5] or "")
+    local section = non_empty(ARGV[6], "Added")
+    local entry = ARGV[7] or ""
+    local author = ARGV[8] or ""
+
+    if project == "" or epic == "" then
+        return redis.error_reply("ERR: Missing project or epic for changelog_add")
+    end
+    if task_id == "" then
+        return redis.error_reply("ERR: Missing task_id for changelog_add")
+    end
+    if entry == "" then
+        return redis.error_reply("ERR: Missing entry for changelog_add")
+    end
+
+    local cl_key = prefix .. "epic:" .. project .. ":" .. epic .. ":changelog"
+    local record = {
+        task_id = task_id,
+        section = section,
+        entry = entry,
+        author = author,
+        updated_at = now
+    }
+    local encoded = cjson.encode(record)
+    redis.call('HSET', cl_key, task_id, encoded)
+
+    if mirror_to_vine then
+        redis.call('HSET', "vine:epic:" .. project .. ":" .. epic .. ":changelog", task_id, encoded)
+    elseif mirror_to_rhizo and redis.call('EXISTS', "rhizo:epic:" .. project .. ":" .. epic .. ":changelog") == 1 then
+        redis.call('HSET', "rhizo:epic:" .. project .. ":" .. epic .. ":changelog", task_id, encoded)
+    end
+
+    return cjson.encode({
+        status = "OK",
+        queued = true,
+        project = project,
+        epic_branch = epic,
+        task_id = task_id,
+        section = section,
+        entry = entry,
+        author = author,
+        updated_at = now
+    })
+
+--------------------------------------------------------------------------------
+-- 18. ACTION: changelog_list
+-- ARGV[3]: project
+-- ARGV[4]: epic_branch
+--------------------------------------------------------------------------------
+elseif action == "changelog_list" then
+    local project = string.lower(ARGV[3] or "")
+    local epic = ARGV[4] or ""
+    if project == "" or epic == "" then
+        return redis.error_reply("ERR: Missing project or epic for changelog_list")
+    end
+
+    local cl_key = prefix .. "epic:" .. project .. ":" .. epic .. ":changelog"
+    if redis.call('EXISTS', cl_key) == 0 and can_cross_mirror then
+        local alt_pfx = (prefix ~= "vine:") and "vine:" or "rhizo:"
+        local alt_key = alt_pfx .. "epic:" .. project .. ":" .. epic .. ":changelog"
+        if redis.call('EXISTS', alt_key) == 1 then
+            copy_hash(alt_key, cl_key)
+        end
+    end
+
+    local raw = redis.call('HGETALL', cl_key)
+    local by_task = {}
+    local task_ids = {}
+    for i = 1, #raw, 2 do
+        local tid = raw[i]
+        local val = raw[i + 1]
+        table.insert(task_ids, tid)
+        local ok_d, decoded = pcall(cjson.decode, val)
+        if ok_d and type(decoded) == "table" then
+            by_task[tid] = decoded
+        else
+            by_task[tid] = { task_id = tid, section = "Added", entry = tostring(val), author = "", updated_at = 0 }
+        end
+    end
+    table.sort(task_ids)
+
+    local entries = {}
+    for _, tid in ipairs(task_ids) do
+        table.insert(entries, by_task[tid])
+    end
+
+    return string.format(
+        '{"status":"OK","project":%s,"epic_branch":%s,"count":%d,"entries":%s}',
+        cjson.encode(project),
+        cjson.encode(epic),
+        #entries,
+        encode_json_array(entries)
+    )
+
+--------------------------------------------------------------------------------
+-- 19. ACTION: changelog_clear
+-- ARGV[3]: project
+-- ARGV[4]: epic_branch
+--------------------------------------------------------------------------------
+elseif action == "changelog_clear" then
+    local project = string.lower(ARGV[3] or "")
+    local epic = ARGV[4] or ""
+    if project == "" or epic == "" then
+        return redis.error_reply("ERR: Missing project or epic for changelog_clear")
+    end
+
+    local cl_key = prefix .. "epic:" .. project .. ":" .. epic .. ":changelog"
+    local cleared = tonumber(redis.call('HLEN', cl_key)) or 0
+    redis.call('DEL', cl_key)
+
+    if mirror_to_vine then
+        redis.call('DEL', "vine:epic:" .. project .. ":" .. epic .. ":changelog")
+    elseif mirror_to_rhizo then
+        redis.call('DEL', "rhizo:epic:" .. project .. ":" .. epic .. ":changelog")
+    end
+
+    return cjson.encode({
+        status = "OK",
+        project = project,
+        epic_branch = epic,
+        cleared = cleared
     })
 
 else

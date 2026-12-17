@@ -6,7 +6,7 @@
 # 3. Transparently supports compound reverse-path keys (machine_id:path -> task_id).
 # 4. Provides hermetic offline fallback for test environments without live Redis.
 
-import std/[net, nativesockets, os, strutils, json, tables, uri, options]
+import std/[net, nativesockets, os, strutils, json, tables, uri, options, algorithm]
 when defined(inProcessTest):
   import std/times
   import config
@@ -26,6 +26,7 @@ var gRedisAvailable*: Option[bool] = none(bool)
 var gFallbackStrands*: Table[string, JsonNode] = initTable[string, JsonNode]()
 var gFallbackByPath*: Table[string, string] = initTable[string, string]()
 var gFallbackEpicSeals*: Table[string, JsonNode] = initTable[string, JsonNode]()
+var gFallbackEpicChangelogs*: Table[string, Table[string, JsonNode]] = initTable[string, Table[string, JsonNode]]()
 
 proc getMachineId*(): string =
   let v = getEnv("VINE_MACHINE_ID", "").strip()
@@ -795,6 +796,81 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
       gFallbackStrands[strandId] = s
       return %*{"status": "OK", "id": strandId, "base_commit": baseCommit, "intended_merge_base": intendedMergeBase, "synced_at": nowEpoch}
 
+    of "changelog_add":
+      let project = if args.len > 0: args[0].toLowerAscii else: ""
+      let epic = if args.len > 1: args[1] else: ""
+      let taskId = if args.len > 2: args[2].toLowerAscii else: ""
+      let section = if args.len > 3 and args[3].len > 0: args[3] else: "Added"
+      let entry = if args.len > 4: args[4] else: ""
+      let author = if args.len > 5: args[5] else: ""
+      if project.len == 0 or epic.len == 0:
+        var err = newJObject(); err["error"] = %"ERR: Missing project or epic for changelog_add"; return err
+      if taskId.len == 0:
+        var err = newJObject(); err["error"] = %"ERR: Missing task_id for changelog_add"; return err
+      if entry.len == 0:
+        var err = newJObject(); err["error"] = %"ERR: Missing entry for changelog_add"; return err
+      let key = project & ":" & epic
+      if not gFallbackEpicChangelogs.hasKey(key):
+        gFallbackEpicChangelogs[key] = initTable[string, JsonNode]()
+      let rec = %*{
+        "task_id": taskId,
+        "section": section,
+        "entry": entry,
+        "author": author,
+        "updated_at": nowEpoch
+      }
+      gFallbackEpicChangelogs[key][taskId] = rec
+      return %*{
+        "status": "OK",
+        "queued": true,
+        "project": project,
+        "epic_branch": epic,
+        "task_id": taskId,
+        "section": section,
+        "entry": entry,
+        "author": author,
+        "updated_at": nowEpoch
+      }
+
+    of "changelog_list":
+      let project = if args.len > 0: args[0].toLowerAscii else: ""
+      let epic = if args.len > 1: args[1] else: ""
+      if project.len == 0 or epic.len == 0:
+        var err = newJObject(); err["error"] = %"ERR: Missing project or epic for changelog_list"; return err
+      let key = project & ":" & epic
+      var entries = newJArray()
+      if gFallbackEpicChangelogs.hasKey(key):
+        var taskIds: seq[string] = @[]
+        for tid in gFallbackEpicChangelogs[key].keys:
+          taskIds.add(tid)
+        taskIds.sort()
+        for tid in taskIds:
+          entries.add(copy(gFallbackEpicChangelogs[key][tid]))
+      return %*{
+        "status": "OK",
+        "project": project,
+        "epic_branch": epic,
+        "count": entries.len,
+        "entries": entries
+      }
+
+    of "changelog_clear":
+      let project = if args.len > 0: args[0].toLowerAscii else: ""
+      let epic = if args.len > 1: args[1] else: ""
+      if project.len == 0 or epic.len == 0:
+        var err = newJObject(); err["error"] = %"ERR: Missing project or epic for changelog_clear"; return err
+      let key = project & ":" & epic
+      var cleared = 0
+      if gFallbackEpicChangelogs.hasKey(key):
+        cleared = gFallbackEpicChangelogs[key].len
+        gFallbackEpicChangelogs.del(key)
+      return %*{
+        "status": "OK",
+        "project": project,
+        "epic_branch": epic,
+        "cleared": cleared
+      }
+
     else:
       var err = newJObject()
       err["error"] = %("Unknown action: " & action)
@@ -898,6 +974,22 @@ proc syncBaseRedis*(
 ): JsonNode =
   let effMergeBase = if intendedMergeBase.len > 0: intendedMergeBase else: baseCommit
   return evalStrandLua("sync_base", [strandId, baseCommit, effMergeBase, newState])
+
+proc changelogAddRedis*(
+  project: string,
+  epic: string,
+  taskId: string,
+  section: string = "Added",
+  entry: string = "",
+  author: string = ""
+): JsonNode =
+  return evalStrandLua("changelog_add", [project, epic, taskId, section, entry, author])
+
+proc changelogListRedis*(project: string, epic: string): JsonNode =
+  return evalStrandLua("changelog_list", [project, epic])
+
+proc changelogClearRedis*(project: string, epic: string): JsonNode =
+  return evalStrandLua("changelog_clear", [project, epic])
 
 proc inspectStrandRedis*(strandId: string, inspectedTreeSha: string = ""): JsonNode =
   return evalStrandLua("inspect", [strandId, inspectedTreeSha])

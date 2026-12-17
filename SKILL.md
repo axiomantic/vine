@@ -65,7 +65,7 @@ Never stage or commit workspace metadata into Git. Strand metadata must remain u
 
 <CRITICAL>
 Pre-Weave Changelog Invariant:
-Whenever a project contains a changelog (`CHANGELOG.md`, `changelog.md`, `CHANGES.md`, etc.), task deliverables MUST update the changelog under the `## [Unreleased]` section (or equivalent) before requesting a trunk weave. Strands failing to update an existing changelog are rejected at Key 2 (`GATE_CHANGELOG_VIOLATION`, exit code 5) unless explicitly bypassed with `--allow-no-changelog` or `allow_no_changelog = true` in `vine.toml`. Use `vine changelog "Description of change"` or `vine changelog --ensure-unreleased` to update it.
+Whenever a project contains a changelog (`CHANGELOG.md`, `changelog.md`, `CHANGES.md`, etc.), task deliverables MUST update the changelog under the `## [Unreleased]` section (or equivalent) before requesting a trunk weave. Strands failing to update an existing changelog are rejected at Key 2 (`GATE_CHANGELOG_VIOLATION`, exit code 5) unless explicitly bypassed with `--allow-no-changelog` or `allow_no_changelog = true` in `vine.toml`. Use `vine changelog "Description of change"` or `vine changelog --ensure-unreleased` to update it. On `epic/*` child strands, `vine changelog "<entry>"` queues the entry idempotently in Redis by `task_id` without touching `CHANGELOG.md` (passing Key 2 with `changelog_queued: true`, unless `--local` is passed); before weaving `epic/*` into `main`, run `vine changelog --assemble --epic <epic_branch>` and commit `CHANGELOG.md` or the Epic-to-Main Integration Gate fails with exit code `13`.
 </CRITICAL>
 
 <CRITICAL>
@@ -128,7 +128,7 @@ Rhizo, Garden, and Vine coordinate all multi-agent work through the **Work Item 
 | `vine new <task_id> [--parent <ref>] [--own <paths>] [--shared <paths>] [--seal <paths>]` | Provision an isolated Rift strand outside canonical trunk (`--worktree` fallback). |
 | `vine status [<task_id>] [--json]` / `vine list` | Inspect commits ahead/behind, `orig_base_commit`, `owned_paths`, `shared_paths`, `sealed_paths`, and lifecycle state. |
 | `vine collisions [--json]` | Forecast undeclared `collisions` and declared `shared_overlaps` across active strands before merge. |
-| `vine changelog [entry]` | Record changes under `## [Unreleased]` (`--ensure-unreleased`, `--section`, `--check`). |
+| `vine changelog [entry]` | Record changes under `## [Unreleased]` (`--ensure-unreleased`, `--section`, `--check`) or queue/list/assemble epic changelog entries in Redis (`--epic`, `--local`, `--list`, `--assemble`, `--json`). |
 | `vine gate [--skeleton] [--amend-contract] [--shared <paths>] [--json] [-- <cmd...>]` | Evaluate Keys 1 & 2 (merge-tree, build/tests, changelog, `--own`, `--shared`, `--seal`). |
 | `vine submit [task_id\|path] --author <agent_id> [...]` | Evaluate Keys 1–2, mark `READY_FOR_AUDIT`, and emit Rhizo `STRAND_SUBMITTED` tickets. |
 | `vine audit inspect [task_id\|path] [--json]` | Print live `<parentBranch>...HEAD` diff, Merge & Shared-File Forensics (`orig_base_commit`, `upstream_commits_since_fork`, `shared_overlap_files`, `merge_commits` with `diff_cc`), & Six-Pillar Rubric; stamp `inspected_tree_sha`. |
@@ -159,7 +159,7 @@ Rhizo, Garden, and Vine coordinate all multi-agent work through the **Work Item 
 - **Exit `10` (`ExitGateStaleContract`)**: Upstream parent epic seal changed since strand creation; run `vine sync`.
 - **Exit `11` (`ExitGateBaseDiverged`)**: Parent/base branch advanced (`commits_behind > 0`); enforced before Key 2 (`vine gate`/`vine submit`) and before Key 3 `audit_token` checks (`vine weave`). Run `vine sync`, resolve any conflicts, re-run `vine submit` (fresh full Key 2), and obtain a fresh Key 3 audit.
 - **Exit `12` (`ExitGateRedMirage`)**: `--skeleton` failed Phase 1 compile, passed vacuously, missed `UNIMPLEMENTED_CONTRACT` markers, or contained passing/skipped cases.
-- **Exit `13` (`ExitGateEpicIntegration`)**: Epic-to-Main weave failed (unwoven child strands, remaining `contract_primitives`, or full-suite failure).
+- **Exit `13` (`ExitGateEpicIntegration`)**: Epic-to-Main weave failed (unwoven child strands, un-assembled Redis changelog entries, remaining `contract_primitives`, or full-suite failure).
 
 *For the complete `vine submit` & `vine audit` flag reference, Pre-Submit Auditor Registration Invariant, Six-Pillar Audit SOP, Epic weaving & CI timer guidelines, and `vine.toml` / Redis manifest details, see [references/cli_and_sop.md](references/cli_and_sop.md).*
 

@@ -93,6 +93,13 @@ vine gate -- nimble test --verbose
 vine gate --test-command "pytest tests/integration"
 ```
 
+### Epic Changelog Queue & Assembly Gate (`vine changelog`)
+When parallel child strands target an `epic/*` parent branch, concurrent edits to `CHANGELOG.md` cause avoidable merge conflicts. Vine eliminates this bottleneck with an atomic Redis/Lua epic changelog queue (`<prefix>epic:<project>:<epic>:changelog`):
+- **Queueing from Epic Child Strands**: Running `vine changelog "<entry>" [--section <Added|Changed|Fixed|...>]` inside a strand whose `parent_branch` starts with `epic/` (or with `--epic <epic_branch>`) atomically upserts `{task_id, section, entry, author, updated_at}` in Redis keyed by `task_id` without modifying `CHANGELOG.md` on disk (pass `--local` to force an on-disk edit). Re-running `vine changelog` in the same strand updates its entry idempotently.
+- **Key 2 Enforcement**: For `epic/*` child strands, the Key 2 changelog gate passes if either `CHANGELOG.md` is updated in the strand diff or the epic's Redis queue contains an entry for the strand's `task_id` (reporting `changelog_queued: true`). Non-epic strands targeting `main` retain direct `CHANGELOG.md` diff enforcement.
+- **Listing & Assembly**: `vine changelog --list [--epic <epic_branch>] [--json]` lists queued entries sorted deterministically by `task_id`. `vine changelog --assemble [--epic <epic_branch>] [--json]` groups queued entries by section under `## [Unreleased]` in `CHANGELOG.md` (creating `## [Unreleased]` if missing and skipping exact duplicates) and clears the Redis queue on successful write.
+- **Epic-to-Main Weave Gate (`ExitGateEpicIntegration = 13`)**: Weaving `epic/*` into `main` fails fast with exit code `13`, `pending_changelog_entries`, and remediation guidance if un-assembled entries remain in the epic's Redis changelog queue.
+
 ---
 
 ## 4. Cryptographic Gate Token Protocol

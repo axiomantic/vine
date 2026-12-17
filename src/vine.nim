@@ -28,7 +28,7 @@ proc printHelp*() =
   echo "  vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--auditor <name>] [--ticket <hex>] [--evidence <text>] [--reason <text>] [--defect <tag>] [--notes <text>] [--findings <file>] [--since-last-reject] [--dir <path>] [--force] [--listen] [--no-notify] [--json]"
   echo "  vine sync [--dir <path>] [--base <ref>] [--parent <ref>] [--rebase]"
   echo "  vine weave [branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--force] [--force-retest] [--timeout <sec>] [--allow-no-tests] [--allow-no-changelog] [--allow-unaudited] [--test-command <cmd>] [--no-notify]"
-  echo "  vine changelog [entry] [--dir <path>] [--section <sec>] [--ensure-unreleased] [--check]"
+  echo "  vine changelog [entry] [--dir <path>] [--section <sec>] [--epic <branch>] [--local] [--list] [--assemble] [--ensure-unreleased] [--check] [--json]"
   echo "  vine prune [--repo <path>] [--max-age <hours>] [--apply]"
   echo "  vine update [--check] [--apply] [--skip <pkg@ver>] [--disable] [--enable] [--json]"
   echo "  vine guide <install|uninstall|check> [path]"
@@ -197,15 +197,20 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --json                   Output weave result as JSON"
     return true
   of "changelog":
-    echo "Usage: vine changelog [entry] [--dir <path>] [--section <sec>] [--ensure-unreleased] [--check]"
+    echo "Usage: vine changelog [entry] [--dir <path>] [--section <sec>] [--epic <branch>] [--local] [--list] [--assemble] [--ensure-unreleased] [--check] [--json]"
     echo ""
     echo "Options:"
     echo "  --dir, -d <path>      Path to project or strand directory"
     echo "  --repo, -r <path>     Path to project repository"
     echo "  --section, -s <sec>   Target section (e.g. Added, Fixed, Changed)"
     echo "  --base, -b <ref>      Base git reference"
+    echo "  --epic <branch>       Target epic/* branch for Redis changelog queue"
+    echo "  --local               Write directly to CHANGELOG.md even in an epic child strand"
+    echo "  --list                List queued changelog entries in Redis for an epic"
+    echo "  --assemble            Assemble queued epic entries into CHANGELOG.md and clear queue"
     echo "  --ensure-unreleased   Ensure Unreleased header exists"
     echo "  --check               Verify changelog has entries under Unreleased"
+    echo "  --json                Output structured JSON"
     return true
   of "prune":
     echo "Usage: vine prune [--repo <path>] [--max-age <hours>] [--apply]"
@@ -1188,11 +1193,20 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     var ensureUnreleased = false
     var checkOnly = false
     var baseRef = ""
+    var epicBranch = ""
+    var localOnly = false
+    var listQueued = false
+    var assembleQueued = false
+    var jsonOut = false
     var i = 1
     while i < args.len:
       let a = args[i]
       if a == "--ensure-unreleased": ensureUnreleased = true
       elif a == "--check": checkOnly = true
+      elif a == "--local": localOnly = true
+      elif a == "--list": listQueued = true
+      elif a == "--assemble": assembleQueued = true
+      elif a == "--json": jsonOut = true
       elif (a in ["--section", "-s"]) and i + 1 < args.len:
         section = args[i+1]; inc i
       elif a.startsWith("--section="): section = a[10..^1]
@@ -1203,14 +1217,24 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif (a in ["--base", "-b"]) and i + 1 < args.len:
         baseRef = args[i+1]; inc i
       elif a.startsWith("--base="): baseRef = a[7..^1]
+      elif a == "--epic" and i + 1 < args.len:
+        epicBranch = args[i+1]; inc i
+      elif a.startsWith("--epic="): epicBranch = a[7..^1]
       elif not a.startsWith("-") and entry.len == 0:
         entry = a
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine changelog")
-        stderr.writeLine("Valid options: --section (-s), --dir (-d), --repo (-r), --base (-b), --ensure-unreleased, --check")
+        stderr.writeLine("Valid options: --section (-s), --dir (-d), --repo (-r), --base (-b), --epic, --local, --list, --assemble, --ensure-unreleased, --check, --json")
         quit(2)
       inc i
-    let (msg, code) = doChangelogOperation(strandDir, entry, section, ensureUnreleased, checkOnly, baseRef)
+    let (msg, code) = doChangelogOperation(
+      strandDir, entry, section, ensureUnreleased, checkOnly, baseRef,
+      epicParam = epicBranch,
+      localOnly = localOnly,
+      listQueued = listQueued,
+      assembleQueued = assembleQueued,
+      jsonOut = jsonOut
+    )
     if code == 0:
       echo msg
     else:
