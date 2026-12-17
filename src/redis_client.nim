@@ -309,6 +309,7 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
         "base_branch": baseBranch,
         "parent_branch": parentBranch,
         "base_commit": baseCommit,
+        "orig_base_commit": baseCommit,
         "intended_merge_base": intendedMergeBase,
         "author": author,
         "author_pubkey": authorPubkey,

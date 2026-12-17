@@ -970,6 +970,8 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
           echo "  Task ID           : " & res{"task_id"}.getStr("")
           echo "  Inspected Tree SHA: " & res{"inspected_tree_sha"}.getStr("")
           echo "  Base Reference    : " & res{"base_ref"}.getStr("")
+          if res.getOrDefault("orig_base_commit").getStr("").len > 0:
+            echo "  Orig Base Commit  : " & res{"orig_base_commit"}.getStr("")
           if res.getOrDefault("last_rejected_commit").getStr("").len > 0:
             echo "  Last Rejected SHA : " & res{"last_rejected_commit"}.getStr("")
           if res.getOrDefault("last_rejection_reason").getStr("").len > 0:
@@ -995,6 +997,10 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
           if res.hasKey("attached_execution_proof") and res["attached_execution_proof"].getStr("").len > 0:
             echo "--------------------------------------------------------------------------------"
             echo res["attached_execution_proof"].getStr("")
+          let forensicsMd = formatMergeForensicsMarkdown(res)
+          if forensicsMd.len > 0:
+            echo "--------------------------------------------------------------------------------"
+            echo forensicsMd
           echo "--------------------------------------------------------------------------------"
           echo "[KEY 3 SIX-PILLAR & ANTI-HEURISTIC AUDIT RUBRIC]"
           echo res.getOrDefault("audit_rubric").getStr(Key3AuditRubric)

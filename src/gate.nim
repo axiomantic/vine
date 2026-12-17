@@ -1,7 +1,7 @@
 # /Users/eek/Development/vine/src/gate.nim
 # The Two-Key Integration Gate for Braid (Zero Green Mirage).
 
-import std/[os, osproc, strutils, json, times, tables, algorithm]
+import std/[os, osproc, strutils, json, times, tables, sets, algorithm]
 import config, strand, crypto, process, notify, redis_client, journal, cache
 export notify
 
@@ -894,6 +894,230 @@ proc formatTraceRefMarkdown*(traceNode: JsonNode, sha256Hex: string): string =
 
   return lines.join("\n")
 
+proc computeMergeForensics*(
+  strandDir: string,
+  manifest: JsonNode,
+  baseRef: string,
+  projectName: string = ""
+): JsonNode =
+  let origBaseCommit =
+    if manifest != nil and manifest.hasKey("orig_base_commit") and manifest["orig_base_commit"].getStr().len > 0:
+      manifest["orig_base_commit"].getStr()
+    elif manifest != nil and manifest.hasKey("base_commit") and manifest["base_commit"].getStr().len > 0:
+      manifest["base_commit"].getStr()
+    else:
+      ""
+
+  var upstreamCommits = newJArray()
+  var mergeCommits = newJArray()
+  var upstreamFiles = initHashSet[string]()
+  var strandFiles = initHashSet[string]()
+  var sharedOverlapSet = initHashSet[string]()
+
+  if strandDir.len > 0 and dirExists(strandDir):
+    var baseRefSha = ""
+    if baseRef.len > 0:
+      let (bOut, bCode) = execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse --verify --quiet " & quoteShell(baseRef))
+      if bCode == 0:
+        baseRefSha = bOut.strip()
+
+    var origExists = false
+    if origBaseCommit.len > 0:
+      let (_, oCode) = execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse --verify --quiet " & quoteShell(origBaseCommit & "^{commit}"))
+      origExists = (oCode == 0)
+
+    if origExists and baseRefSha.len > 0 and origBaseCommit != baseRefSha:
+      let (uLogOut, uLogCode) = execCmdEx(
+        "git -C " & quoteShell(strandDir) & " log --format=%H%x09%s " & quoteShell(origBaseCommit & ".." & baseRefSha)
+      )
+      if uLogCode == 0:
+        for line in uLogOut.splitLines():
+          if line.strip().len == 0: continue
+          let parts = line.split('\t', maxsplit = 1)
+          let sha = parts[0].strip()
+          let subj = if parts.len > 1: parts[1].strip() else: ""
+          if sha.len > 0:
+            upstreamCommits.add(%*{"sha": sha, "subject": subj})
+
+      let (uFilesOut, uFilesCode) = execCmdEx(
+        "git -C " & quoteShell(strandDir) & " diff --name-only " & quoteShell(origBaseCommit & ".." & baseRefSha)
+      )
+      if uFilesCode == 0:
+        for f in uFilesOut.splitLines():
+          let nf = normalizeRelPath(f)
+          if nf.len > 0:
+            upstreamFiles.incl(nf)
+
+    let diffBaseRef = if baseRefSha.len > 0: baseRefSha else: baseRef
+    if diffBaseRef.len > 0:
+      let (sDiffOut, sDiffCode) = execCmdEx(
+        "git -C " & quoteShell(strandDir) & " diff --name-only " & quoteShell(diffBaseRef) & "...HEAD"
+      )
+      if sDiffCode == 0:
+        for f in sDiffOut.splitLines():
+          let nf = normalizeRelPath(f)
+          if nf.len > 0:
+            strandFiles.incl(nf)
+
+    if origExists:
+      let (_, ancCode) = execCmdEx(
+        "git -C " & quoteShell(strandDir) & " merge-base --is-ancestor " & quoteShell(origBaseCommit) & " HEAD"
+      )
+      if ancCode == 0:
+        let (fpOut, fpCode) = execCmdEx(
+          "git -C " & quoteShell(strandDir) & " log --no-merges --first-parent --name-only --format= " & quoteShell(origBaseCommit & "..HEAD")
+        )
+        if fpCode == 0:
+          for f in fpOut.splitLines():
+            let nf = normalizeRelPath(f)
+            if nf.len > 0:
+              strandFiles.incl(nf)
+
+        let (mListOut, mListCode) = execCmdEx(
+          "git -C " & quoteShell(strandDir) & " rev-list --merges --first-parent " & quoteShell(origBaseCommit & "..HEAD")
+        )
+        if mListCode == 0:
+          for rawSha in mListOut.splitLines():
+            let mSha = rawSha.strip()
+            if mSha.len == 0: continue
+            let (mSubjOut, mSubjCode) = execCmdEx(
+              "git -C " & quoteShell(strandDir) & " show -s --format=%s " & quoteShell(mSha)
+            )
+            let mSubj = if mSubjCode == 0: mSubjOut.strip() else: ""
+            let (mDiffOut, mDiffCode) = execCmdEx(
+              "git -C " & quoteShell(strandDir) & " show --cc --format= --patch " & quoteShell(mSha)
+            )
+            let mDiffCc = if mDiffCode == 0: mDiffOut.strip(leading = false, trailing = true) else: ""
+            let (mFilesOut, mFilesCode) = execCmdEx(
+              "git -C " & quoteShell(strandDir) & " diff-tree --cc --no-commit-id --name-only -r " & quoteShell(mSha)
+            )
+            if mFilesCode == 0:
+              for f in mFilesOut.splitLines():
+                let nf = normalizeRelPath(f)
+                if nf.len > 0:
+                  strandFiles.incl(nf)
+            mergeCommits.add(%*{
+              "sha": mSha,
+              "subject": mSubj,
+              "diff_cc": mDiffCc
+            })
+
+    for f in strandFiles:
+      if f in upstreamFiles:
+        sharedOverlapSet.incl(f)
+
+    # Union with declared active-sibling shared overlaps on the same parent branch
+    if manifest != nil and strandFiles.len > 0:
+      let effProj = if projectName.len > 0: projectName else: resolveProjectName(strandDir, manifest)
+      let tid = manifest.getOrDefault("id").getStr(manifest.getOrDefault("task_id").getStr(""))
+      let effParent = if baseRef.len > 0: baseRef
+                      else: manifest.getOrDefault("parent_branch").getStr(manifest.getOrDefault("base_branch").getStr("main"))
+      let cfg = loadVineConfig(startDir = strandDir)
+      let repoSharedParsed = parsePatternList(strandDir, cfg.sharedPaths)
+      let repoSharedPaths = if repoSharedParsed.ok: repoSharedParsed.patterns else: cfg.sharedPaths
+      let mySharedParsed = parsePatternList(strandDir, parseJsonStringList(manifest, "shared_paths") & cfg.sharedPaths)
+      let effectiveSharedPaths = if mySharedParsed.ok: mySharedParsed.patterns else: repoSharedPaths
+      if effectiveSharedPaths.len > 0:
+        let canonicalRepoDir = manifest.getOrDefault("canonical_repo").getStr("")
+        let redisSibList = listStrandsRedis("", effProj)
+        if redisSibList != nil and redisSibList.kind == JObject and redisSibList.hasKey("strands") and redisSibList["strands"].kind == JArray:
+          for s in redisSibList["strands"]:
+            let sid = s.getOrDefault("id").getStr(s.getOrDefault("task_id").getStr("")).toLowerAscii
+            if sid.len == 0 or (tid.len > 0 and sid == tid.toLowerAscii): continue
+            let sst = s.getOrDefault("state").getStr(s.getOrDefault("status").getStr("")).toUpperAscii
+            if sst in ["WOVEN", "MERGED", "WEAVED", "CLOSED", "ABANDONED"]: continue
+            let sibCanon = s.getOrDefault("canonical_repo").getStr("")
+            let sameRepo = if sibCanon.len > 0 and canonicalRepoDir.len > 0: canonicalizePath(sibCanon) == canonicalizePath(canonicalRepoDir)
+                           else: s.getOrDefault("project").getStr("").toLowerAscii == effProj.toLowerAscii
+            if not sameRepo: continue
+            let sibParent = s.getOrDefault("parent_branch").getStr(s.getOrDefault("base_branch").getStr("main"))
+            if sibParent != effParent: continue
+            let sibOwned = parseJsonStringList(s, "owned_paths")
+            let sibShared = parseJsonStringList(s, "shared_paths")
+            let sibPath = s.getOrDefault("strand_path").getStr("")
+            let sibBranch = s.getOrDefault("branch").getStr("")
+            let sibDiffRef = if sibParent.len > 0: sibParent else: s.getOrDefault("base_commit").getStr("")
+            let sibTouched = collectStrandTouchedFiles(sibPath, sibDiffRef, sibBranch)
+            for p in strandFiles:
+              if (matchesAnyPattern(sibOwned, p) or (p in sibTouched)) and
+                 matchesAnyPattern(effectiveSharedPaths, p) and
+                 (matchesAnyPattern(sibShared, p) or matchesAnyPattern(repoSharedPaths, p)):
+                sharedOverlapSet.incl(p)
+
+  var sharedOverlapSeq: seq[string] = @[]
+  for f in sharedOverlapSet:
+    sharedOverlapSeq.add(f)
+  sharedOverlapSeq.sort()
+
+  var outObj = newJObject()
+  outObj["orig_base_commit"] = %origBaseCommit
+  outObj["upstream_commits_since_fork"] = upstreamCommits
+  outObj["shared_overlap_files"] = %sharedOverlapSeq
+  outObj["merge_commits"] = mergeCommits
+  return outObj
+
+proc formatMergeForensicsMarkdown*(forensics: JsonNode): string =
+  if forensics == nil or forensics.kind != JObject:
+    return ""
+  let upstream = forensics.getOrDefault("upstream_commits_since_fork")
+  let overlaps = forensics.getOrDefault("shared_overlap_files")
+  let merges = forensics.getOrDefault("merge_commits")
+  let hasUpstream = upstream != nil and upstream.kind == JArray and upstream.len > 0
+  let hasOverlaps = overlaps != nil and overlaps.kind == JArray and overlaps.len > 0
+  let hasMerges = merges != nil and merges.kind == JArray and merges.len > 0
+  if not (hasUpstream or hasOverlaps or hasMerges):
+    return ""
+
+  var lines = @["## Merge & Shared-File Forensics", ""]
+  let origBase = forensics.getOrDefault("orig_base_commit").getStr("")
+  if origBase.len > 0:
+    lines.add("- **Original Fork Base (`orig_base_commit`)**: `" & sanitizeInlineMarkdown(origBase) & "`")
+
+  if hasUpstream:
+    lines.add("")
+    lines.add("### Upstream Commits Since Fork")
+    lines.add("")
+    for item in upstream:
+      if item.kind == JObject:
+        let sha = sanitizeInlineMarkdown(item.getOrDefault("sha").getStr(""))
+        let shortSha = if sha.len > 12: sha[0..<12] else: sha
+        let subj = sanitizeInlineMarkdown(item.getOrDefault("subject").getStr(""))
+        lines.add("- `" & shortSha & "` " & subj)
+      elif item.kind == JString:
+        lines.add("- " & sanitizeInlineMarkdown(item.getStr("")))
+
+  if hasOverlaps:
+    lines.add("")
+    lines.add("### Shared / Overlapping Files")
+    lines.add("")
+    for item in overlaps:
+      let p = sanitizeInlineMarkdown(item.getStr(""))
+      if p.len > 0:
+        lines.add("- `" & p & "`")
+
+  if hasMerges:
+    lines.add("")
+    lines.add("### Merge Commit Conflict Resolutions (`git diff --cc`)")
+    lines.add("")
+    for item in merges:
+      if item.kind != JObject: continue
+      let sha = sanitizeInlineMarkdown(item.getOrDefault("sha").getStr(""))
+      let shortSha = if sha.len > 12: sha[0..<12] else: sha
+      let subj = sanitizeInlineMarkdown(item.getOrDefault("subject").getStr(""))
+      let diffCc = item.getOrDefault("diff_cc").getStr("")
+      lines.add("#### `" & shortSha & "` " & subj)
+      lines.add("")
+      if diffCc.strip().len > 0:
+        let fence = if diffCc.contains("```"): "````" else: "```"
+        lines.add(fence & "diff")
+        lines.add(diffCc.strip(leading = false, trailing = true))
+        lines.add(fence)
+      else:
+        lines.add("_(clean merge — no combined-diff conflict hunks)_")
+      lines.add("")
+
+  return lines.join("\n").strip(leading = false, trailing = true)
+
 proc writeAuditMarkdownReport*(
   project: string,
   taskId: string,
@@ -980,6 +1204,26 @@ proc writeAuditMarkdownReport*(
   if proofSection.len > 0:
     lines.add("")
     lines.add(proofSection)
+
+  var forensicsNode: JsonNode = nil
+  if auditRes != nil and auditRes.kind == JObject and
+     (auditRes.hasKey("upstream_commits_since_fork") or auditRes.hasKey("merge_commits")):
+    forensicsNode = auditRes
+  elif strandDir.len > 0 and dirExists(strandDir):
+    let forensicsBase =
+      if auditRes != nil and auditRes.hasKey("base_ref") and auditRes["base_ref"].getStr().len > 0:
+        auditRes["base_ref"].getStr()
+      elif manifest != nil and manifest.hasKey("parent_branch") and manifest["parent_branch"].getStr().len > 0:
+        manifest["parent_branch"].getStr()
+      elif manifest != nil and manifest.hasKey("base_branch") and manifest["base_branch"].getStr().len > 0:
+        manifest["base_branch"].getStr()
+      else:
+        "main"
+    forensicsNode = computeMergeForensics(strandDir, manifest, forensicsBase, effProject)
+  let forensicsMd = formatMergeForensicsMarkdown(forensicsNode)
+  if forensicsMd.len > 0:
+    lines.add("")
+    lines.add(forensicsMd)
   lines.add("")
 
   let content = lines.join("\n")
@@ -2446,6 +2690,11 @@ proc doStrandAuditInspect*(
   res["inspected_tree_sha"] = %effectiveTreeSha
   res["base_ref"] = %diffBase
   res["parent_branch"] = %parentBranch
+  let forensics = computeMergeForensics(strandDir, manifest, diffBase, projName)
+  res["orig_base_commit"] = forensics["orig_base_commit"]
+  res["upstream_commits_since_fork"] = forensics["upstream_commits_since_fork"]
+  res["shared_overlap_files"] = forensics["shared_overlap_files"]
+  res["merge_commits"] = forensics["merge_commits"]
   res["owned_paths"] = %ownedPaths
   if sharedPaths.len > 0:
     res["shared_paths"] = %sharedPaths

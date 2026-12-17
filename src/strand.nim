@@ -12,6 +12,7 @@ type
     branch*: string
     baseBranch*: string
     baseCommit*: string
+    origBaseCommit*: string
     status*: string
     createdAt*: string
     tool*: string
@@ -451,6 +452,7 @@ proc doStrandNew*(
   res["parent_branch"] = %baseBranch
   res["base_branch"] = %baseBranch
   res["base_commit"] = %baseCommit
+  res["orig_base_commit"] = %baseCommit
   res["intended_merge_base"] = %intendedMergeBase
   res["worker"] = %effectiveWorker
   res["orchestrator"] = %effectiveOrch
@@ -772,11 +774,19 @@ proc doStrandSync*(
         errObj["message"] = %("Failed to update strand base_commit in Redis: " & syncRes["error"].getStr())
         return (errObj, 1)
 
+  let origBaseCommit = if manifest != nil and manifest.hasKey("orig_base_commit") and manifest["orig_base_commit"].getStr().len > 0:
+                         manifest["orig_base_commit"].getStr()
+                       elif manifest != nil and manifest.hasKey("base_commit") and manifest["base_commit"].getStr().len > 0:
+                         manifest["base_commit"].getStr()
+                       else:
+                         canonicalBaseCommit
+
   var res = newJObject()
   res["status"] = %"synced"
   res["branch"] = %branch
   res["base_branch"] = %baseBranch
   res["base_commit"] = %canonicalBaseCommit
+  res["orig_base_commit"] = %origBaseCommit
   res["intended_merge_base"] = %newIntendedMergeBase
   res["strand_path"] = %strandDir
   res["mode"] = if useRebase: %"rebase" else: %"merge"
@@ -905,6 +915,10 @@ proc doStrandStatus*(strandDirOrId: string = ""): tuple[status: JsonNode, exitCo
   let baseBranch = if manifest != nil and manifest.hasKey("base_branch"): manifest["base_branch"].getStr else: "main"
   let parentBranch = if manifest != nil and manifest.hasKey("parent_branch"): manifest["parent_branch"].getStr else: baseBranch
   let baseCommit = if manifest != nil and manifest.hasKey("base_commit"): manifest["base_commit"].getStr else: ""
+  let origBaseCommit = if manifest != nil and manifest.hasKey("orig_base_commit") and manifest["orig_base_commit"].getStr().len > 0:
+                         manifest["orig_base_commit"].getStr()
+                       else:
+                         baseCommit
   let intendedMergeBase = if manifest != nil and manifest.hasKey("intended_merge_base"): manifest["intended_merge_base"].getStr else: baseCommit
   let storedStatus = if manifest != nil and manifest.hasKey("status"): manifest["status"].getStr
                      elif manifest != nil and manifest.hasKey("state"): manifest["state"].getStr
@@ -983,6 +997,7 @@ proc doStrandStatus*(strandDirOrId: string = ""): tuple[status: JsonNode, exitCo
   res["parent_branch"] = %parentBranch
   res["base_branch"] = %baseBranch
   res["base_commit"] = %baseCommit
+  res["orig_base_commit"] = %origBaseCommit
   res["intended_merge_base"] = %intendedMergeBase
   res["lifecycle_state"] = %lifecycleState
   res["status"] = %lifecycleState

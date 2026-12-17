@@ -53,7 +53,16 @@ git merge-tree --write-tree "$BASE_BRANCH" HEAD
 - Before running Key 2 tests (`vine gate` / `vine submit`) and before checking Key 3 `audit_token` ratification (`vine weave`), Vine verifies `commits_behind == 0` against the target base branch.
 - If `commits_behind > 0`, Vine fails fast with **Exit `11` (`ExitGateBaseDiverged`)** and structured JSON (`commits_behind`, `base_branch`, `remediation`), preventing wasted Key 2/Key 3 cycles or misleading audit-token mismatch errors.
 - `vine sync` merges the parent branch by default (`git merge --no-edit <parent>`, or `git rebase` with `--rebase`). On conflict, it returns structured JSON with `status: "conflict"`, `conflicted_files`, and actionable next steps (`git add <files>`, `git commit --no-edit`, `vine submit`).
-- Calling `sync_base` (via `vine sync` or auto-heal when a manual `git merge <base>` brings `commits_behind` to `0`) clears stale `verified_test_command`, `gate_token`, `audit_token`, `merge_tree_sha`, and `inspected_tree_sha` so a synced strand must pass a fresh full Key 2 test run and Key 3 audit.
+- Calling `sync_base` (via `vine sync` or auto-heal when a manual `git merge <base>` brings `commits_behind` to `0`) clears stale `verified_test_command`, `gate_token`, `audit_token`, `merge_tree_sha`, and `inspected_tree_sha` so a synced strand must pass a fresh full Key 2 test run and Key 3 audit, while preserving immutable `orig_base_commit` (the initial fork SHA recorded by `vine new`).
+
+### Key 3 Merge & Shared-File Forensics (`vine audit inspect`)
+- Every strand records immutable `orig_base_commit` on `vine new` (falling back to `base_commit` for older manifests).
+- `vine audit inspect [--json]` and Key 3 audit Markdown reports (`audit-round-<N>.md` / `audit-latest.md`) surface:
+  - `orig_base_commit`: the original fork commit SHA.
+  - `upstream_commits_since_fork`: `{sha, subject}` entries from `git log <orig_base_commit>..<baseRef>`.
+  - `shared_overlap_files`: sorted deduplicated files modified both upstream since fork and on the strand, unioned with declared active-sibling shared overlaps.
+  - `merge_commits`: `{sha, subject, diff_cc}` entries for merge commits on the strand since `orig_base_commit`, capturing `git show --cc --format= --patch <sha>` so Key 3 auditors see exact conflict resolutions.
+- Whenever any of `upstream_commits_since_fork`, `shared_overlap_files`, or `merge_commits` is non-empty, `vine audit inspect` and `audit-round-<N>.md` / `audit-latest.md` render a `## Merge & Shared-File Forensics` section.
 
 ---
 

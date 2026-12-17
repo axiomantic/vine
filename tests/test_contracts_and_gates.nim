@@ -2144,4 +2144,185 @@ task-static = ["src/static_only.nim"]
       let healedManifest = getStrandRedis(tid3)
       check healedManifest["base_commit"].getStr() == newBaseSha
       check healedManifest["intended_merge_base"].getStr() == newBaseSha
+
+  test "Immutable orig_base_commit and merge/shared-file forensics in vine audit inspect and audit markdown reports":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+      let repo = createRepo("merge-forensics-repo")
+      commitFile(repo, "vine.toml", """
+primary_branch = "main"
+
+[ownership]
+shared_paths = ["src/registry.nim"]
+""", "configure shared_paths")
+      commitFile(repo, "src/app.nim", "proc appVal*(): int = 1\n", "init app")
+      commitFile(repo, "src/shared.txt", "line1-base\nline2-base\n", "init shared")
+      commitFile(repo, "src/registry.nim", "const RegVer* = 1\n", "init registry")
+
+      let origMainSha = gitOk(repo, "rev-parse main")
+
+      # 1. Negative control: fresh non-synced strand has orig_base_commit == base_commit and empty forensics
+      let tidClean = nextId("forensics-clean")
+      let newCleanRes = runVineInProcess(["new", tidClean, "--repo", repo, "--worktree"])
+      check newCleanRes.code == 0
+      let newCleanJson = parseJson(newCleanRes.outStr)
+      check newCleanJson["base_commit"].getStr() == origMainSha
+      check newCleanJson["orig_base_commit"].getStr() == origMainSha
+      let dirClean = newCleanJson["strand_path"].getStr()
+
+      let statusCleanRes = runVineInProcess(["status", tidClean, "--json"])
+      check statusCleanRes.code == 0
+      let statusCleanJson = parseJson(statusCleanRes.outStr)
+      check statusCleanJson["base_commit"].getStr() == origMainSha
+      check statusCleanJson["orig_base_commit"].getStr() == origMainSha
+
+      commitFile(dirClean, "src/clean_only.nim", "proc cleanVal*(): int = 2\n", "clean strand edit")
+      let (inspClean, inspCleanCode) = doStrandAuditInspect(strandDirParam = dirClean, taskIdParam = tidClean)
+      check inspCleanCode == 0
+      check inspClean["orig_base_commit"].getStr() == origMainSha
+      check inspClean["upstream_commits_since_fork"] == newJArray()
+      check inspClean["shared_overlap_files"] == newJArray()
+      check inspClean["merge_commits"] == newJArray()
+
+      let cliCleanInsp = runVineInProcess(["audit", "inspect", tidClean, "--dir", dirClean])
+      check cliCleanInsp.code == 0
+      check not cliCleanInsp.outStr.contains("## Merge & Shared-File Forensics")
+
+      # Legacy manifest fallback: missing orig_base_commit falls back to base_commit
+      if isRedisAvailable():
+        let cfg = loadRedisConfig()
+        discard executeRawRedis(["HDEL", cfg.prefix & "strand:" & tidClean.toLowerAscii, "orig_base_commit"])
+        discard executeRawRedis(["HDEL", "vine:strand:" & tidClean.toLowerAscii, "orig_base_commit"])
+      elif gFallbackStrands.hasKey(tidClean.toLowerAscii):
+        gFallbackStrands[tidClean.toLowerAscii].delete("orig_base_commit")
+      let statusFallbackRes = runVineInProcess(["status", tidClean, "--json"])
+      check statusFallbackRes.code == 0
+      check parseJson(statusFallbackRes.outStr)["orig_base_commit"].getStr() == origMainSha
+      let (inspFallback, inspFallbackCode) = doStrandAuditInspect(strandDirParam = dirClean, taskIdParam = tidClean)
+      check inspFallbackCode == 0
+      check inspFallback["orig_base_commit"].getStr() == origMainSha
+
+      # 2. Positive control: upstream edits shared file + upstream-only file while strand edits shared file + strand-only file
+      let tidSync = nextId("forensics-sync")
+      let (mSync, cSync) = doStrandNew(
+        tidSync, repoDirParam = repo, forceWorktree = true,
+        ownPaths = @["src/app.nim", "src/shared.txt", "src/registry.nim"]
+      )
+      check cSync == 0
+      check mSync["orig_base_commit"].getStr() == origMainSha
+      let dirSync = mSync["strand_path"].getStr()
+
+      # Create an active sibling touching declared shared_paths (src/registry.nim)
+      let tidSib = nextId("forensics-sib")
+      let (mSib, cSib) = doStrandNew(
+        tidSib, repoDirParam = repo, forceWorktree = true,
+        ownPaths = @["src/registry.nim"]
+      )
+      check cSib == 0
+      let dirSib = mSib["strand_path"].getStr()
+      commitFile(dirSib, "src/registry.nim", "const RegVer* = 2\n", "sibling registry edit")
+
+      # Strand edits strand-only file, declared shared file, and shared.txt
+      commitFile(dirSync, "src/app.nim", "proc appVal*(): int = 10\n", "strand app edit")
+      commitFile(dirSync, "src/registry.nim", "const RegVer* = 3\n", "strand registry edit")
+      commitFile(dirSync, "src/shared.txt", "line1-strand\nline2-base\n", "strand shared edit")
+
+      # First upstream commit touches only src/upstream_only.nim -> clean vine sync preserves orig_base_commit while advancing base_commit
+      commitFile(repo, "src/upstream_only.nim", "proc upOnly*(): int = 1\n", "upstream: add upstream_only")
+      let upSha1 = gitOk(repo, "rev-parse main")
+      check upSha1 != origMainSha
+
+      let (sync1, sync1Code) = doStrandSync(dirSync, baseRefParam = "main")
+      check sync1Code == 0
+      check sync1["base_commit"].getStr() == upSha1
+      check sync1["orig_base_commit"].getStr() == origMainSha
+
+      let manifestAfterSync1 = getStrandRedis(tidSync)
+      check manifestAfterSync1["base_commit"].getStr() == upSha1
+      check manifestAfterSync1["orig_base_commit"].getStr() == origMainSha
+
+      # Second upstream commit edits src/shared.txt on the same line -> vine sync conflicts -> worker resolves and submits
+      commitFile(repo, "src/shared.txt", "line1-upstream\nline2-base\n", "upstream: edit shared line1")
+      let upSha2 = gitOk(repo, "rev-parse main")
+      check upSha2 != upSha1
+
+      let (sync2, sync2Code) = doStrandSync(dirSync, baseRefParam = "main")
+      check sync2Code != 0
+      check sync2["status"].getStr() == "conflict"
+
+      writeFile(dirSync / "src/shared.txt", "line1-combined\nline2-base\n")
+      discard gitOk(dirSync, "add src/shared.txt")
+      discard gitOk(dirSync, "commit --no-edit")
+
+      let (subRes, subCode) = doStrandSubmit(
+        strandDirParam = dirSync,
+        authorParam = "vine-worker-forensics",
+        allowNoChangelog = true,
+        noNotify = true,
+        testCmdParam = "nim check --hints:off src/app.nim"
+      )
+      check subCode == 0
+      check subRes["status"].getStr() == "ready_for_audit"
+
+      # Auto-heal updated base_commit to upSha2 while preserving orig_base_commit == origMainSha
+      let manifestAfterSub = getStrandRedis(tidSync)
+      check manifestAfterSub["base_commit"].getStr() == upSha2
+      check manifestAfterSub["orig_base_commit"].getStr() == origMainSha
+
+      # Inspect via CLI --json
+      let cliInspJsonRes = runVineInProcess(["audit", "inspect", tidSync, "--dir", dirSync, "--json"])
+      check cliInspJsonRes.code == 0
+      let inspJson = parseJson(cliInspJsonRes.outStr)
+      check inspJson["orig_base_commit"].getStr() == origMainSha
+      check inspJson["upstream_commits_since_fork"].len == 2
+      var upSubjects: seq[string] = @[]
+      for uc in inspJson["upstream_commits_since_fork"]:
+        check uc["sha"].getStr().len > 0
+        upSubjects.add(uc["subject"].getStr())
+      check "upstream: add upstream_only" in upSubjects
+      check "upstream: edit shared line1" in upSubjects
+
+      # shared_overlap_files contains src/shared.txt (upstream+strand) and src/registry.nim (active sibling), NOT src/app.nim or src/upstream_only.nim
+      check inspJson["shared_overlap_files"] == % @["src/registry.nim", "src/shared.txt"]
+
+      # merge_commits contains conflict-resolved merge with diff --cc src/shared.txt
+      check inspJson["merge_commits"].len >= 2
+      var foundConflictDiffCc = false
+      for mc in inspJson["merge_commits"]:
+        check mc["sha"].getStr().len > 0
+        let diffCc = mc["diff_cc"].getStr()
+        if diffCc.contains("diff --cc src/shared.txt") and diffCc.contains("line1-combined"):
+          foundConflictDiffCc = true
+      check foundConflictDiffCc == true
+
+      # Inspect via human CLI output
+      let cliInspHuman = runVineInProcess(["audit", "inspect", tidSync, "--dir", dirSync])
+      check cliInspHuman.code == 0
+      check cliInspHuman.outStr.contains("## Merge & Shared-File Forensics")
+      check cliInspHuman.outStr.contains(origMainSha)
+      check cliInspHuman.outStr.contains("upstream: edit shared line1")
+      check cliInspHuman.outStr.contains("src/shared.txt")
+      check cliInspHuman.outStr.contains("diff --cc src/shared.txt")
+
+      # Approve audit and verify audit-round-1.md and audit-latest.md both include the forensics section
+      let (appRes, appCode) = doStrandAudit(
+        "approve",
+        strandDirParam = dirSync,
+        auditorParam = "vine-auditor-forensics",
+        evidenceParam = "Verified merge conflict resolution in src/shared.txt and src/app.nim:appVal.",
+        noNotify = true
+      )
+      check appCode == 0
+      let round1Path = appRes["audit_report_path"].getStr()
+      let latestPath = appRes["audit_latest_path"].getStr()
+      check fileExists(round1Path)
+      check fileExists(latestPath)
+      for reportPath in [round1Path, latestPath]:
+        let md = readFile(reportPath)
+        check md.contains("## Merge & Shared-File Forensics")
+        check md.contains(origMainSha)
+        check md.contains("upstream: edit shared line1")
+        check md.contains("`src/shared.txt`")
+        check md.contains("diff --cc src/shared.txt")
+        check md.contains("line1-combined")
 teardownSuite()

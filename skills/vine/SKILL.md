@@ -126,12 +126,12 @@ Rhizo, Garden, and Vine coordinate all multi-agent work through the **Work Item 
 | Command | Purpose |
 | :--- | :--- |
 | `vine new <task_id> [--parent <ref>] [--own <paths>] [--shared <paths>] [--seal <paths>]` | Provision an isolated Rift strand outside canonical trunk (`--worktree` fallback). |
-| `vine status [<task_id>] [--json]` / `vine list` | Inspect commits ahead/behind, `owned_paths`, `shared_paths`, `sealed_paths`, and lifecycle state. |
+| `vine status [<task_id>] [--json]` / `vine list` | Inspect commits ahead/behind, `orig_base_commit`, `owned_paths`, `shared_paths`, `sealed_paths`, and lifecycle state. |
 | `vine collisions [--json]` | Forecast undeclared `collisions` and declared `shared_overlaps` across active strands before merge. |
 | `vine changelog [entry]` | Record changes under `## [Unreleased]` (`--ensure-unreleased`, `--section`, `--check`). |
 | `vine gate [--skeleton] [--amend-contract] [--shared <paths>] [--json] [-- <cmd...>]` | Evaluate Keys 1 & 2 (merge-tree, build/tests, changelog, `--own`, `--shared`, `--seal`). |
 | `vine submit [task_id\|path] --author <agent_id> [...]` | Evaluate Keys 1–2, mark `READY_FOR_AUDIT`, and emit Rhizo `STRAND_SUBMITTED` tickets. |
-| `vine audit inspect [task_id\|path] [--json]` | Print live `<parentBranch>...HEAD` diff & Six-Pillar Rubric; stamp `inspected_tree_sha`. |
+| `vine audit inspect [task_id\|path] [--json]` | Print live `<parentBranch>...HEAD` diff, Merge & Shared-File Forensics (`orig_base_commit`, `upstream_commits_since_fork`, `shared_overlap_files`, `merge_commits` with `diff_cc`), & Six-Pillar Rubric; stamp `inspected_tree_sha`. |
 | `vine audit approve <task_id> --auditor <id> --ticket <hex> --evidence <text>` | Ratify Key 3 (`AUDIT_RATIFIED`); `--force` and `--weave` are strictly banned. |
 | `vine audit reject <task_id> --auditor <id> --reason <text>` | Mark `AUDIT_REJECTED` with recorded defects for Delta Re-Pump remediation. |
 | `vine audit status` / `vine audit set-ticket` | Query audit state or register a delivery ticket SHA-256 hash in Redis. |
