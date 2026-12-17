@@ -136,7 +136,7 @@ Rhizo, Garden, and Vine coordinate all multi-agent work through the **Work Item 
 | `vine audit reject <task_id> --auditor <id> --reason <text>` | Mark `AUDIT_REJECTED` with recorded defects for Delta Re-Pump remediation. |
 | `vine audit status` / `vine audit set-ticket` | Query audit state or register a delivery ticket SHA-256 hash in Redis. |
 | `vine weave [<task_id>] [--base <ref>]` | Lead Orchestrator fast-forwards ratified strand into `--base` and prunes workspace. |
-| `vine sync [--parent <ref>] [--rebase]` | Re-sync diverged parent/epic changes and refresh `intended_merge_base`. |
+| `vine sync [--parent <ref>] [--rebase]` | Re-sync diverged parent/epic changes (merge by default, returning `conflicted_files` on conflict), refresh `intended_merge_base`, and clear stale Key 2/Key 3 tokens. |
 | `vine prune [--max-age <hours>]` | Garbage-collect merged, stale, or abandoned strands. |
 | `vine guide <install\|check\|uninstall>` | Manage the Vine Coordination Guide block in `AGENTS.md`. |
 
@@ -157,6 +157,7 @@ Rhizo, Garden, and Vine coordinate all multi-agent work through the **Work Item 
 - **Exit `8` (`ExitGateContractTampered`)**: Child strand edited, renamed, or deleted a sealed file (`--seal` / `[contracts].sealed_paths`) without `--amend-contract`. Pass `--amend-contract` on `vine gate` / `vine submit` for intentional contract updates (mutually exclusive with `--skeleton`; surfaces `[CONTRACT AMENDMENT]` in `vine audit inspect` and refreshes `epic/*` `sealed_hashes` on weave).
 - **Exit `9` (`ExitGateOwnershipViolation`)**: Child strand modified paths outside `--own` / `--shared` / `[ownership]` or had an undeclared overlap with an active sibling strand (mutually or repo-declared `shared_paths` overlaps pass Key 2 and populate `shared_overlap_files`; sealed paths still take precedence unless `--amend-contract` is passed).
 - **Exit `10` (`ExitGateStaleContract`)**: Upstream parent epic seal changed since strand creation; run `vine sync`.
+- **Exit `11` (`ExitGateBaseDiverged`)**: Parent/base branch advanced (`commits_behind > 0`); enforced before Key 2 (`vine gate`/`vine submit`) and before Key 3 `audit_token` checks (`vine weave`). Run `vine sync`, resolve any conflicts, re-run `vine submit` (fresh full Key 2), and obtain a fresh Key 3 audit.
 - **Exit `12` (`ExitGateRedMirage`)**: `--skeleton` failed Phase 1 compile, passed vacuously, missed `UNIMPLEMENTED_CONTRACT` markers, or contained passing/skipped cases.
 - **Exit `13` (`ExitGateEpicIntegration`)**: Epic-to-Main weave failed (unwoven child strands, remaining `contract_primitives`, or full-suite failure).
 

@@ -1741,6 +1741,20 @@ elseif action == "sync_base" then
         "intended_merge_base", intended_merge_base,
         "synced_at", tostring(now)
     )
+    local stale_fields = {
+        "verified_test_command",
+        "gate_token",
+        "audit_token",
+        "merge_tree_sha",
+        "inspected_tree_sha"
+    }
+    redis.call('HDEL', strand_key,
+        "verified_test_command",
+        "gate_token",
+        "audit_token",
+        "merge_tree_sha",
+        "inspected_tree_sha"
+    )
     local mirror_fields = {
         base_commit = base_commit,
         intended_merge_base = intended_merge_base,
@@ -1759,7 +1773,7 @@ elseif action == "sync_base" then
         update_strand_state(strand_id, old_state, new_state, project)
         eff_new_state = new_state
     end
-    mirror_strand_fields(strand_id, old_state, eff_new_state, project, mirror_fields, nil)
+    mirror_strand_fields(strand_id, old_state, eff_new_state, project, mirror_fields, stale_fields)
     publish_monitor("sync_base", strand_id, project, eff_new_state or old_state)
 
     return cjson.encode({

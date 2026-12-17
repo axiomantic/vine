@@ -125,8 +125,10 @@ suite "Vine Native Tripwire Git Passthrough Suite":
         allowNoTests = true,
         allowUnaudited = true
       )
-      check wFailCode != 0
-      check wFailRes["status"].getStr() == "fast_forward_failed"
+      check wFailCode == ExitGateBaseDiverged
+      check wFailRes["status"].getStr() == "base_diverged"
+      check wFailRes["commits_behind"].getInt() == 1
+      check wFailRes["base_branch"].getStr() == "main"
 
       # 5. Run braid sync to incorporate trunk
       let (syncRes, syncCode) = doStrandSync(

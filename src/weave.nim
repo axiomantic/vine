@@ -159,6 +159,17 @@ proc doBraidWeave*(
     let epicTreeSha = mtOut.strip().splitLines()[0]
 
     if not force:
+      let epicCommitsBehind = countCommitsBehind(canonicalRepo, baseBranch, branch, canonicalRepo)
+      if epicCommitsBehind > 0:
+        var errObj = newJObject()
+        errObj["status"] = %"base_diverged"
+        errObj["branch"] = %branch
+        errObj["base_branch"] = %baseBranch
+        errObj["commits_behind"] = %epicCommitsBehind
+        errObj["message"] = %("Base branch '" & baseBranch & "' has diverged (" & $epicCommitsBehind & " commit(s) behind '" & branch & "'). Fast-forward weave is impossible until synced.")
+        errObj["remediation"] = %"Run 'vine sync' in the strand, resolve any conflicts, re-run 'vine submit', and obtain a fresh Key 3 audit."
+        return (errObj, ExitGateBaseDiverged)
+
       # 3. Materialize merged tree in isolated temporary worktree & load evalDir config
       let evalParent = getTempDir() / ("vine_epic_eval_" & $getCurrentProcessId() & "_" & $getTime().toUnix())
       let evalDir = evalParent / projectName
@@ -275,8 +286,19 @@ proc doBraidWeave*(
           return (errObj, ExitGateEpicIntegration)
         discard recordEpicVerificationRedis(projectName, branch, epicTreeSha, fullTestCmd)
   else:
-    # Step 1: Run Gate check if not already verified green
+    # Step 1: Check mechanical mergeability, then enforce commits_behind == 0 BEFORE Key 2 / Key 3 audit_token checks
     let currentTreeSha = getMergeTreeSha(strandDir, effectiveBase)
+    if not force and currentTreeSha.len > 0:
+      let commitsBehind = countCommitsBehind(strandDir, baseBranch, branch, canonicalRepo)
+      if commitsBehind > 0:
+        var errObj = newJObject()
+        errObj["status"] = %"base_diverged"
+        errObj["branch"] = %branch
+        errObj["base_branch"] = %baseBranch
+        errObj["commits_behind"] = %commitsBehind
+        errObj["message"] = %("Base branch '" & baseBranch & "' has diverged (" & $commitsBehind & " commit(s) behind '" & branch & "'). Fast-forward weave is impossible until synced.")
+        errObj["remediation"] = %"Run 'vine sync' in the strand, resolve any conflicts, re-run 'vine submit', and obtain a fresh Key 3 audit."
+        return (errObj, ExitGateBaseDiverged)
     let recTreeSha = if manifest != nil: manifest.getOrDefault("merge_tree_sha").getStr("") else: ""
     let recTreeMatches = recTreeSha.len > 0 and recTreeSha == currentTreeSha
     let recVerifiedCmd = if manifest != nil: manifest.getOrDefault("verified_test_command").getStr("") else: ""

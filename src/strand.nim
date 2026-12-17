@@ -727,9 +727,35 @@ proc doStrandSync*(
                   "git -C " & quoteShell(strandDir) & " merge --no-edit " & quoteShell(baseBranch)
   let (sOut, sCode) = execCmdEx(syncCmd)
   if sCode != 0:
+    var conflictedFiles: seq[string] = @[]
+    let (uOut, uCode) = execCmdEx("git -C " & quoteShell(strandDir) & " diff --name-only --diff-filter=U")
+    if uCode == 0:
+      for line in uOut.splitLines():
+        let f = line.strip()
+        if f.len > 0 and f notin conflictedFiles:
+          conflictedFiles.add(f)
     var errObj = newJObject()
     errObj["status"] = %"conflict"
-    errObj["message"] = %("Sync failed due to conflicts with " & baseBranch & ": " & sOut)
+    errObj["mode"] = if useRebase: %"rebase" else: %"merge"
+    errObj["base_branch"] = %baseBranch
+    errObj["conflicted_files"] = %conflictedFiles
+    errObj["message"] = %("Sync failed due to conflicts with " & baseBranch & ": " & sOut.strip())
+    if useRebase:
+      errObj["next_steps"] = % @[
+        "Resolve the conflict markers in the conflicted file(s).",
+        "Stage the resolved files with: git add <files>",
+        "Continue the rebase with: git rebase --continue",
+        "Re-run 'vine submit' to verify Key 2 and obtain a fresh Key 3 audit."
+      ]
+      errObj["remediation"] = %"Resolve conflicts, run 'git add <files>', run 'git rebase --continue', then run 'vine submit'."
+    else:
+      errObj["next_steps"] = % @[
+        "Resolve the conflict markers in the conflicted file(s).",
+        "Stage the resolved files with: git add <files>",
+        "Complete the merge commit with: git commit --no-edit",
+        "Re-run 'vine submit' to verify Key 2 and obtain a fresh Key 3 audit."
+      ]
+      errObj["remediation"] = %"Resolve conflicts, run 'git add <files>', run 'git commit --no-edit', then run 'vine submit'."
     return (errObj, sCode)
 
   let (mbOut, mbCode) = execCmdEx("git -C " & quoteShell(strandDir) & " merge-base " & quoteShell(baseBranch) & " HEAD")

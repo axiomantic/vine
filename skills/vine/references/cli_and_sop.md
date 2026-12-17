@@ -16,7 +16,7 @@
 | `vine weave [--base <ref>] [--allow-unaudited]` | Fast-forwards ratified strand into `--base` (in-place `git fetch . <branch>:<base>` when `base` is an un-checked-out `epic/*`, leaving trunk on `main`) and prunes child workspace. Weaving `epic/*` into `main`/`master` enforces the **Epic-to-Main Integration Gate** (exit `13`). | `vine weave` |
 | `vine changelog [entry]` | Appends entry to changelog under `## [Unreleased]`. Supports `--ensure-unreleased`, `--section <sec>`, and `--check`. | `vine changelog "Add feature"` |
 | `vine list` | Displays active strands, branch mappings, and manifests. | `vine list` |
-| `vine sync [--parent <ref>] [--rebase]` | Re-synchronizes diverged parent/epic changes into active strand and calls `sync_base` in Redis to refresh `base_commit` / `intended_merge_base` (clearing `ExitGateStaleContract`). | `vine sync` |
+| `vine sync [--parent <ref>] [--rebase]` | Re-synchronizes diverged parent/epic changes into active strand (merge by default, surfacing `conflicted_files` and next steps on conflict) and calls `sync_base` in Redis to refresh `base_commit` / `intended_merge_base` and clear stale Key 2/Key 3 fields (clearing `ExitGateStaleContract` and `ExitGateBaseDiverged`). | `vine sync` |
 | `vine prune [--max-age <hours>]` | Garbage collects stale, merged, or abandoned strands. | `vine prune` |
 | `vine guide <install\|check\|uninstall>` | Manages the Vine Coordination Guide in `AGENTS.md`. | `vine guide install` |
 
@@ -155,6 +155,7 @@ See [`docs/configuration.md`](docs/configuration.md) for full details on:
   - `8` (`ExitGateContractTampered`): Child strand edited/renamed/deleted a sealed file without `--amend-contract`.
   - `9` (`ExitGateOwnershipViolation`): Child strand modified/renamed/escaped a path outside its `--own` / `--shared` / `[ownership]` write-set (changelogs exempted), attempted to widen pre-registered ownership on `gate`/`submit`, or had an undeclared overlap with an active sibling strand.
   - `10` (`ExitGateStaleContract`): Upstream parent epic contract seal changed since strand creation; run `vine sync` to refresh `intended_merge_base`.
+  - `11` (`ExitGateBaseDiverged`): Parent/base branch moved ahead (`commits_behind > 0`); checked before Key 2 on `vine gate`/`vine submit` and before `audit_token` verification on `vine weave`. Run `vine sync` (or manual `git merge <base>`, which auto-heals Redis `base_commit` on the next gate), resolve any conflicts, re-run `vine submit` for a fresh full Key 2 run, and obtain a fresh Key 3 audit.
   - `12` (`ExitGateRedMirage`): Two-Phase `--skeleton` failed Phase 1 compile, compiled/passed vacuously (`exit 0`), omitted `contract_primitives` markers, matched zero `--seal` targets, had fewer marker hits than failed cases, or contained passing (`[OK]`/`PASSED`/TAP `ok `) or skipped (`SKIPPED`) cases.
   - `13` (`ExitGateEpicIntegration`): Epic-to-Main integration gate failed (unwoven child strands, remaining `UNIMPLEMENTED_CONTRACT`, or full test suite failure).
 - **Redis Strand & Epic Manifest**: Tracks strand lifecycle (`PROVISIONED`, `IN_PROGRESS`, `GATE_EVALUATING`, `CONFLICTED`, `GATE_FAILED`, `GATE_PASSED`, `WOVEN`), `owned_paths`, `sealed_paths`, `build_command`, `custom_test_used`, `intended_merge_base`, and epic seals at `<prefix>epic:<project>:<epic>`.

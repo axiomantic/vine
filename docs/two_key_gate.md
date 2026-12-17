@@ -47,7 +47,13 @@ git merge-tree --write-tree "$BASE_BRANCH" HEAD
 ```
 
 - **Exit 0**: The branch can be mechanically merged without conflict markers. The computed merge tree OID is captured.
-- **Exit 1**: Conflicts detected. Vine marks the strand state as `CONFLICTED` in `.vine.json` and outputs conflicting file paths. The worker must resolve conflicts *inside the strand* before proceeding.
+- **Exit 1**: Conflicts detected (either in `git merge-tree --write-tree`, unmerged index entries in `git ls-files -u`, or leftover conflict markers reported by `git diff --check`). Vine marks the strand state as `CONFLICTED` and outputs the offending file paths. The worker must resolve conflicts *inside the strand* before proceeding.
+
+### Base Divergence Gate (`ExitGateBaseDiverged = 11`) & Merge-Default `vine sync`
+- Before running Key 2 tests (`vine gate` / `vine submit`) and before checking Key 3 `audit_token` ratification (`vine weave`), Vine verifies `commits_behind == 0` against the target base branch.
+- If `commits_behind > 0`, Vine fails fast with **Exit `11` (`ExitGateBaseDiverged`)** and structured JSON (`commits_behind`, `base_branch`, `remediation`), preventing wasted Key 2/Key 3 cycles or misleading audit-token mismatch errors.
+- `vine sync` merges the parent branch by default (`git merge --no-edit <parent>`, or `git rebase` with `--rebase`). On conflict, it returns structured JSON with `status: "conflict"`, `conflicted_files`, and actionable next steps (`git add <files>`, `git commit --no-edit`, `vine submit`).
+- Calling `sync_base` (via `vine sync` or auto-heal when a manual `git merge <base>` brings `commits_behind` to `0`) clears stale `verified_test_command`, `gate_token`, `audit_token`, `merge_tree_sha`, and `inspected_tree_sha` so a synced strand must pass a fresh full Key 2 test run and Key 3 audit.
 
 ---
 

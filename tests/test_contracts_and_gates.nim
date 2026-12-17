@@ -1960,4 +1960,188 @@ task-static = ["src/static_only.nim"]
       let gateSealedAmendJson = parseJson(gateSealedAmendRes.outStr)
       check gateSealedAmendJson["status"].getStr() == "green"
       check gateSealedAmendJson["contract_amended"].getBool() == true
+
+  test "ExitGateBaseDiverged (11) before audit_token, merge-default sync UX, conflict markers, and manual-merge base_commit auto-heal":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+      let repo = createRepo("base-diverged-repo")
+      commitFile(repo, "src/app.nim", "proc appVal*(): int = 1\n", "init app")
+      commitFile(repo, "src/shared.txt", "line1\nline2\n", "init shared")
+
+      # 1. Create strand, pass gate + submit + ratify, then advance main -> ExitGateBaseDiverged (11) BEFORE audit_token check
+      let tid1 = nextId("diverged-weave")
+      let (m1, c1) = doStrandNew(tid1, repoDirParam = repo, forceWorktree = true)
+      check c1 == 0
+      let dir1 = m1["strand_path"].getStr()
+
+      commitFile(dir1, "src/app.nim", "proc appVal*(): int = 2\n", "feat: update app")
+      let (sub1, subCode1) = doStrandSubmit(
+        strandDirParam = dir1,
+        authorParam = "vine-worker-div1",
+        allowNoChangelog = true,
+        testCmdParam = "nim check --hints:off src/app.nim"
+      )
+      check subCode1 == 0
+      check sub1["key2_memoized"].getBool() == false
+
+      # Second gate on unchanged tree is memoized before sync
+      let (gMemo, gMemoCode) = doBraidGate(
+        strandDirParam = dir1, baseRefParam = "main",
+        allowNoChangelog = true,
+        testCmdParam = "nim check --hints:off src/app.nim"
+      )
+      check gMemoCode == 0
+      check gMemo["key2_memoized"].getBool() == true
+
+      # Ratify the strand with an independent auditor
+      let (_, inspCode1) = doStrandAuditInspect(strandDirParam = dir1, taskIdParam = tid1)
+      check inspCode1 == 0
+      let (_, appCode1) = doStrandAudit(
+        "approve", strandDirParam = dir1,
+        auditorParam = "vine-auditor-div1",
+        evidenceParam = "Verified src/app.nim:appVal before base advance.",
+        forceParam = false
+      )
+      check appCode1 == 0
+
+      # Advance main with a non-conflicting commit
+      commitFile(repo, "src/other.nim", "proc otherVal*(): int = 42\n", "main: independent commit")
+
+      # doBraidWeave MUST fail with ExitGateBaseDiverged (11) BEFORE audit_token check (not ExitGateAuditViolation = 6)
+      let (wDiv, wDivCode) = doBraidWeave(tid1, baseRefParam = "main", strandDirParam = dir1)
+      check wDivCode == ExitGateBaseDiverged
+      check wDiv["status"].getStr() == "base_diverged"
+      check wDiv["commits_behind"].getInt() == 1
+      check wDiv["base_branch"].getStr() == "main"
+      check wDiv["remediation"].getStr().contains("vine sync")
+      check wDiv["remediation"].getStr().contains("vine submit")
+
+      # CLI weave also exits 11 and prints [BASE DIVERGED]
+      let cliWeaveDiv = runVineInProcess(["weave", tid1, "--dir", dir1, "--base", "main"])
+      check cliWeaveDiv.code == ExitGateBaseDiverged
+      check cliWeaveDiv.errStr.contains("[BASE DIVERGED]")
+      check cliWeaveDiv.errStr.contains("vine sync")
+
+      # doBraidGate and doStrandSubmit also fail fast with ExitGateBaseDiverged (11) before running Key 2
+      let (gDiv, gDivCode) = doBraidGate(
+        strandDirParam = dir1, baseRefParam = "main",
+        allowNoChangelog = true,
+        testCmdParam = "nim check --hints:off src/app.nim"
+      )
+      check gDivCode == ExitGateBaseDiverged
+      check gDiv["status"].getStr() == "base_diverged"
+      check gDiv["commits_behind"].getInt() == 1
+
+      let cliGateDiv = runVineInProcess(["gate", tid1, "--dir", dir1, "--base", "main", "--allow-no-changelog", "--test-command", "nim check --hints:off src/app.nim"])
+      check cliGateDiv.code == ExitGateBaseDiverged
+      check cliGateDiv.errStr.contains("[BASE DIVERGED]")
+
+      # 2. Merge-default vine sync clears stale gate/audit fields and forces full Key 2 (key2_memoized: false)
+      let (syncRes, syncCode) = doStrandSync(dir1, baseRefParam = "main")
+      check syncCode == 0
+      check syncRes["status"].getStr() == "synced"
+      check syncRes["mode"].getStr() == "merge"
+
+      let postSyncManifest = getStrandRedis(tid1)
+      check postSyncManifest.getOrDefault("verified_test_command").getStr("") == ""
+      check postSyncManifest.getOrDefault("gate_token").getStr("") == ""
+      check postSyncManifest.getOrDefault("audit_token").getStr("") == ""
+      check postSyncManifest.getOrDefault("merge_tree_sha").getStr("") == ""
+      check postSyncManifest.getOrDefault("inspected_tree_sha").getStr("") == ""
+
+      let (gAfterSync, gAfterSyncCode) = doBraidGate(
+        strandDirParam = dir1, baseRefParam = "main",
+        allowNoChangelog = true,
+        testCmdParam = "nim check --hints:off src/app.nim"
+      )
+      check gAfterSyncCode == 0
+      check gAfterSync["key2_memoized"].getBool() == false
+
+      # 3. vine sync conflict UX returns conflicted_files & actionable next steps; conflict markers rejected by gate
+      let tid2 = nextId("conflict-ux")
+      let (m2, c2) = doStrandNew(tid2, repoDirParam = repo, forceWorktree = true)
+      check c2 == 0
+      let dir2 = m2["strand_path"].getStr()
+
+      commitFile(dir2, "src/shared.txt", "strand-line1\nline2\n", "strand edit shared")
+      commitFile(repo, "src/shared.txt", "main-line1\nline2\n", "main edit shared")
+
+      let (syncConf, syncConfCode) = doStrandSync(dir2, baseRefParam = "main")
+      check syncConfCode != 0
+      check syncConf["status"].getStr() == "conflict"
+      check syncConf["mode"].getStr() == "merge"
+      check syncConf["conflicted_files"] == % @["src/shared.txt"]
+      check syncConf["remediation"].getStr().contains("git add")
+      check syncConf["remediation"].getStr().contains("git commit --no-edit")
+      check syncConf["remediation"].getStr().contains("vine submit")
+
+      # Unmerged index (git ls-files -u) rejected with ExitGateConflict
+      let (gUnmerged, gUnmergedCode) = doBraidGate(
+        strandDirParam = dir2, baseRefParam = "main",
+        allowNoChangelog = true,
+        testCmdParam = "nim check --hints:off src/app.nim"
+      )
+      check gUnmergedCode == ExitGateConflict
+      check gUnmerged["status"].getStr() == "conflict"
+
+      # Staging and committing WITH leftover conflict markers still rejected by git diff --check
+      discard gitOk(dir2, "add src/shared.txt")
+      discard gitOk(dir2, "commit --no-edit")
+      let (gMarkers, gMarkersCode) = doBraidGate(
+        strandDirParam = dir2, baseRefParam = "main",
+        allowNoChangelog = true,
+        testCmdParam = "nim check --hints:off src/app.nim"
+      )
+      check gMarkersCode == ExitGateConflict
+      check gMarkers["status"].getStr() == "conflict"
+      check gMarkers["conflicted_files"] == % @["src/shared.txt"]
+
+      # Resolving conflict markers cleanly (plus adding a test fixture with literal marker string in non-conflict position) passes gate
+      commitFile(dir2, "src/shared.txt", "resolved-line1\nline2\n", "resolve conflict cleanly")
+      commitFile(dir2, "tests/fixture_markers.nim", "const SampleMarker = \"<<<<<<< HEAD\" & \"=======\" & \">>>>>>> main\"\n", "add fixture with inline marker literal")
+      let (gResolved, gResolvedCode) = doBraidGate(
+        strandDirParam = dir2, baseRefParam = "main",
+        allowNoChangelog = true,
+        testCmdParam = "nim check --hints:off src/app.nim"
+      )
+      check gResolvedCode == 0
+      check gResolved["status"].getStr() == "green"
+
+      # 4. Auto-heal Redis base_commit after manual `git merge main` inside the strand
+      let tid3 = nextId("manual-merge-heal")
+      let (m3, c3) = doStrandNew(tid3, repoDirParam = repo, forceWorktree = true)
+      check c3 == 0
+      let dir3 = m3["strand_path"].getStr()
+      let oldBaseSha = gitOk(repo, "rev-parse main")
+
+      commitFile(dir3, "src/app.nim", "proc appVal*(): int = 7\n", "strand manual feature")
+      let (gPreManual, gPreManualCode) = doBraidGate(
+        strandDirParam = dir3, baseRefParam = "main",
+        allowNoChangelog = true,
+        testCmdParam = "nim check --hints:off src/app.nim"
+      )
+      check gPreManualCode == 0
+      check gPreManual["key2_memoized"].getBool() == false
+
+      # Advance main and manually run `git merge --no-edit main` inside strand (bypassing `vine sync`)
+      commitFile(repo, "src/upstream_manual.nim", "proc upVal*(): int = 9\n", "main advances for manual merge")
+      let newBaseSha = gitOk(repo, "rev-parse main")
+      check newBaseSha != oldBaseSha
+      discard gitOk(dir3, "merge --no-edit main")
+
+      # Redis still has oldBaseSha before gate runs
+      check getStrandRedis(tid3)["base_commit"].getStr() == oldBaseSha
+
+      # Running gate auto-heals Redis base_commit/intended_merge_base and runs full Key 2 (key2_memoized: false)
+      let (gHealed, gHealedCode) = doBraidGate(
+        strandDirParam = dir3, baseRefParam = "main",
+        allowNoChangelog = true,
+        testCmdParam = "nim check --hints:off src/app.nim"
+      )
+      check gHealedCode == 0
+      check gHealed["base_commit_healed"].getBool() == true
+      check gHealed["key2_memoized"].getBool() == false
+      let healedManifest = getStrandRedis(tid3)
+      check healedManifest["base_commit"].getStr() == newBaseSha
+      check healedManifest["intended_merge_base"].getStr() == newBaseSha
 teardownSuite()

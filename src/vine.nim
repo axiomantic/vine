@@ -612,6 +612,10 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         stderr.writeLine("[OWNERSHIP VIOLATION] " & res{"ownership_error"}.getStr())
       elif code == ExitGateStaleContract:
         stderr.writeLine("[STALE CONTRACT] " & res{"stale_contract_error"}.getStr())
+      elif code == ExitGateBaseDiverged:
+        stderr.writeLine("[BASE DIVERGED] " & res{"message"}.getStr(res{"base_diverged_error"}.getStr()))
+        if res.hasKey("remediation"):
+          stderr.writeLine("  Remediation: " & res{"remediation"}.getStr())
       elif code == ExitGateRedMirage:
         stderr.writeLine("[RED MIRAGE] " & res{"red_mirage_error"}.getStr(res{"compiler_output"}.getStr()))
       elif code == ExitGateEpicIntegration:
@@ -773,6 +777,10 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
           stderr.writeLine("[OWNERSHIP VIOLATION] " & res{"ownership_error"}.getStr())
         elif res.hasKey("stale_contract_error"):
           stderr.writeLine("[STALE CONTRACT] " & res{"stale_contract_error"}.getStr())
+        elif code == ExitGateBaseDiverged or res.hasKey("base_diverged_error"):
+          stderr.writeLine("[BASE DIVERGED] " & res{"message"}.getStr(res{"base_diverged_error"}.getStr()))
+          if res.hasKey("remediation"):
+            stderr.writeLine("  Remediation: " & res{"remediation"}.getStr())
         elif res.hasKey("compiler_output"):
           stderr.writeLine("[FAILURE] Gate tests failed during submission:\n" & res{"compiler_output"}.getStr())
         elif res.hasKey("changelog_error"):
@@ -1141,7 +1149,13 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     let effectiveTarget = if target.len > 0: target else: (if branch.len > 0: branch else: strandDir)
     let (res, code) = doBraidWeave(effectiveTarget, baseRef, strandDir, force, allowNoTests, allowNoChangelog, allowUnaudited, noNotify, testCmd, timeoutSecParam = timeoutSec, forceRetest = forceRetest)
     if code != 0:
-      if res.hasKey("error"):
+      if jsonOut:
+        stderr.writeLine(pretty(res))
+      elif code == ExitGateBaseDiverged:
+        stderr.writeLine("[BASE DIVERGED] " & res{"message"}.getStr())
+        if res.hasKey("remediation"):
+          stderr.writeLine("  Remediation: " & res{"remediation"}.getStr())
+      elif res.hasKey("error"):
         let errMsg = res["error"].getStr()
         if errMsg.startsWith("Error:") or errMsg.startsWith("["):
           stderr.writeLine(errMsg)

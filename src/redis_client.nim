@@ -784,6 +784,9 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
       s["base_commit"] = %baseCommit
       s["intended_merge_base"] = %intendedMergeBase
       s["synced_at"] = %nowEpoch
+      for f in ["verified_test_command", "gate_token", "audit_token", "merge_tree_sha", "inspected_tree_sha"]:
+        if s.hasKey(f):
+          s.delete(f)
       if newState.len > 0 and s.getOrDefault("state").getStr("") != "WOVEN":
         s["state"] = %newState
         s["status"] = %newState

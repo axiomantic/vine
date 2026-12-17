@@ -17,6 +17,7 @@ const
   ExitGateContractTampered* = 8
   ExitGateOwnershipViolation* = 9
   ExitGateStaleContract* = 10
+  ExitGateBaseDiverged* = 11
   ExitGateRedMirage* = 12
   ExitGateEpicIntegration* = 13
 
@@ -996,6 +997,78 @@ proc attachAuditReport(res: JsonNode, project, taskId, strandDir: string, manife
     res["audit_latest_path"] = %report.latestPath
     res["audit_round"] = %report.roundNum
 
+proc countCommitsBehind*(strandDir, baseRef: string, branch: string = "HEAD", canonicalRepo: string = ""): int =
+  if baseRef.len == 0 or baseRef == "HEAD":
+    return 0
+  let headRef = if branch.len > 0 and branch != "HEAD" and
+                   execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse --verify --quiet " & quoteShell(branch)).exitCode == 0:
+                  branch
+                else:
+                  "HEAD"
+  let (behindOut, behindCode) = execCmdEx("git -C " & quoteShell(strandDir) & " rev-list --count " & quoteShell(headRef & ".." & baseRef))
+  if behindCode == 0:
+    try: result = parseInt(behindOut.strip())
+    except CatchableError: result = 0
+  if result == 0 and canonicalRepo.len > 0 and dirExists(canonicalRepo) and
+     canonicalizePath(canonicalRepo) != canonicalizePath(strandDir):
+    let (canonOut, canonCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " rev-parse --verify --quiet " & quoteShell(baseRef))
+    if canonCode == 0 and canonOut.strip().len > 0:
+      let canonSha = canonOut.strip()
+      let (_, ancCode) = execCmdEx("git -C " & quoteShell(strandDir) & " merge-base --is-ancestor " & quoteShell(canonSha) & " " & quoteShell(headRef))
+      if ancCode != 0:
+        let (localOut, localCode) = execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse --verify --quiet " & quoteShell(baseRef))
+        if localCode == 0 and localOut.strip().len > 0:
+          let (cOut, cCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " rev-list --count " & quoteShell(localOut.strip() & ".." & canonSha))
+          if cCode == 0:
+            try:
+              let n = parseInt(cOut.strip())
+              if n > 0: return n
+            except CatchableError: discard
+        return 1
+
+proc checkConflictMarkers*(strandDir, diffBase, branch: string): tuple[hasConflict: bool, files: seq[string], details: seq[string]] =
+  var files: seq[string] = @[]
+  var details: seq[string] = @[]
+
+  let (unmergedOut, unmergedCode) = execCmdEx("git -C " & quoteShell(strandDir) & " ls-files -u")
+  if unmergedCode == 0 and unmergedOut.strip().len > 0:
+    for line in unmergedOut.splitLines():
+      let trimmed = line.strip()
+      if trimmed.len == 0: continue
+      let tabIdx = line.find('\t')
+      let path = if tabIdx >= 0 and tabIdx + 1 < line.len: line[tabIdx + 1 .. ^1].strip() else: trimmed
+      if path.len > 0 and path notin files:
+        files.add(path)
+        details.add("Unmerged conflict entry: " & path)
+
+  proc scanDiffCheck(cmd: string) =
+    let (outp, _) = execCmdEx(cmd)
+    if outp.len == 0: return
+    for line in outp.splitLines():
+      let trimmed = line.strip()
+      let lower = trimmed.toLowerAscii
+      let markerIdx = lower.find(": leftover conflict marker")
+      if markerIdx >= 0:
+        let prefix = trimmed[0 ..< markerIdx]
+        let colonIdx = prefix.rfind(':')
+        let path = if colonIdx > 0: prefix[0 ..< colonIdx].strip() else: prefix.strip()
+        if path.len > 0 and path notin files:
+          files.add(path)
+        if trimmed notin details:
+          details.add(trimmed)
+
+  let headRef = if branch.len > 0 and branch != "HEAD" and
+                   execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse --verify --quiet " & quoteShell(branch)).exitCode == 0:
+                  branch
+                else:
+                  "HEAD"
+  if diffBase.len > 0 and diffBase != "HEAD":
+    scanDiffCheck("git -C " & quoteShell(strandDir) & " diff --check " & quoteShell(diffBase & "..." & headRef))
+  scanDiffCheck("git -C " & quoteShell(strandDir) & " diff --check")
+  scanDiffCheck("git -C " & quoteShell(strandDir) & " diff --cached --check")
+
+  return (files.len > 0 or details.len > 0, files, details)
+
 proc doBraidGate*(
   branchParam: string = "",
   baseRefParam: string = "HEAD",
@@ -1178,6 +1251,32 @@ proc doBraidGate*(
                  elif manifest != nil and manifest.hasKey("base_branch") and manifest["base_branch"].getStr().len > 0: manifest["base_branch"].getStr()
                  elif manifest != nil and manifest.hasKey("base_commit") and manifest["base_commit"].getStr().len > 0: manifest["base_commit"].getStr()
                  else: cfg.primaryBranch
+
+  let canonicalRepoDir = if manifest != nil and manifest.hasKey("canonical_repo") and dirExists(manifest["canonical_repo"].getStr("")):
+                           manifest["canonical_repo"].getStr("")
+                         else:
+                           let (cdOut, cdCode) = execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse --git-common-dir")
+                           if cdCode == 0 and cdOut.strip().len > 0:
+                             let rawC = cdOut.strip()
+                             let absC = if isAbsolute(rawC): rawC.normalizedPath else: (strandDir / rawC).normalizedPath
+                             if absC.splitPath.tail == ".git": absC.parentDir() else: ""
+                           else: ""
+
+  # --- UNMERGED INDEX & LEFTOVER CONFLICT-MARKER CHECK ---
+  let conflictCheck = checkConflictMarkers(strandDir, diffBase, branch)
+  if conflictCheck.hasConflict:
+    res["status"] = %"conflict"
+    res["clean"] = %false
+    res["key1_mechanical"] = %"FAIL"
+    res["conflicted_files"] = %conflictCheck.files
+    var conflictLines = newJArray()
+    for d in conflictCheck.details:
+      conflictLines.add(%d)
+    res["conflicts"] = conflictLines
+    res["message"] = %("Unresolved merge conflict or leftover conflict markers detected in: " & conflictCheck.files.join(", "))
+    if strandTaskId.len > 0:
+      discard updateGateRedis(strandTaskId, "CONFLICTED", extraJson = "{\"verified_test_command\":\"\"}")
+    return finishGate(res, ExitGateConflict)
 
   # --- LIVE DIFF COLLECTION, SYMLINK CONTAINMENT, SEALING & OWNERSHIP ENFORCEMENT ---
   let changes = collectStrandChanges(strandDir, diffBase, branch)
@@ -1489,6 +1588,41 @@ proc doBraidGate*(
     res["shared_overlap_files"] = %sharedOverlapFiles
   if effectiveOwnedPaths.len > 0 or sharedOverlapFiles.len > 0:
     res["ownership_gate"] = %"PASS"
+
+  # --- BASE DIVERGED CHECK (ExitGateBaseDiverged = 11) & AUTO-HEAL REDIS base_commit ---
+  if diffBase.len > 0 and diffBase != "HEAD":
+    let commitsBehind = countCommitsBehind(strandDir, diffBase, branch, canonicalRepoDir)
+    if commitsBehind > 0:
+      res["status"] = %"base_diverged"
+      res["clean"] = %false
+      res["base_branch"] = %diffBase
+      res["commits_behind"] = %commitsBehind
+      res["base_diverged_error"] = %("Base branch '" & diffBase & "' has diverged (" & $commitsBehind & " commit(s) behind '" & branch & "'). Fast-forward weave is impossible until synced.")
+      res["message"] = res["base_diverged_error"]
+      res["remediation"] = %"Run 'vine sync' in the strand, resolve any conflicts, re-run 'vine submit', and obtain a fresh Key 3 audit."
+      if strandTaskId.len > 0:
+        recordGateFailure(strandTaskId, priorState, res["base_diverged_error"].getStr())
+      return finishGate(res, ExitGateBaseDiverged)
+    elif manifest != nil and strandTaskId.len > 0:
+      let (baseHeadOut, baseHeadCode) = execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse --verify --quiet " & quoteShell(diffBase))
+      let baseHead = if baseHeadCode == 0: baseHeadOut.strip() else: ""
+      let recordedBase = manifest.getOrDefault("base_commit").getStr("")
+      let recordedMergeBase = manifest.getOrDefault("intended_merge_base").getStr("")
+      if baseHead.len > 0 and ((recordedBase.len > 0 and recordedBase != baseHead) or (recordedMergeBase.len > 0 and recordedMergeBase != baseHead)):
+        let headRef = if branch.len > 0 and branch != "HEAD" and
+                         execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse --verify --quiet " & quoteShell(branch)).exitCode == 0:
+                        branch
+                      else:
+                        "HEAD"
+        let (_, ancCode) = execCmdEx("git -C " & quoteShell(strandDir) & " merge-base --is-ancestor " & quoteShell(baseHead) & " " & quoteShell(headRef))
+        if ancCode == 0:
+          let (mbOut, mbCode) = execCmdEx("git -C " & quoteShell(strandDir) & " merge-base " & quoteShell(baseHead) & " " & quoteShell(headRef))
+          let healedMergeBase = if mbCode == 0 and mbOut.strip().len > 0: mbOut.strip() else: baseHead
+          discard syncBaseRedis(strandTaskId, baseHead, healedMergeBase)
+          let refreshed = getStrandRedis(strandTaskId)
+          if refreshed != nil and refreshed.kind == JObject:
+            manifest = refreshed
+          res["base_commit_healed"] = %true
 
   # --- TWO-POINT DIFF & CONSUMER CALL-SITE VERIFICATION ---
   if not allowTestOnly:
