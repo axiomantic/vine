@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.37] - 2026-12-27
+
 ### Added
 - **Multi-Host Cluster Foundation (`config.nims`, `src/redis_client.nim`, `scripts/strand.lua`, `src/strand.nim`, `src/gate.nim`, `src/weave.nim`, `src/notify.nim`, `src/vine.nim`, `tests/test_contracts_and_gates.nim`)**:
   - Enabled `-d:ssl` in `config.nims` and added TLS (`rediss://`, `valkeys://`, SNI, `CVerifyPeer` default, `VINE_REDIS_TLS_CA` / `RHIZO_REDIS_TLS_CA`, `VINE_REDIS_TLS_INSECURE=1` / `RHIZO_REDIS_TLS_INSECURE=1`) and ACL `AUTH <username> <password>` support in `loadRedisConfig` / `resolveRedisTlsOptions` / `executeRawRedis`, plus `getRedisTimeUnix()` backed by Redis `TIME`.
@@ -21,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **Risk-Driven Pillar 5 Boundary (`src/gate.nim`, `skills/vine/SKILL.md`, `SKILL.md`, `skills/vine/references/cli_and_sop.md`)**: Scoped Pillar 5 (Structural Assertion Rigor) in `Key3AuditRubric` and Vine skill documentation strictly to tests guarding real runtime behavior or wire/schema/security contracts, prohibiting test demands for non-behavioral edits and rejecting prose-policing, proof-of-edit, constant-mirroring, and mock-call echo tests as `CRIT-TEST-BLOAT`.
+- **Version Bump (`package.json`, `src/vine.nim`, `vine.nimble`)**: Bumped version to 0.2.37.
 
 ## [0.2.36] - 2026-12-17
 
