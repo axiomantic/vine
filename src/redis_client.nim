@@ -321,11 +321,12 @@ proc resolveRedisTlsOptions*(): tuple[caFile: string, insecure: bool] =
   let insecure = insecureRaw == "1"
   return (caFile: caFile, insecure: insecure)
 
-proc executeRawRedis*(args: openArray[string]): JsonNode =
+proc executeRawRedis*(args: openArray[string], timeoutMs: int = 0): JsonNode =
   let cfg = loadRedisConfig()
+  let effTimeoutMs = if timeoutMs > 0: timeoutMs else: cfg.timeoutMs
   var sock = newSocket()
   try:
-    sock.connect(cfg.host, cfg.port, cfg.timeoutMs)
+    sock.connect(cfg.host, cfg.port, effTimeoutMs)
     try: sock.setSockOpt(OptNoDelay, true)
     except CatchableError: discard
     if cfg.tls:
@@ -340,16 +341,16 @@ proc executeRawRedis*(args: openArray[string]): JsonNode =
         return nil
     if cfg.username.len > 0:
       sock.send(formatRespCommand(["AUTH", cfg.username, cfg.password]))
-      discard sock.readRespResponse(cfg.timeoutMs)
+      discard sock.readRespResponse(effTimeoutMs)
     elif cfg.password.len > 0:
       sock.send(formatRespCommand(["AUTH", cfg.password]))
-      discard sock.readRespResponse(cfg.timeoutMs)
+      discard sock.readRespResponse(effTimeoutMs)
     if cfg.db > 0:
       sock.send(formatRespCommand(["SELECT", $cfg.db]))
-      discard sock.readRespResponse(cfg.timeoutMs)
+      discard sock.readRespResponse(effTimeoutMs)
 
     sock.send(formatRespCommand(args))
-    let resp = sock.readRespResponse(cfg.timeoutMs)
+    let resp = sock.readRespResponse(effTimeoutMs)
     sock.close()
     return resp
   except CatchableError:
@@ -554,6 +555,19 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
       if not gFallbackStrands.hasKey(strandId):
         var err = newJObject(); err["error"] = %("Strand '" & strandId & "' does not exist"); return err
       var s = gFallbackStrands[strandId]
+      let oldState = s.getOrDefault("state").getStr("")
+      if oldState == "SUBMITTED" and headCommit.len > 0 and
+         s.getOrDefault("head_commit").getStr("") == headCommit and
+         s.getOrDefault("gate_token").getStr("") == gateToken:
+        var idemRes = newJObject()
+        idemRes["status"] = %"OK"
+        idemRes["idempotent"] = %true
+        idemRes["id"] = %strandId
+        idemRes["state"] = %"SUBMITTED"
+        idemRes["gate_token"] = %gateToken
+        idemRes["head_commit"] = %headCommit
+        idemRes["author"] = s["author"]
+        return idemRes
       s["gate_token"] = %gateToken
       s["state"] = %"SUBMITTED"
       s["status"] = %"READY_FOR_AUDIT"
@@ -584,12 +598,29 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
           s["custom_test_used"] = %"false"
       if args.len > 8 and args[8].len > 0:
         s["build_command"] = %args[8]
+      if args.len > 9 and args[9].len > 0:
+        s["remote_name"] = %args[9]
+      if args.len > 10 and args[10].len > 0:
+        s["remote_ref"] = %args[10]
+      if args.len > 11 and args[11].len > 0:
+        s["remote_round_ref"] = %args[11]
+      var nextSubmitRound = 0
+      if args.len > 12 and args[12].len > 0:
+        try: nextSubmitRound = parseInt(args[12])
+        except CatchableError: nextSubmitRound = 0
+      if nextSubmitRound <= 0:
+        let curRoundStr = s.getOrDefault("submit_round").getStr("0")
+        let curRound = try: parseInt(curRoundStr) except CatchableError: 0
+        nextSubmitRound = curRound + 1
+      s["submit_round"] = %($nextSubmitRound)
       gFallbackStrands[strandId] = s
       var res = newJObject()
       res["status"] = %"OK"
       res["id"] = %strandId
       res["state"] = %"SUBMITTED"
       res["gate_token"] = %gateToken
+      res["head_commit"] = %headCommit
+      res["submit_round"] = %nextSubmitRound
       res["author"] = s["author"]
       return res
 
@@ -656,6 +687,7 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
       let force = if args.len > 6: (args[6] == "1" or args[6].toLowerAscii == "true") else: false
       let rejectedCommit = if args.len > 7: args[7] else: ""
       let defectCodesJson = if args.len > 8: args[8] else: ""
+      let rejectedRefArg = if args.len > 9: args[9] else: ""
 
       if not gFallbackStrands.hasKey(strandId):
         var err = newJObject(); err["error"] = %("Strand '" & strandId & "' does not exist"); return err
@@ -677,9 +709,11 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
       s["rejected_at"] = %(nowEpoch)
       s["auditor"] = %auditorName
       s["auditor_pubkey"] = %auditorPubkey
+      let effRejectedRef = if rejectedRefArg.len > 0: rejectedRefArg else: s.getOrDefault("remote_round_ref").getStr("")
       s["rejection_reason"] = %reason
       s["last_rejection_reason"] = %reason
       s["last_rejected_commit"] = %rejectedCommit
+      s["last_rejected_ref"] = %effRejectedRef
       s["audit_ticket_hash"] = %""
       s["notes"] = %notes
       if defectCodesJson.len > 0:
@@ -694,6 +728,7 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
       res["rejection_reason"] = %reason
       res["last_rejection_reason"] = %reason
       res["last_rejected_commit"] = %rejectedCommit
+      res["last_rejected_ref"] = %effRejectedRef
       return res
 
     of "weave":
@@ -1064,6 +1099,22 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
         "cleared": cleared
       }
 
+    of "alloc_audit_round":
+      let strandId = if args.len > 0: args[0].toLowerAscii else: ""
+      if not gFallbackStrands.hasKey(strandId):
+        var err = newJObject(); err["error"] = %("Strand '" & strandId & "' does not exist"); return err
+      var s = gFallbackStrands[strandId]
+      let curStr = s.getOrDefault("audit_round").getStr("0")
+      let curVal = try: parseInt(curStr) except CatchableError: 0
+      let nextVal = curVal + 1
+      s["audit_round"] = %($nextVal)
+      gFallbackStrands[strandId] = s
+      return %*{
+        "status": "OK",
+        "id": strandId,
+        "audit_round": nextVal
+      }
+
     else:
       var err = newJObject()
       err["error"] = %("Unknown action: " & action)
@@ -1117,15 +1168,27 @@ proc submitStrandRedis*(
   headCommit: string = "",
   isSkeleton: bool = false,
   customTestUsed: bool = false,
-  buildCommand: string = ""
+  buildCommand: string = "",
+  remoteName: string = "",
+  remoteRef: string = "",
+  remoteRoundRef: string = "",
+  submitRound: int = 0
 ): JsonNode =
   let effHead = if headCommit.len > 0: headCommit else: mergeTreeSha
+  let roundStr = if submitRound > 0: $submitRound else: ""
   return evalStrandLua("submit", [
     strandId, gateToken, author, authorPubkey, mergeTreeSha, effHead,
     if isSkeleton: "1" else: "0",
     if customTestUsed: "1" else: "0",
-    buildCommand
+    buildCommand,
+    remoteName,
+    remoteRef,
+    remoteRoundRef,
+    roundStr
   ])
+
+proc allocAuditRoundRedis*(strandId: string): JsonNode =
+  return evalStrandLua("alloc_audit_round", [strandId])
 
 proc sealEpicRedis*(
   project: string,
@@ -1209,9 +1272,10 @@ proc rejectStrandRedis*(
   ticketHash: string = "",
   force: bool = false,
   rejectedCommit: string = "",
-  defectCodesJson: string = ""
+  defectCodesJson: string = "",
+  rejectedRef: string = ""
 ): JsonNode =
-  return evalStrandLua("reject", [strandId, auditorPubkey, auditorName, reason, notes, ticketHash, if force: "1" else: "0", rejectedCommit, defectCodesJson])
+  return evalStrandLua("reject", [strandId, auditorPubkey, auditorName, reason, notes, ticketHash, if force: "1" else: "0", rejectedCommit, defectCodesJson, rejectedRef])
 
 proc setAuditTicketRedis*(strandId, ticketHash: string, auditorName: string = ""): JsonNode =
   return evalStrandLua("set_audit_ticket", [strandId, ticketHash, auditorName])

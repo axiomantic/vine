@@ -17,7 +17,7 @@
 --                  "resolve_path", "update_gate", "prune", "delete", "set_audit_ticket",
 --                  "inspect", "seal_epic", "get_epic_seal", "mark_epic_pending",
 --                  "record_epic_verification", "sync_base", "changelog_add",
---                  "changelog_list", "changelog_clear")
+--                  "changelog_list", "changelog_clear", "alloc_audit_round")
 -- ARGV[3..]: action-specific parameters
 
 local prefix = ARGV[1]
@@ -598,6 +598,9 @@ if action == "create" then
         "rejection_reason", "",
         "last_rejection_reason", "",
         "last_rejected_commit", "",
+        "last_rejected_ref", "",
+        "submit_round", "0",
+        "audit_round", "0",
         "notes", "",
         "audit_ticket_hash", ""
     )
@@ -652,6 +655,10 @@ if action == "create" then
 -- ARGV[9]: is_skeleton (optional)
 -- ARGV[10]: custom_test_used (optional)
 -- ARGV[11]: build_command (optional)
+-- ARGV[12]: remote_name (optional)
+-- ARGV[13]: remote_ref (optional)
+-- ARGV[14]: remote_round_ref (optional)
+-- ARGV[15]: submit_round (optional; incremented atomically when empty/0)
 --------------------------------------------------------------------------------
 elseif action == "submit" then
     local strand_id = string.lower(ARGV[3] or "")
@@ -670,14 +677,6 @@ elseif action == "submit" then
     local curr_author = meta[3] or ""
     local curr_author_pubkey = meta[4] or ""
 
-    if old_state == "SUBMITTED" then
-        return redis.error_reply("ERR: Strand '" .. strand_id .. "' is already in SUBMITTED state")
-    elseif old_state == "RATIFIED" then
-        return redis.error_reply("ERR: Strand '" .. strand_id .. "' is already RATIFIED; cannot re-submit")
-    elseif old_state == "WOVEN" then
-        return redis.error_reply("ERR: Strand '" .. strand_id .. "' is already WOVEN")
-    end
-
     local gate_token = ARGV[4] or ""
     if gate_token == "" then
         return redis.error_reply("ERR: Missing gate_token from Key 1 and Key 2 verification")
@@ -687,6 +686,48 @@ elseif action == "submit" then
     local author_pubkey = (ARGV[6] and ARGV[6] ~= "") and ARGV[6] or (author ~= "" and author or curr_author_pubkey)
     local merge_tree_sha = ARGV[7] or ""
     local head_commit = (ARGV[8] and ARGV[8] ~= "") and ARGV[8] or merge_tree_sha
+    local remote_name = ARGV[12] or ""
+    local remote_ref = ARGV[13] or ""
+    local remote_round_ref = ARGV[14] or ""
+    local submit_round_arg = ARGV[15] or ""
+
+    if old_state == "SUBMITTED" then
+        local existing_head = redis.call('HGET', strand_key, "head_commit") or ""
+        local existing_token = redis.call('HGET', strand_key, "gate_token") or ""
+        if head_commit ~= "" and existing_head == head_commit and existing_token == gate_token then
+            local existing_sub_at = tonumber(redis.call('HGET', strand_key, "submitted_at") or now) or now
+            local existing_round = tonumber(redis.call('HGET', strand_key, "submit_round") or 0) or 0
+            local existing_rref = redis.call('HGET', strand_key, "remote_ref") or ""
+            local existing_round_ref = redis.call('HGET', strand_key, "remote_round_ref") or ""
+            return cjson.encode({
+                status = "OK",
+                idempotent = true,
+                id = strand_id,
+                state = "SUBMITTED",
+                lifecycle_state = "SUBMITTED",
+                gate_token = existing_token,
+                head_commit = existing_head,
+                remote_ref = existing_rref,
+                remote_round_ref = existing_round_ref,
+                submit_round = existing_round,
+                submitted_at = existing_sub_at,
+                author = curr_author,
+                author_pubkey = curr_author_pubkey
+            })
+        end
+        return redis.error_reply("ERR: Strand '" .. strand_id .. "' is already in SUBMITTED state")
+    elseif old_state == "RATIFIED" then
+        return redis.error_reply("ERR: Strand '" .. strand_id .. "' is already RATIFIED; cannot re-submit")
+    elseif old_state == "WOVEN" then
+        return redis.error_reply("ERR: Strand '" .. strand_id .. "' is already WOVEN")
+    end
+
+    local next_submit_round = tonumber(submit_round_arg) or 0
+    if next_submit_round > 0 then
+        redis.call('HSET', strand_key, "submit_round", tostring(next_submit_round))
+    else
+        next_submit_round = tonumber(redis.call('HINCRBY', strand_key, "submit_round", 1)) or 1
+    end
 
     redis.call('HSET', strand_key,
         "gate_token", gate_token,
@@ -710,7 +751,8 @@ elseif action == "submit" then
         audit_ticket_hash = "",
         inspected_tree_sha = "",
         author = author,
-        author_pubkey = author_pubkey
+        author_pubkey = author_pubkey,
+        submit_round = tostring(next_submit_round)
     }
 
     local is_skeleton = ARGV[9] or ""
@@ -742,6 +784,18 @@ elseif action == "submit" then
         redis.call('HSET', strand_key, "head_commit", head_commit)
         mirror_fields["head_commit"] = head_commit
     end
+    if remote_name ~= "" then
+        redis.call('HSET', strand_key, "remote_name", remote_name)
+        mirror_fields["remote_name"] = remote_name
+    end
+    if remote_ref ~= "" then
+        redis.call('HSET', strand_key, "remote_ref", remote_ref)
+        mirror_fields["remote_ref"] = remote_ref
+    end
+    if remote_round_ref ~= "" then
+        redis.call('HSET', strand_key, "remote_round_ref", remote_round_ref)
+        mirror_fields["remote_round_ref"] = remote_round_ref
+    end
 
     update_strand_state(strand_id, old_state, "SUBMITTED", project)
     mirror_strand_fields(strand_id, old_state, "SUBMITTED", project, mirror_fields, {"last_gate_error", "trace_ref", "trace_ref_sha256", "defect_codes", "verified_test_command", "contract_amended", "amended_sealed_paths"})
@@ -753,6 +807,11 @@ elseif action == "submit" then
         state = "SUBMITTED",
         lifecycle_state = "SUBMITTED",
         gate_token = gate_token,
+        head_commit = head_commit,
+        remote_name = remote_name,
+        remote_ref = remote_ref,
+        remote_round_ref = remote_round_ref,
+        submit_round = next_submit_round,
         submitted_at = now,
         author = author,
         author_pubkey = author_pubkey
@@ -934,6 +993,7 @@ elseif action == "reject" then
     local force = (ARGV[9] == "1" or string.lower(ARGV[9] or "") == "true")
     local rejected_commit = ARGV[10] or ""
     local defect_codes = ARGV[11] or ""
+    local rejected_ref = non_empty(ARGV[12], redis.call('HGET', strand_key, "remote_round_ref") or "")
 
     sync_alt_ticket_hashes(strand_id, auditor_name)
 
@@ -965,6 +1025,7 @@ elseif action == "reject" then
         "rejection_reason", reason,
         "last_rejection_reason", reason,
         "last_rejected_commit", rejected_commit,
+        "last_rejected_ref", rejected_ref,
         "audit_ticket_hash", "",
         "notes", notes
     )
@@ -978,6 +1039,7 @@ elseif action == "reject" then
         rejection_reason = reason,
         last_rejection_reason = reason,
         last_rejected_commit = rejected_commit,
+        last_rejected_ref = rejected_ref,
         audit_ticket_hash = "",
         notes = notes
     }
@@ -1001,7 +1063,8 @@ elseif action == "reject" then
         auditor = auditor_name,
         rejection_reason = reason,
         last_rejection_reason = reason,
-        last_rejected_commit = rejected_commit
+        last_rejected_commit = rejected_commit,
+        last_rejected_ref = rejected_ref
     })
 
 --------------------------------------------------------------------------------
@@ -1929,6 +1992,29 @@ elseif action == "changelog_clear" then
         project = project,
         epic_branch = epic,
         cleared = cleared
+    })
+
+--------------------------------------------------------------------------------
+-- 20. ACTION: alloc_audit_round
+-- ARGV[3]: strand_id
+--------------------------------------------------------------------------------
+elseif action == "alloc_audit_round" then
+    local strand_id = string.lower(ARGV[3] or "")
+    if strand_id == "" then
+        return redis.error_reply("ERR: Missing strand_id")
+    end
+
+    if not ensure_strand_loaded(strand_id) then
+        return redis.error_reply("ERR: Strand '" .. strand_id .. "' does not exist")
+    end
+    local strand_key = prefix .. "strand:" .. strand_id
+    local round = tonumber(redis.call('HINCRBY', strand_key, "audit_round", 1)) or 1
+    mirror_strand_fields(strand_id, nil, nil, nil, { audit_round = tostring(round) }, nil)
+
+    return cjson.encode({
+        status = "OK",
+        id = strand_id,
+        audit_round = round
     })
 
 else

@@ -158,6 +158,28 @@ proc buildStrandNotificationPayload*(
                      elif details != nil and details.hasKey("merge_tree_sha"): details["merge_tree_sha"].getStr("")
                      else: ""
 
+  let headCommit = if details != nil and details.hasKey("head_commit") and details["head_commit"].getStr("").len > 0: details["head_commit"].getStr("")
+                   elif manifest != nil and manifest.hasKey("head_commit"): manifest["head_commit"].getStr("")
+                   else: ""
+
+  let remoteName = if details != nil and details.hasKey("remote_name") and details["remote_name"].getStr("").len > 0: details["remote_name"].getStr("")
+                   elif manifest != nil and manifest.hasKey("remote_name"): manifest["remote_name"].getStr("")
+                   else: ""
+
+  let remoteRef = if details != nil and details.hasKey("remote_ref") and details["remote_ref"].getStr("").len > 0: details["remote_ref"].getStr("")
+                  elif manifest != nil and manifest.hasKey("remote_ref"): manifest["remote_ref"].getStr("")
+                  else: ""
+
+  let remoteRoundRef = if details != nil and details.hasKey("remote_round_ref") and details["remote_round_ref"].getStr("").len > 0: details["remote_round_ref"].getStr("")
+                       elif manifest != nil and manifest.hasKey("remote_round_ref"): manifest["remote_round_ref"].getStr("")
+                       else: ""
+
+  let submitRound = if details != nil and details.hasKey("submit_round"):
+                      (if details["submit_round"].kind == JInt: $details["submit_round"].getInt() else: details["submit_round"].getStr(""))
+                    elif manifest != nil and manifest.hasKey("submit_round"):
+                      (if manifest["submit_round"].kind == JInt: $manifest["submit_round"].getInt() else: manifest["submit_round"].getStr(""))
+                    else: ""
+
   let auditToken = if manifest != nil and manifest.hasKey("audit_token"): manifest["audit_token"].getStr("")
                    elif details != nil and details.hasKey("audit_token"): details["audit_token"].getStr("")
                    else: ""
@@ -172,6 +194,11 @@ proc buildStrandNotificationPayload*(
   if baseBranch.len > 0: payload["base_branch"] = %baseBranch
   if author.len > 0: payload["author"] = %author
   if createdBy.len > 0: payload["created_by"] = %createdBy
+  if headCommit.len > 0: payload["head_commit"] = %headCommit
+  if remoteName.len > 0: payload["remote_name"] = %remoteName
+  if remoteRef.len > 0: payload["remote_ref"] = %remoteRef
+  if remoteRoundRef.len > 0: payload["remote_round_ref"] = %remoteRoundRef
+  if submitRound.len > 0 and submitRound != "0": payload["submit_round"] = %submitRound
 
   case event
   of "STRAND_SUBMITTED":
@@ -245,6 +272,10 @@ proc buildStrandNotificationPayload*(
                    elif manifest != nil and manifest.hasKey("findings"): manifest["findings"].getStr("")
                    else: ""
     if findings.len > 0: payload["findings"] = %findings
+    let lastRejectedRef = if details != nil and details.hasKey("last_rejected_ref") and details["last_rejected_ref"].getStr("").len > 0: details["last_rejected_ref"].getStr("")
+                          elif manifest != nil and manifest.hasKey("last_rejected_ref"): manifest["last_rejected_ref"].getStr("")
+                          else: ""
+    if lastRejectedRef.len > 0: payload["last_rejected_ref"] = %lastRejectedRef
     var defectsNode: JsonNode = nil
     if details != nil and details.hasKey("defect_codes") and details["defect_codes"].kind == JArray and details["defect_codes"].len > 0:
       defectsNode = details["defect_codes"]

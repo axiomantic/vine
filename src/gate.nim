@@ -2,8 +2,8 @@
 # The Two-Key Integration Gate for Braid (Zero Green Mirage).
 
 import std/[os, osproc, strutils, json, times, tables, sets, algorithm]
-import config, strand, crypto, process, notify, redis_client, journal, cache
-export notify
+import config, strand, crypto, process, notify, redis_client, journal, cache, transport, reports
+export notify, reports
 
 const
   ExitGateSuccess* = 0
@@ -32,7 +32,9 @@ type BraidWeaveProc* = proc(
   noNotify: bool = false,
   testCmdParam: string = "",
   timeoutSecParam: float = 0.0,
-  forceRetest: bool = false
+  forceRetest: bool = false,
+  pushBase: bool = false,
+  remoteParam: string = ""
 ): tuple[output: JsonNode, exitCode: int] {.nimcall.}
 
 var gBraidWeaveProc*: BraidWeaveProc = nil
@@ -784,26 +786,6 @@ proc matchesSealedContentHash*(content, expectedHash: string): bool =
     return true
   return false
 
-proc sanitizeReportPathSegment*(s: string, fallback: string): string =
-  let trimmed = s.strip()
-  if trimmed.len == 0 or trimmed in [".", ".."]:
-    return fallback
-  var cleaned = newStringOfCap(trimmed.len)
-  for c in trimmed:
-    if c in {'A'..'Z', 'a'..'z', '0'..'9', '-', '_', '.'}:
-      cleaned.add(c)
-    else:
-      cleaned.add('_')
-  while ".." in cleaned:
-    cleaned = cleaned.replace("..", "_")
-  if cleaned.strip(chars = {'.', '_'}).len == 0 or cleaned in [".", ".."]:
-    return fallback
-  return cleaned
-
-proc getVineReportDir*(project, taskId: string): string =
-  let base = if dirExists("/tmp"): "/tmp" else: getTempDir()
-  return base / ("vine-" & sanitizeReportPathSegment(project, "vine")) / sanitizeReportPathSegment(taskId, "strand")
-
 proc formatGateField(node: JsonNode, key: string, defaultVal: string = "(none)"): string =
   if node == nil or not node.hasKey(key):
     return defaultVal
@@ -829,27 +811,25 @@ proc resolveField(primary, fallback: JsonNode, key: string, defaultVal: string =
   if f.len > 0: return f
   return defaultVal
 
-proc writeGateMarkdownReport*(
+proc writeGateMarkdownReportWithStatus*(
   project: string,
   taskId: string,
   gateRes: JsonNode,
-  capturedOutput: string = ""
-): string =
+  capturedOutput: string = "",
+  headCommit: string = "",
+  mergeTreeSha: string = "",
+  localOnly: bool = true
+): tuple[ok: bool, reportPath: string, err: string] =
   let effProject = if project.len > 0: project else: "vine"
   let effTaskId = if taskId.len > 0: taskId else: "strand"
-  let reportDir = getVineReportDir(effProject, effTaskId)
-  try:
-    createDir(reportDir)
-  except CatchableError:
-    return ""
 
-  let reportPath = reportDir / "gate-latest.md"
   let key1Status = formatGateField(gateRes, "key1_mechanical", "")
-  let mergeTreeSha = formatGateField(gateRes, "merge_tree_sha", "")
-  let key1Display = if key1Status.len > 0 and mergeTreeSha.len > 0:
-                      key1Status & " (" & mergeTreeSha & ")"
-                    elif mergeTreeSha.len > 0:
-                      mergeTreeSha
+  let effMergeTreeSha = if mergeTreeSha.len > 0: mergeTreeSha else: formatGateField(gateRes, "merge_tree_sha", "")
+  let effHeadCommit = if headCommit.len > 0: headCommit else: formatGateField(gateRes, "head_commit", "")
+  let key1Display = if key1Status.len > 0 and effMergeTreeSha.len > 0:
+                      key1Status & " (" & effMergeTreeSha & ")"
+                    elif effMergeTreeSha.len > 0:
+                      effMergeTreeSha
                     elif key1Status.len > 0:
                       key1Status
                     else:
@@ -911,37 +891,25 @@ proc writeGateMarkdownReport*(
     ""
   ].join("\n")
 
-  try:
-    writeFile(reportPath, content)
-  except CatchableError:
-    return ""
-  return reportPath
+  let wRes = writeStrandReport(
+    project = effProject,
+    taskId = effTaskId,
+    name = "gate-latest.md",
+    content = content,
+    headCommit = effHeadCommit,
+    mergeTreeSha = effMergeTreeSha,
+    auditRound = 0,
+    localOnly = localOnly
+  )
+  return (wRes.ok, wRes.localPath, wRes.err)
 
-proc nextAuditRound*(reportDir: string): int =
-  if not dirExists(reportDir):
-    return 1
-  var maxRound = 0
-  for kind, path in walkDir(reportDir):
-    if kind != pcFile:
-      continue
-    let fn = extractFilename(path)
-    if fn.startsWith("audit-round-") and fn.endsWith(".md"):
-      let numStr = fn["audit-round-".len ..< fn.len - ".md".len]
-      if numStr.len == 0:
-        continue
-      var allDigits = true
-      for c in numStr:
-        if c notin {'0'..'9'}:
-          allDigits = false
-          break
-      if allDigits:
-        try:
-          let r = parseInt(numStr)
-          if r > maxRound:
-            maxRound = r
-        except CatchableError:
-          discard
-  return maxRound + 1
+proc writeGateMarkdownReport*(
+  project: string,
+  taskId: string,
+  gateRes: JsonNode,
+  capturedOutput: string = ""
+): string =
+  writeGateMarkdownReportWithStatus(project, taskId, gateRes, capturedOutput, localOnly = true).reportPath
 
 proc sanitizeInlineMarkdown(s: string): string =
   result = s.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").strip()
@@ -1111,8 +1079,10 @@ proc computeMergeForensics*(
   strandDir: string,
   manifest: JsonNode,
   baseRef: string,
-  projectName: string = ""
+  projectName: string = "",
+  headRef: string = "HEAD"
 ): JsonNode =
+  let effHeadRef = if headRef.strip().len > 0: headRef.strip() else: "HEAD"
   let origBaseCommit =
     if manifest != nil and manifest.hasKey("orig_base_commit") and manifest["orig_base_commit"].getStr().len > 0:
       manifest["orig_base_commit"].getStr()
@@ -1164,7 +1134,7 @@ proc computeMergeForensics*(
     let diffBaseRef = if baseRefSha.len > 0: baseRefSha else: baseRef
     if diffBaseRef.len > 0:
       let (sDiffOut, sDiffCode) = execCmdEx(
-        "git -C " & quoteShell(strandDir) & " diff --name-only " & quoteShell(diffBaseRef) & "...HEAD"
+        "git -C " & quoteShell(strandDir) & " diff --name-only " & quoteShell(diffBaseRef & "..." & effHeadRef)
       )
       if sDiffCode == 0:
         for f in sDiffOut.splitLines():
@@ -1174,11 +1144,11 @@ proc computeMergeForensics*(
 
     if origExists:
       let (_, ancCode) = execCmdEx(
-        "git -C " & quoteShell(strandDir) & " merge-base --is-ancestor " & quoteShell(origBaseCommit) & " HEAD"
+        "git -C " & quoteShell(strandDir) & " merge-base --is-ancestor " & quoteShell(origBaseCommit) & " " & quoteShell(effHeadRef)
       )
       if ancCode == 0:
         let (fpOut, fpCode) = execCmdEx(
-          "git -C " & quoteShell(strandDir) & " log --no-merges --first-parent --name-only --format= " & quoteShell(origBaseCommit & "..HEAD")
+          "git -C " & quoteShell(strandDir) & " log --no-merges --first-parent --name-only --format= " & quoteShell(origBaseCommit & ".." & effHeadRef)
         )
         if fpCode == 0:
           for f in fpOut.splitLines():
@@ -1187,7 +1157,7 @@ proc computeMergeForensics*(
               strandFiles.incl(nf)
 
         let (mListOut, mListCode) = execCmdEx(
-          "git -C " & quoteShell(strandDir) & " rev-list --merges --first-parent " & quoteShell(origBaseCommit & "..HEAD")
+          "git -C " & quoteShell(strandDir) & " rev-list --merges --first-parent " & quoteShell(origBaseCommit & ".." & effHeadRef)
         )
         if mListCode == 0:
           for rawSha in mListOut.splitLines():
@@ -1338,19 +1308,26 @@ proc writeAuditMarkdownReport*(
   taskId: string,
   strandDir: string,
   auditRes: JsonNode,
-  manifest: JsonNode = nil
-): tuple[roundPath, latestPath: string, roundNum: int] =
+  manifest: JsonNode = nil,
+  headCommit: string = "",
+  headRef: string = "HEAD",
+  localOnly: bool = false
+): tuple[roundPath, latestPath: string, roundNum: int, ok: bool, err: string] =
   let effProject = if project.len > 0: project else: "vine"
   let effTaskId = if taskId.len > 0: taskId else: strandDir.splitPath.tail
-  let reportDir = getVineReportDir(effProject, effTaskId)
-  try:
-    createDir(reportDir)
-  except CatchableError:
-    return ("", "", 0)
 
-  let roundNum = nextAuditRound(reportDir)
-  let roundPath = reportDir / ("audit-round-" & $roundNum & ".md")
-  let latestPath = reportDir / "audit-latest.md"
+  var roundNum = 0
+  if effTaskId.len > 0:
+    let rResp = allocAuditRoundRedis(effTaskId)
+    if rResp != nil and rResp.kind == JObject and rResp.hasKey("audit_round"):
+      roundNum = rResp["audit_round"].getInt(0)
+  if roundNum <= 0:
+    let prevRaw = if manifest != nil: manifest.getOrDefault("audit_round") else: nil
+    let prevRound = if prevRaw != nil and prevRaw.kind == JInt: prevRaw.getInt(0)
+                    elif prevRaw != nil and prevRaw.kind == JString:
+                      try: parseInt(prevRaw.getStr("0").strip()) except CatchableError: 0
+                    else: 0
+    roundNum = prevRound + 1
 
   let status = formatGateField(auditRes, "status", "")
   let isRatified = status == "audit_ratified"
@@ -1361,6 +1338,11 @@ proc writeAuditMarkdownReport*(
   let author = resolveField(auditRes, manifest, "author")
   let auditor = resolveField(auditRes, manifest, "auditor")
   let mergeTreeSha = resolveField(auditRes, manifest, "merge_tree_sha")
+  let effMergeTreeSha = if mergeTreeSha == "(none)": "" else: mergeTreeSha
+  let effHeadCommit = if headCommit.len > 0: headCommit
+                      elif auditRes != nil and auditRes.hasKey("head_commit") and auditRes["head_commit"].getStr("").len > 0: auditRes["head_commit"].getStr("")
+                      elif manifest != nil and manifest.hasKey("head_commit"): manifest["head_commit"].getStr("")
+                      else: ""
   let gateToken = resolveField(auditRes, manifest, "gate_token")
   let auditToken = formatGateField(auditRes, "audit_token", "")
 
@@ -1434,7 +1416,7 @@ proc writeAuditMarkdownReport*(
         manifest["base_branch"].getStr()
       else:
         "main"
-    forensicsNode = computeMergeForensics(strandDir, manifest, forensicsBase, effProject)
+    forensicsNode = computeMergeForensics(strandDir, manifest, forensicsBase, effProject, headRef = headRef)
   let forensicsMd = formatMergeForensicsMarkdown(forensicsNode)
   if forensicsMd.len > 0:
     lines.add("")
@@ -1442,19 +1424,45 @@ proc writeAuditMarkdownReport*(
   lines.add("")
 
   let content = lines.join("\n")
-  try:
-    writeFile(roundPath, content)
-    writeFile(latestPath, content)
-  except CatchableError:
-    return ("", "", 0)
-  return (roundPath, latestPath, roundNum)
+  let roundName = "audit-round-" & $roundNum & ".md"
+  let rRes = writeStrandReport(
+    project = effProject,
+    taskId = effTaskId,
+    name = roundName,
+    content = content,
+    headCommit = effHeadCommit,
+    mergeTreeSha = effMergeTreeSha,
+    auditRound = roundNum,
+    localOnly = localOnly
+  )
+  let lRes = writeStrandReport(
+    project = effProject,
+    taskId = effTaskId,
+    name = "audit-latest.md",
+    content = content,
+    headCommit = effHeadCommit,
+    mergeTreeSha = effMergeTreeSha,
+    auditRound = roundNum,
+    localOnly = localOnly
+  )
+  let ok = rRes.ok and lRes.ok
+  let err = if not rRes.ok: rRes.err elif not lRes.ok: lRes.err else: ""
+  return (rRes.localPath, lRes.localPath, roundNum, ok, err)
 
-proc attachAuditReport(res: JsonNode, project, taskId, strandDir: string, manifest: JsonNode) =
-  let report = writeAuditMarkdownReport(project, taskId, strandDir, res, manifest)
+proc attachAuditReport(
+  res: JsonNode,
+  project, taskId, strandDir: string,
+  manifest: JsonNode,
+  headCommit: string = "",
+  headRef: string = "HEAD",
+  localOnly: bool = false
+): tuple[ok: bool, err: string] =
+  let report = writeAuditMarkdownReport(project, taskId, strandDir, res, manifest, headCommit = headCommit, headRef = headRef, localOnly = localOnly)
   if report.roundPath.len > 0:
     res["audit_report_path"] = %report.roundPath
     res["audit_latest_path"] = %report.latestPath
     res["audit_round"] = %report.roundNum
+  return (report.ok, report.err)
 
 proc countCommitsBehind*(strandDir, baseRef: string, branch: string = "HEAD", canonicalRepo: string = ""): int =
   if baseRef.len == 0 or baseRef == "HEAD":
@@ -1550,7 +1558,9 @@ proc doBraidGate*(
   traceRefParam: string = "",
   forceRetest: bool = false,
   amendContract: bool = false,
-  sharedPathsParam: seq[string] = @[]
+  sharedPathsParam: seq[string] = @[],
+  localOnly: bool = false,
+  remoteParam: string = ""
 ): tuple[output: JsonNode, exitCode: int] =
   if isSkeleton and amendContract:
     var errObj = newJObject()
@@ -1635,10 +1645,15 @@ proc doBraidGate*(
   res["strand_path"] = %strandDir
 
   var testOutput = ""
+  var gateReportWritten = false
+  var gateReportPathCached = ""
   let gateStartMs = getTime().toUnixFloat() * 1000.0
   let reportTaskId = if strandTaskId.len > 0: strandTaskId else: strandDir.splitPath.tail
   proc finishGate(outRes: JsonNode, code: int): tuple[output: JsonNode, exitCode: int] =
-    let reportPath = writeGateMarkdownReport(projectName, reportTaskId, outRes, testOutput)
+    let reportPath = if gateReportWritten:
+                       gateReportPathCached
+                     else:
+                       writeGateMarkdownReport(projectName, reportTaskId, outRes, testOutput)
     if reportPath.len > 0:
       outRes["gate_report_path"] = %reportPath
     if code != 0 or submit:
@@ -2613,8 +2628,88 @@ proc doBraidGate*(
         errObj["status"] = %"error"
         errObj["error"] = %vErr
         return finishGate(errObj, 1)
-      let subResp = submitStrandRedis(strandTaskId, gateToken, effAuthor, effAuthor, treeSha, isSkeleton = isSkeleton, customTestUsed = customTestUsed, buildCommand = effectiveBuildCmd)
+      let headCommit = resolveHeadCommit(strandDir)
+      let resolvedRemote = resolveRemoteName(cfg, remoteParam)
+      var pushedRemoteName = ""
+      var pushedRemoteRef = ""
+      var pushedRoundRef = ""
+      var submitRound = 0
+      let prevRoundNode = if manifest != nil: manifest.getOrDefault("submit_round") else: nil
+      let prevRound = if prevRoundNode != nil and prevRoundNode.kind == JInt: prevRoundNode.getInt(0)
+                      elif prevRoundNode != nil and prevRoundNode.kind == JString:
+                        try: parseInt(prevRoundNode.getStr("0").strip()) except CatchableError: 0
+                      else: 0
+      let prevRemoteRef = if manifest != nil: manifest.getOrDefault("remote_ref").getStr("") else: ""
+      let prevHead = if manifest != nil: manifest.getOrDefault("head_commit").getStr("") else: ""
+      let prevToken = if manifest != nil: manifest.getOrDefault("gate_token").getStr("") else: ""
+      let isIdempotentSameCommit = (prevStatus in ["SUBMITTED", "READY_FOR_AUDIT"] or priorState == "SUBMITTED") and
+                                   prevHead.len > 0 and prevHead == headCommit and prevToken == gateToken
+      submitRound = if isIdempotentSameCommit and prevRound > 0: prevRound else: prevRound + 1
+
+      if (not localOnly) and hasGitRemote(strandDir, resolvedRemote):
+        let expectedOldSha = if prevRemoteRef.len > 0: prevHead else: ""
+        let pushRes = pushStrandRef(strandDir, resolvedRemote, strandTaskId, submitRound, expectedOldSha)
+        if not pushRes.ok:
+          recordGateFailure(strandTaskId, priorState, pushRes.err)
+          var errObj = newJObject()
+          errObj["status"] = %"remote_push_failed"
+          errObj["task_id"] = %strandTaskId
+          errObj["remote_name"] = %resolvedRemote
+          errObj["error"] = %pushRes.err
+          errObj["message"] = %pushRes.err
+          return finishGate(errObj, 1)
+        pushedRemoteName = resolvedRemote
+        pushedRemoteRef = pushRes.latestRef
+        pushedRoundRef = pushRes.roundRef
+
+      if headCommit.len > 0:
+        res["head_commit"] = %headCommit
+      if pushedRemoteName.len > 0:
+        res["remote_name"] = %pushedRemoteName
+        res["remote_ref"] = %pushedRemoteRef
+        res["remote_round_ref"] = %pushedRoundRef
+        res["submit_round"] = %submitRound
+
+      let repRes = writeGateMarkdownReportWithStatus(
+        projectName,
+        reportTaskId,
+        res,
+        testOutput,
+        headCommit = headCommit,
+        mergeTreeSha = treeSha,
+        localOnly = localOnly
+      )
+      if not repRes.ok:
+        recordGateFailure(strandTaskId, priorState, repRes.err)
+        var errObj = newJObject()
+        errObj["status"] = %"remote_report_write_failed"
+        errObj["task_id"] = %strandTaskId
+        errObj["error"] = %repRes.err
+        errObj["message"] = %repRes.err
+        return (errObj, 1)
+      gateReportWritten = true
+      gateReportPathCached = repRes.reportPath
+      if repRes.reportPath.len > 0:
+        extraObj["gate_report_path"] = %repRes.reportPath
+        res["gate_report_path"] = %repRes.reportPath
+
+      let subResp = submitStrandRedis(
+        strandTaskId,
+        gateToken,
+        effAuthor,
+        effAuthor,
+        treeSha,
+        headCommit = headCommit,
+        isSkeleton = isSkeleton,
+        customTestUsed = customTestUsed,
+        buildCommand = effectiveBuildCmd,
+        remoteName = pushedRemoteName,
+        remoteRef = pushedRemoteRef,
+        remoteRoundRef = pushedRoundRef,
+        submitRound = submitRound
+      )
       if subResp != nil and subResp.kind == JObject and subResp.hasKey("error"):
+        recordGateFailure(strandTaskId, priorState, subResp["error"].getStr())
         var errObj = newJObject()
         errObj["status"] = %"error"
         errObj["error"] = subResp["error"]
@@ -2693,7 +2788,9 @@ proc doStrandSubmit*(
   traceRefParam: string = "",
   forceRetest: bool = false,
   amendContract: bool = false,
-  sharedPathsParam: seq[string] = @[]
+  sharedPathsParam: seq[string] = @[],
+  localOnly: bool = false,
+  remoteParam: string = ""
 ): tuple[output: JsonNode, exitCode: int] =
   if isSkeleton and amendContract:
     var errObj = newJObject()
@@ -2783,7 +2880,9 @@ proc doStrandSubmit*(
     traceRefParam = traceRefParam,
     forceRetest = forceRetest,
     amendContract = amendContract,
-    sharedPathsParam = sharedPathsParam
+    sharedPathsParam = sharedPathsParam,
+    localOnly = localOnly,
+    remoteParam = remoteParam
   )
 
   if gateCode != 0:
@@ -2819,6 +2918,11 @@ proc doStrandSubmit*(
   res["project"] = %effProject
   res["strand_path"] = %strandDir
   res["merge_tree_sha"] = gateRes.getOrDefault("merge_tree_sha")
+  if gateRes.hasKey("head_commit"): res["head_commit"] = gateRes["head_commit"]
+  if gateRes.hasKey("remote_name"): res["remote_name"] = gateRes["remote_name"]
+  if gateRes.hasKey("remote_ref"): res["remote_ref"] = gateRes["remote_ref"]
+  if gateRes.hasKey("remote_round_ref"): res["remote_round_ref"] = gateRes["remote_round_ref"]
+  if gateRes.hasKey("submit_round"): res["submit_round"] = gateRes["submit_round"]
   res["gate_token"] = gateRes.getOrDefault("gate_token")
   if isSkeleton or (manifest != nil and manifest.getOrDefault("is_skeleton").getBool(false)):
     res["is_skeleton"] = %true
@@ -2864,7 +2968,8 @@ proc doStrandAuditInspect*(
   strandDirParam: string = "",
   taskIdParam: string = "",
   baseRefParam: string = "",
-  sinceLastReject: bool = false
+  sinceLastReject: bool = false,
+  remoteParam: string = ""
 ): tuple[output: JsonNode, exitCode: int] =
   var strandDir = if strandDirParam.len > 0: strandDirParam.normalizedPath else: getCurrentDir()
   var manifest = findStrandManifest(if taskIdParam.len > 0: taskIdParam elif strandDirParam.len > 0: strandDirParam else: strandDir)
@@ -2891,32 +2996,87 @@ proc doStrandAuditInspect*(
 
   let tid = manifest.getOrDefault("task_id").getStr(manifest.getOrDefault("id").getStr(taskIdParam))
   let mPath = manifest.getOrDefault("strand_path").getStr("")
+  var isRemoteInspect = false
+  var evalDir = strandDir
+  var targetRef = "HEAD"
+  var fetchedRef = ""
+  var fetchedHeadSha = ""
+  var lastRejectedCommit = manifest.getOrDefault("last_rejected_commit").getStr("")
+  var lastRejectedRef = manifest.getOrDefault("last_rejected_ref").getStr("")
+  var lastRejectionReason = manifest.getOrDefault("last_rejection_reason").getStr(
+    manifest.getOrDefault("rejection_reason").getStr("")
+  )
+
   if isRemoteStrand(manifest, mPath):
-    return (remoteStrandError(manifest), 1)
-  if mPath.len > 0 and dirExists(mPath):
+    isRemoteInspect = true
+    let remoteRef = manifest.getOrDefault("remote_ref").getStr("").strip()
+    let expectedHead = manifest.getOrDefault("head_commit").getStr("").strip()
+    if remoteRef.len == 0 or expectedHead.len == 0:
+      let msg = "remote_ref_missing: Remote strand '" & tid & "' lacks remote_ref or head_commit in Redis. Re-submit from owning host with a configured Git remote."
+      return (%*{"status": "remote_ref_missing", "task_id": tid, "error": msg, "message": msg}, 1)
+    let localRepo = resolveLocalCanonicalRepoForStrand(manifest, strandDirParam)
+    if localRepo.len == 0:
+      let rid = manifest.getOrDefault("repo_id").getStr("")
+      let msg = "repo_not_found: No local canonical repository matching repo_id '" & rid & "' found for remote strand '" & tid & "'."
+      return (%*{"status": "repo_not_found", "task_id": tid, "repo_id": rid, "error": msg, "message": msg}, 1)
+    let remoteCfg = loadVineConfig(startDir = localRepo)
+    let remoteName = resolveRemoteName(remoteCfg, remoteParam)
+    let fetchRes = fetchStrandRef(
+      localRepo,
+      remoteName,
+      tid,
+      expectedHead,
+      lastRejectedSha = lastRejectedCommit,
+      lastRejectedRef = lastRejectedRef,
+      remoteRefOverride = remoteRef
+    )
+    if not fetchRes.ok:
+      return (%*{
+        "status": fetchRes.status,
+        "task_id": tid,
+        "remote_name": remoteName,
+        "remote_ref": remoteRef,
+        "expected_head_commit": expectedHead,
+        "error": fetchRes.err,
+        "message": fetchRes.err
+      }, 1)
+    evalDir = localRepo
+    strandDir = localRepo
+    targetRef = fetchRes.localRef
+    fetchedRef = fetchRes.localRef
+    fetchedHeadSha = fetchRes.fetchedSha
+  elif mPath.len > 0 and dirExists(mPath):
     strandDir = mPath.normalizedPath
+    evalDir = strandDir
 
   let parentBranch = if baseRefParam.len > 0: baseRefParam
                      elif manifest.hasKey("parent_branch") and manifest["parent_branch"].getStr().len > 0: manifest["parent_branch"].getStr()
                      elif manifest.hasKey("base_branch") and manifest["base_branch"].getStr().len > 0: manifest["base_branch"].getStr()
                      else:
-                       let (pbOut, pbCode) = execCmdEx("git -C " & quoteShell(strandDir) & " config vine.parentBranch")
+                       let (pbOut, pbCode) = execCmdEx("git -C " & quoteShell(evalDir) & " config vine.parentBranch")
                        if pbCode == 0 and pbOut.strip().len > 0: pbOut.strip() else: "main"
+  if isRemoteInspect:
+    let (_, pbVerify) = execCmdEx("git -C " & quoteShell(evalDir) & " rev-parse --verify --quiet " & quoteShell(parentBranch))
+    if pbVerify != 0:
+      let remoteName = resolveRemoteName(loadVineConfig(startDir = evalDir), remoteParam)
+      if hasGitRemote(evalDir, remoteName):
+        discard execCmdEx("git -C " & quoteShell(evalDir) & " fetch --no-tags " & quoteShell(remoteName) & " " & quoteShell("refs/heads/" & parentBranch & ":refs/heads/" & parentBranch))
+
   let diffBase = parentBranch
-  let mergeTreeSha = getMergeTreeSha(strandDir, parentBranch)
-  let effectiveTreeSha = if mergeTreeSha.len > 0: mergeTreeSha else: manifest.getOrDefault("merge_tree_sha").getStr("")
+  let mergeTreeSha = getMergeTreeSha(evalDir, parentBranch, targetRef)
+  let recordedTreeSha = manifest.getOrDefault("merge_tree_sha").getStr("")
+  if isRemoteInspect and recordedTreeSha.len > 0 and mergeTreeSha.len > 0 and mergeTreeSha.toLowerAscii != recordedTreeSha.toLowerAscii:
+    let msg = "remote_tree_mismatch: Recomputed merge_tree_sha (" & mergeTreeSha & ") differs from Redis merge_tree_sha (" & recordedTreeSha & ") for remote strand '" & tid & "'."
+    return (%*{"status": "remote_tree_mismatch", "task_id": tid, "merge_tree_sha": mergeTreeSha, "recorded_merge_tree_sha": recordedTreeSha, "error": msg, "message": msg}, 1)
+  let effectiveTreeSha = if mergeTreeSha.len > 0: mergeTreeSha else: recordedTreeSha
 
   let diffCmd =
-    "git -C " & quoteShell(strandDir) & " diff " & quoteShell(diffBase) & "...HEAD -- . " &
+    "git -C " & quoteShell(evalDir) & " diff " & quoteShell(diffBase & "..." & targetRef) & " -- . " &
     quoteShell(":(exclude)*.lock") & " " & quoteShell(":(exclude)*-lock.json") & " " &
     quoteShell(":(exclude)*.log") & " " & quoteShell(":(exclude).rhizo/*") & " " & quoteShell(":(exclude).garden/*")
   let (diffOut, _) = try: execCmdEx(diffCmd) except CatchableError as e: (e.msg, 1)
 
   # Stamp inspected_tree_sha and inspected_at in Redis
-  var lastRejectedCommit = manifest.getOrDefault("last_rejected_commit").getStr("")
-  var lastRejectionReason = manifest.getOrDefault("last_rejection_reason").getStr(
-    manifest.getOrDefault("rejection_reason").getStr("")
-  )
   if tid.len > 0 and effectiveTreeSha.len > 0:
     let inspRes = inspectStrandRedis(tid, effectiveTreeSha)
     if inspRes != nil and inspRes.kind == JObject and not inspRes.hasKey("error"):
@@ -2928,7 +3088,7 @@ proc doStrandAuditInspect*(
   let ownedPaths = parseJsonStringList(manifest, "owned_paths")
   let sharedPaths = parseJsonStringList(manifest, "shared_paths")
   var sealedPaths = parseJsonStringList(manifest, "sealed_paths")
-  let projName = resolveProjectName(strandDir, manifest)
+  let projName = resolveProjectName(evalDir, manifest)
   let epicSeal = getEpicSealRedis(projName, parentBranch)
   if epicSeal != nil and epicSeal.kind == JObject and epicSeal.getOrDefault("status").getStr("") == "OK":
     for sp in parseJsonStringList(epicSeal, "sealed_paths"):
@@ -2943,10 +3103,15 @@ proc doStrandAuditInspect*(
   res["status"] = %"OK"
   res["task_id"] = %tid
   res["strand_path"] = %strandDir
+  if isRemoteInspect:
+    res["remote"] = %true
+    res["fetched_ref"] = %fetchedRef
+    res["head_commit"] = %fetchedHeadSha
+    res["remote_ref"] = manifest.getOrDefault("remote_ref")
   res["inspected_tree_sha"] = %effectiveTreeSha
   res["base_ref"] = %diffBase
   res["parent_branch"] = %parentBranch
-  let forensics = computeMergeForensics(strandDir, manifest, diffBase, projName)
+  let forensics = computeMergeForensics(evalDir, manifest, diffBase, projName, headRef = targetRef)
   res["orig_base_commit"] = forensics["orig_base_commit"]
   res["upstream_commits_since_fork"] = forensics["upstream_commits_since_fork"]
   res["shared_overlap_files"] = forensics["shared_overlap_files"]
@@ -2993,7 +3158,7 @@ proc doStrandAuditInspect*(
     res["since_last_reject"] = %true
     if lastRejectedCommit.len > 0:
       let deltaCmd =
-        "git -C " & quoteShell(strandDir) & " diff " & quoteShell(lastRejectedCommit & "..HEAD") & " -- . " &
+        "git -C " & quoteShell(evalDir) & " diff " & quoteShell(lastRejectedCommit & ".." & targetRef) & " -- . " &
         quoteShell(":(exclude)*.lock") & " " & quoteShell(":(exclude)*-lock.json") & " " &
         quoteShell(":(exclude)*.log") & " " & quoteShell(":(exclude).rhizo/*") & " " & quoteShell(":(exclude).garden/*")
       let (deltaOut, deltaCode) = try: execCmdEx(deltaCmd) except CatchableError as e: (e.msg, 1)
@@ -3039,7 +3204,8 @@ proc doStrandAudit*(
   allowRoleId: bool = false,
   baseRefParam: string = "",
   sinceLastReject: bool = false,
-  defectsParam: seq[string] = @[]
+  defectsParam: seq[string] = @[],
+  remoteParam: string = ""
 ): tuple[output: JsonNode, exitCode: int] =
   let normAction = action.toLowerAscii
 
@@ -3063,9 +3229,7 @@ proc doStrandAudit*(
   var manifest = findStrandManifest(if strandDirParam.len > 0: strandDirParam else: strandDir)
   if manifest != nil:
     let mPath = manifest.getOrDefault("strand_path").getStr("")
-    if isRemoteStrand(manifest, mPath):
-      return (remoteStrandError(manifest), 1)
-    if mPath.len > 0 and dirExists(mPath):
+    if not isRemoteStrand(manifest, mPath) and mPath.len > 0 and dirExists(mPath):
       strandDir = mPath.normalizedPath
 
   if manifest == nil:
@@ -3079,14 +3243,10 @@ proc doStrandAudit*(
     let updated = getStrandRedis(tid)
     if updated != nil and updated.kind == JObject:
       manifest = updated
-      let upPath = manifest.getOrDefault("strand_path").getStr("")
-      if isRemoteStrand(manifest, upPath):
-        return (remoteStrandError(manifest), 1)
-  let effProject = resolveProjectName(strandDir, manifest)
 
   case normAction
   of "inspect":
-    return doStrandAuditInspect(strandDir, tid, baseRefParam, sinceLastReject)
+    return doStrandAuditInspect(strandDirParam, tid, baseRefParam, sinceLastReject, remoteParam = remoteParam)
 
   of "status":
     var res = newJObject()
@@ -3096,6 +3256,55 @@ proc doStrandAudit*(
       else:
         res[key] = %""
     return (res, 0)
+
+  else: discard
+
+  var isRemoteAudit = false
+  var evalDir = strandDir
+  var targetRef = "HEAD"
+  var evalHeadSha = ""
+  if isRemoteStrand(manifest, manifest.getOrDefault("strand_path").getStr("")):
+    isRemoteAudit = true
+    let remoteRef = manifest.getOrDefault("remote_ref").getStr("").strip()
+    let expectedHead = manifest.getOrDefault("head_commit").getStr("").strip()
+    if remoteRef.len == 0 or expectedHead.len == 0:
+      let msg = "remote_ref_missing: Remote strand '" & tid & "' lacks remote_ref or head_commit in Redis. Re-submit from owning host with a configured Git remote."
+      return (%*{"status": "remote_ref_missing", "task_id": tid, "error": msg, "message": msg}, 1)
+    let localRepo = resolveLocalCanonicalRepoForStrand(manifest, strandDirParam)
+    if localRepo.len == 0:
+      let rid = manifest.getOrDefault("repo_id").getStr("")
+      let msg = "repo_not_found: No local canonical repository matching repo_id '" & rid & "' found for remote strand '" & tid & "'."
+      return (%*{"status": "repo_not_found", "task_id": tid, "repo_id": rid, "error": msg, "message": msg}, 1)
+    let remoteName = resolveRemoteName(loadVineConfig(startDir = localRepo), remoteParam)
+    let fetchRes = fetchStrandRef(
+      localRepo,
+      remoteName,
+      tid,
+      expectedHead,
+      lastRejectedSha = manifest.getOrDefault("last_rejected_commit").getStr(""),
+      lastRejectedRef = manifest.getOrDefault("last_rejected_ref").getStr(""),
+      remoteRefOverride = remoteRef
+    )
+    if not fetchRes.ok:
+      return (%*{
+        "status": fetchRes.status,
+        "task_id": tid,
+        "remote_name": remoteName,
+        "remote_ref": remoteRef,
+        "expected_head_commit": expectedHead,
+        "error": fetchRes.err,
+        "message": fetchRes.err
+      }, 1)
+    evalDir = localRepo
+    strandDir = localRepo
+    targetRef = fetchRes.localRef
+    evalHeadSha = fetchRes.fetchedSha
+  else:
+    evalHeadSha = resolveHeadCommit(evalDir)
+
+  let effProject = resolveProjectName(evalDir, manifest)
+
+  case normAction
 
   of "reject":
     let author = if manifest.hasKey("author"): manifest["author"].getStr()
@@ -3167,11 +3376,11 @@ proc doStrandAudit*(
     let reason = if reasonParam.len > 0: reasonParam else: "Audit failed: defects detected during adversarial review."
     let defectCodes = normalizeDefectCodes(defectsParam)
     let defectCodesJson = if defectCodes.len > 0: $(%defectCodes) else: ""
-    let (headOut, headCode) = execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse HEAD")
-    let rejectedCommit = if headCode == 0: headOut.strip() else: ""
+    let rejectedCommit = evalHeadSha
+    let rejectedRef = manifest.getOrDefault("remote_round_ref").getStr("")
 
     if tid.len > 0:
-      let rejRes = rejectStrandRedis(tid, auditor, auditor, reason, findings, ticketHash = ticketHash, force = forceParam, rejectedCommit = rejectedCommit, defectCodesJson = defectCodesJson)
+      let rejRes = rejectStrandRedis(tid, auditor, auditor, reason, findings, ticketHash = ticketHash, force = forceParam, rejectedCommit = rejectedCommit, defectCodesJson = defectCodesJson, rejectedRef = rejectedRef)
       if rejRes != nil and rejRes.kind == JObject and rejRes.hasKey("error"):
         var errObj = newJObject()
         errObj["status"] = %"audit_violation"
@@ -3194,12 +3403,16 @@ proc doStrandAudit*(
     res["rejection_reason"] = %reason
     res["last_rejection_reason"] = %reason
     res["last_rejected_commit"] = %rejectedCommit
+    if rejectedRef.len > 0:
+      res["last_rejected_ref"] = %rejectedRef
     if defectCodes.len > 0:
       res["defect_codes"] = %defectCodes
     if findings.len > 0:
       res["findings"] = %findings
     res["message"] = %"Strand rejected by Adversarial Auditor. Worker must address findings and re-submit."
-    attachAuditReport(res, effProject, tid, strandDir, manifest)
+    let rejRep = attachAuditReport(res, effProject, tid, evalDir, manifest, headCommit = rejectedCommit, headRef = targetRef)
+    if not rejRep.ok:
+      return (%*{"status": "remote_report_write_failed", "task_id": tid, "error": rejRep.err, "message": rejRep.err}, 1)
     let rejRound = if res.hasKey("audit_round") and res["audit_round"].kind == JInt: res["audit_round"].getInt() else: 0
     let rejReportPath = if res.hasKey("audit_report_path") and res["audit_report_path"].kind == JString: res["audit_report_path"].getStr() else: ""
     var rejJournalDetails = %*{
@@ -3330,7 +3543,7 @@ proc doStrandAudit*(
     let baseBranchForDiff = if baseRefParam.len > 0: baseRefParam
                             elif manifest.hasKey("parent_branch") and manifest["parent_branch"].getStr().len > 0: manifest["parent_branch"].getStr()
                             else: manifest.getOrDefault("base_branch").getStr("main")
-    let (diffFilesOut, dfCode) = execCmdEx("git -C " & quoteShell(strandDir) & " diff --name-only " & quoteShell(baseBranchForDiff) & "...HEAD")
+    let (diffFilesOut, dfCode) = execCmdEx("git -C " & quoteShell(evalDir) & " diff --name-only " & quoteShell(baseBranchForDiff & "..." & targetRef))
     var changedBasenames: seq[string] = @[]
     if dfCode == 0 and diffFilesOut.strip().len > 0:
       for line in diffFilesOut.splitLines():
@@ -3365,38 +3578,39 @@ proc doStrandAudit*(
       errObj["error"] = %"Strand has not passed Keys 1 & 2. Run 'vine gate' or 'vine submit' before auditing."
       return (errObj, ExitGateAuditViolation)
 
-    # Check uncommitted dirty files in strand
-    let (sOut, sCode) = execCmdEx("git -C " & quoteShell(strandDir) & " status --porcelain")
-    var hasDirty = false
-    if sCode == 0 and sOut.strip().len > 0:
-      for line in sOut.splitLines():
-        let t = line.strip()
-        if t.len >= 3:
-          let f = t[3..^1].strip()
-          let topDir = if f.contains('/'): f.split('/')[0] else: f
-          let fn = extractFilename(f)
-          if f in [".envrc", ".venv"] or topDir in ["deps", "nimbledeps", "vendor", "node_modules", ".zig-cache", ".venv"]:
-            continue
-          if fn == ".DS_Store" or f.endsWith(".DS_Store"):
-            continue
-          if line.startsWith("?? "):
-            if fn.endsWith(".kicad_prl") or fn.endsWith("-bak") or fn.endsWith(".lck") or
-               fn.endsWith(".lock") or fn.endsWith(".tmp") or fn.endsWith(".swp") or
-               fn.endsWith("~"):
+    # Check uncommitted dirty files in local strand (remote strands are evaluated from fetched Git refs)
+    if not isRemoteAudit:
+      let (sOut, sCode) = execCmdEx("git -C " & quoteShell(strandDir) & " status --porcelain")
+      var hasDirty = false
+      if sCode == 0 and sOut.strip().len > 0:
+        for line in sOut.splitLines():
+          let t = line.strip()
+          if t.len >= 3:
+            let f = t[3..^1].strip()
+            let topDir = if f.contains('/'): f.split('/')[0] else: f
+            let fn = extractFilename(f)
+            if f in [".envrc", ".venv"] or topDir in ["deps", "nimbledeps", "vendor", "node_modules", ".zig-cache", ".venv"]:
               continue
-          hasDirty = true
-          break
-    if hasDirty:
-      var errObj = newJObject()
-      errObj["status"] = %"audit_dirty_strand"
-      errObj["error"] = %"Strand has uncommitted changes. All changes must be committed before auditing."
-      return (errObj, ExitGateAuditViolation)
+            if fn == ".DS_Store" or f.endsWith(".DS_Store"):
+              continue
+            if line.startsWith("?? "):
+              if fn.endsWith(".kicad_prl") or fn.endsWith("-bak") or fn.endsWith(".lck") or
+                 fn.endsWith(".lock") or fn.endsWith(".tmp") or fn.endsWith(".swp") or
+                 fn.endsWith("~"):
+                continue
+            hasDirty = true
+            break
+      if hasDirty:
+        var errObj = newJObject()
+        errObj["status"] = %"audit_dirty_strand"
+        errObj["error"] = %"Strand has uncommitted changes. All changes must be committed before auditing."
+        return (errObj, ExitGateAuditViolation)
 
     # Verify merge tree sha matches current git tree
     let baseBranch = if baseRefParam.len > 0: baseRefParam
                      elif manifest.hasKey("parent_branch") and manifest["parent_branch"].getStr().len > 0: manifest["parent_branch"].getStr()
                      else: manifest.getOrDefault("base_branch").getStr("main")
-    let currentTreeSha = getMergeTreeSha(strandDir, baseBranch)
+    let currentTreeSha = getMergeTreeSha(evalDir, baseBranch, targetRef)
     if currentTreeSha.len > 0 and currentTreeSha != recordedTreeSha:
       var errObj = newJObject()
       errObj["status"] = %"audit_tree_diverged"
@@ -3425,7 +3639,9 @@ proc doStrandAudit*(
     res["evidence"] = %effEvidence
     res["notes"] = %effEvidence
     res["message"] = %"Key 3 Pre-Weave Adversarial Audit ratified. Strand is cleared for trunk weaving."
-    attachAuditReport(res, effProject, tid, strandDir, manifest)
+    let ratRep = attachAuditReport(res, effProject, tid, evalDir, manifest, headCommit = evalHeadSha, headRef = targetRef)
+    if not ratRep.ok:
+      return (%*{"status": "remote_report_write_failed", "task_id": tid, "error": ratRep.err, "message": ratRep.err}, 1)
     let ratRound = if res.hasKey("audit_round") and res["audit_round"].kind == JInt: res["audit_round"].getInt() else: 0
     let ratReportPath = if res.hasKey("audit_report_path") and res["audit_report_path"].kind == JString: res["audit_report_path"].getStr() else: ""
     appendJournalEvent(

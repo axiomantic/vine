@@ -2,7 +2,7 @@
 # Vine — Sub-Second Rift Workspaces & Zero-Mirage Git Weaving Engine.
 
 import std/[os, strutils, json, sequtils, tables]
-import strand, gate, weave, guide, config, update, notify, crypto, redis_client
+import strand, gate, weave, guide, config, update, notify, crypto, redis_client, reports
 
 when defined(inProcessTest):
   template quit(code: int = 0) = testQuit(code)
@@ -24,10 +24,11 @@ proc printHelp*() =
   echo "  vine status [task_id|path] [--dir <path>] [--json]"
   echo "  vine collisions [--repo <path>] [--json]"
   echo "  vine gate [branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--submit] [--author <name>] [--own <paths>] [--shared <paths>] [--seal <paths>] [--build-command <cmd>] [--timeout <sec>] [--skip-tests] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--skeleton] [--amend-contract] [--ensure-unreleased] [--test-command <cmd>] [--json] [-- <command...>]"
-  echo "  vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <name>] [--commit <msg>] [--own <paths>] [--shared <paths>] [--seal <paths>] [--build-command <cmd>] [--trace-ref <path|json>] [--skeleton] [--amend-contract] [--listen] [--timeout <sec>] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--test-command <cmd>] [--no-notify] [--json]"
-  echo "  vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--auditor <name>] [--ticket <hex>] [--evidence <text>] [--reason <text>] [--defect <tag>] [--notes <text>] [--findings <file>] [--since-last-reject] [--dir <path>] [--force] [--listen] [--no-notify] [--json]"
-  echo "  vine sync [--dir <path>] [--base <ref>] [--parent <ref>] [--rebase]"
-  echo "  vine weave [branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--force] [--force-retest] [--timeout <sec>] [--allow-no-tests] [--allow-no-changelog] [--allow-unaudited] [--test-command <cmd>] [--no-notify]"
+  echo "  vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <name>] [--commit <msg>] [--own <paths>] [--shared <paths>] [--seal <paths>] [--build-command <cmd>] [--trace-ref <path|json>] [--skeleton] [--amend-contract] [--remote <name>] [--local-only] [--listen] [--timeout <sec>] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--test-command <cmd>] [--no-notify] [--json]"
+  echo "  vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--remote <name>] [--auditor <name>] [--ticket <hex>] [--evidence <text>] [--reason <text>] [--defect <tag>] [--notes <text>] [--findings <file>] [--since-last-reject] [--dir <path>] [--force] [--listen] [--no-notify] [--json]"
+  echo "  vine sync [--dir <path>] [--base <ref>] [--parent <ref>] [--remote <name>] [--rebase]"
+  echo "  vine weave [branch] [--base <ref>] [--parent <ref>] [--remote <name>] [--push] [--dir <path>] [--force] [--force-retest] [--timeout <sec>] [--allow-no-tests] [--allow-no-changelog] [--allow-unaudited] [--test-command <cmd>] [--no-notify]"
+  echo "  vine report <task_id> [--name <file>] [--list] [--json]"
   echo "  vine changelog [entry] [--dir <path>] [--section <sec>] [--epic <branch>] [--local] [--list] [--assemble] [--ensure-unreleased] [--check] [--json]"
   echo "  vine prune [--repo <path>] [--max-age <hours>] [--all-machines] [--apply]"
   echo "  vine update [--check] [--apply] [--skip <pkg@ver>] [--disable] [--enable] [--json]"
@@ -123,7 +124,7 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --json                   Output gate results as JSON"
     return true
   of "submit":
-    echo "Usage: vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <agent_id>] [--commit <msg>] [--own <paths>] [--shared <paths>] [--seal <paths>] [--build-command <cmd>] [--trace-ref <path|json>] [--listen] [--timeout <sec>] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--allow-role-id] [--skeleton] [--amend-contract] [--test-command <cmd>] [--no-notify] [--json]"
+    echo "Usage: vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <agent_id>] [--commit <msg>] [--own <paths>] [--shared <paths>] [--seal <paths>] [--build-command <cmd>] [--trace-ref <path|json>] [--remote <name>] [--local-only] [--listen] [--timeout <sec>] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--allow-role-id] [--skeleton] [--amend-contract] [--test-command <cmd>] [--no-notify] [--json]"
     echo ""
     echo "Options:"
     echo "  --task, --task-id        Target task ID (can be run from canonical repo root)"
@@ -136,6 +137,8 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --seal <paths>           Sealed contract relative path/glob (comma-separated or repeatable)"
     echo "  --build-command <cmd>    Phase 1 compile/typecheck command for --skeleton"
     echo "  --trace-ref <path|json>  Optional JSON file path or inline JSON object with advisory execution proof"
+    echo "  --remote <name>          Git remote name for strand ref push (default: [remote].name or origin)"
+    echo "  --local-only             Skip Git remote push and allow local-only report writes"
     echo "  --listen, -l             Arm single-shot rhizo listener after submission"
     echo "  --timeout, -t <sec>      Test timeout in seconds"
     echo "  --force-retest           Bypass Key 2 memoization and re-run test command"
@@ -172,19 +175,22 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  Note: --weave is obsolete and rejected (Auditor Merge-Clerk Decoupling; Orchestrator runs vine weave)"
     return true
   of "sync":
-    echo "Usage: vine sync [--dir <path>] [--base <ref>] [--parent <ref>] [--rebase]"
+    echo "Usage: vine sync [--dir <path>] [--base <ref>] [--parent <ref>] [--remote <name>] [--rebase]"
     echo ""
     echo "Options:"
     echo "  --dir, -d <path>         Path to strand directory"
     echo "  --base, --parent, -b <ref> Base/parent reference (default: strand parent_branch)"
+    echo "  --remote <name>          Git remote name to fetch base updates from"
     echo "  --rebase                 Rebase on top of base reference"
     return true
   of "weave":
-    echo "Usage: vine weave [task_id|branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--force] [--force-retest] [--timeout <sec>] [--allow-no-tests] [--allow-no-changelog] [--allow-unaudited] [--test-command <cmd>] [--no-notify] [--json]"
+    echo "Usage: vine weave [task_id|branch] [--base <ref>] [--parent <ref>] [--remote <name>] [--push] [--dir <path>] [--force] [--force-retest] [--timeout <sec>] [--allow-no-tests] [--allow-no-changelog] [--allow-unaudited] [--test-command <cmd>] [--no-notify] [--json]"
     echo ""
     echo "Options:"
     echo "  --task, --task-id        Target task ID (can be run from canonical repo root)"
     echo "  --base, --parent, -b <ref> Target base branch (default: strand parent_branch or main)"
+    echo "  --remote <name>          Git remote name for remote fetch / --push"
+    echo "  --push                   Push woven base branch to remote after local fast-forward"
     echo "  --dir, -d <path>         Path to strand directory"
     echo "  --force, -f              Force weave even if checks fail"
     echo "  --force-retest           Bypass Key 2 memoization and re-run test command"
@@ -231,6 +237,14 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --disable, -d         Disable update notifications"
     echo "  --enable, -e          Enable update notifications"
     echo "  --json                Output status as JSON"
+    return true
+  of "report":
+    echo "Usage: vine report <task_id> [--name <file>] [--list] [--json]"
+    echo ""
+    echo "Options:"
+    echo "  --name <file>         Report name (e.g. gate-latest.md, audit-latest.md, audit-round-1.md)"
+    echo "  --list                List available reports for the task"
+    echo "  --json                Output structured JSON"
     return true
   of "guide":
     echo "Usage: vine guide <install|uninstall|check> [path]"
@@ -656,6 +670,8 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     var allowRoleId = false
     var isSkeleton = false
     var amendContract = false
+    var localOnly = false
+    var remoteName = ""
     var jsonOut = false
     var i = 1
     while i < args.len:
@@ -722,12 +738,16 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a == "--skeleton": isSkeleton = true
       elif a == "--amend-contract": amendContract = true
       elif a == "--no-notify": noNotify = true
+      elif a == "--local-only": localOnly = true
+      elif a == "--remote" and i + 1 < args.len:
+        remoteName = args[i+1]; inc i
+      elif a.startsWith("--remote="): remoteName = a[9..^1]
       elif a == "--json": jsonOut = true
       elif not a.startsWith("-") and target.len == 0:
         target = a
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine submit")
-        stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --author (--agent, --worker, --agent-id, --id), --commit (-m, --message), --dir (-d), --own, --shared, --seal, --build-command, --trace-ref, --test-command, --timeout (-t), --listen (-l), --force-retest, --allow-no-tests, --allow-test-only, --allow-no-changelog, --allow-defeat-devices, --allow-role-id, --skeleton, --amend-contract, --no-notify, --json")
+        stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --author (--agent, --worker, --agent-id, --id), --commit (-m, --message), --dir (-d), --own, --shared, --seal, --build-command, --trace-ref, --remote, --local-only, --test-command, --timeout (-t), --listen (-l), --force-retest, --allow-no-tests, --allow-test-only, --allow-no-changelog, --allow-defeat-devices, --allow-role-id, --skeleton, --amend-contract, --no-notify, --json")
         quit(2)
       inc i
     let effectiveTarget = if target.len > 0: target else: strandDir
@@ -752,7 +772,9 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       traceRefParam = traceRef,
       forceRetest = forceRetest,
       amendContract = amendContract,
-      sharedPathsParam = sharedPaths
+      sharedPathsParam = sharedPaths,
+      localOnly = localOnly,
+      remoteParam = remoteName
     )
     if jsonOut:
       echo pretty(res)
@@ -860,6 +882,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     var noNotify = false
     var allowRoleId = false
     var sinceLastReject = false
+    var remoteName = ""
     var jsonOut = false
     var i = 2
     while i < args.len:
@@ -914,6 +937,9 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a.startsWith("--notes="): evidence = a[8..^1]
       elif a == "--no-notify": noNotify = true
       elif a == "--since-last-reject": sinceLastReject = true
+      elif a == "--remote" and i + 1 < args.len:
+        remoteName = args[i+1]; inc i
+      elif a.startsWith("--remote="): remoteName = a[9..^1]
       elif a == "--json": jsonOut = true
       elif not a.startsWith("-"):
         if target.len == 0 and strandDir.len == 0:
@@ -953,7 +979,8 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       allowRoleId = allowRoleId,
       baseRefParam = baseRef,
       sinceLastReject = sinceLastReject,
-      defectsParam = defectCodes
+      defectsParam = defectCodes,
+      remoteParam = remoteName
     )
     if jsonOut:
       echo pretty(res)
@@ -1077,6 +1104,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     var strandDir = ""
     var target = ""
     var baseRef = ""
+    var remoteName = ""
     var useRebase = (cmd == "rebase")
     var i = 1
     while i < args.len:
@@ -1093,16 +1121,19 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         baseRef = args[i+1]; inc i
       elif a.startsWith("--base="): baseRef = a[7..^1]
       elif a.startsWith("--parent="): baseRef = a[9..^1]
+      elif a == "--remote" and i + 1 < args.len:
+        remoteName = args[i+1]; inc i
+      elif a.startsWith("--remote="): remoteName = a[9..^1]
       elif a == "--rebase": useRebase = true
       elif not a.startsWith("-") and target.len == 0 and strandDir.len == 0:
         target = a
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine " & cmd)
-        stderr.writeLine("Valid options: --task, --task-id, --strand, --base (--parent, -b), --dir (-d), --rebase")
+        stderr.writeLine("Valid options: --task, --task-id, --strand, --base (--parent, -b), --remote, --dir (-d), --rebase")
         quit(2)
       inc i
     let effectiveTarget = if target.len > 0: target else: strandDir
-    let (res, code) = doStrandSync(effectiveTarget, baseRef, useRebase)
+    let (res, code) = doStrandSync(effectiveTarget, baseRef, useRebase, remoteParam = remoteName)
     if code != 0:
       stderr.writeLine(pretty(res))
       quit(code)
@@ -1121,6 +1152,8 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     var timeoutSec = 0.0
     var testCmd = ""
     var noNotify = false
+    var pushBase = false
+    var remoteName = ""
     var jsonOut = false
     var i = 1
     while i < args.len:
@@ -1153,16 +1186,20 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         testCmd = args[i+1]; inc i
       elif a.startsWith("--test-command="): testCmd = a[15..^1]
       elif a == "--no-notify": noNotify = true
+      elif a == "--push": pushBase = true
+      elif a == "--remote" and i + 1 < args.len:
+        remoteName = args[i+1]; inc i
+      elif a.startsWith("--remote="): remoteName = a[9..^1]
       elif a == "--json": jsonOut = true
       elif not a.startsWith("-") and target.len == 0 and branch.len == 0:
         target = a
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine weave")
-        stderr.writeLine("Valid options: --task, --task-id, --strand, --base (--parent, -b), --dir (-d), --force (-f), --force-retest, --timeout (-t), --allow-unaudited (-u), --allow-no-tests, --allow-no-changelog, --test-command, --no-notify, --json")
+        stderr.writeLine("Valid options: --task, --task-id, --strand, --base (--parent, -b), --remote, --push, --dir (-d), --force (-f), --force-retest, --timeout (-t), --allow-unaudited (-u), --allow-no-tests, --allow-no-changelog, --test-command, --no-notify, --json")
         quit(2)
       inc i
     let effectiveTarget = if target.len > 0: target else: (if branch.len > 0: branch else: strandDir)
-    let (res, code) = doBraidWeave(effectiveTarget, baseRef, strandDir, force, allowNoTests, allowNoChangelog, allowUnaudited, noNotify, testCmd, timeoutSecParam = timeoutSec, forceRetest = forceRetest)
+    let (res, code) = doBraidWeave(effectiveTarget, baseRef, strandDir, force, allowNoTests, allowNoChangelog, allowUnaudited, noNotify, testCmd, timeoutSecParam = timeoutSec, forceRetest = forceRetest, pushBase = pushBase, remoteParam = remoteName)
     if code != 0:
       if jsonOut:
         stderr.writeLine(pretty(res))
@@ -1273,6 +1310,55 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     let res = doStrandPrune(repoDir, maxAge, dryRun, allMachines)
     echo pretty(res)
 
+  of "report", "reports":
+    var taskId = ""
+    var reportName = ""
+    var listOnly = false
+    var jsonOut = false
+    var i = 1
+    while i < args.len:
+      let a = args[i]
+      if a == "--list": listOnly = true
+      elif a == "--json": jsonOut = true
+      elif a == "--name" and i + 1 < args.len:
+        reportName = args[i+1]; inc i
+      elif a.startsWith("--name="): reportName = a[7..^1]
+      elif (a in ["--task", "--task-id"]) and i + 1 < args.len:
+        taskId = args[i+1]; inc i
+      elif a.startsWith("--task="): taskId = a[7..^1]
+      elif a.startsWith("--task-id="): taskId = a[10..^1]
+      elif not a.startsWith("-") and taskId.len == 0:
+        taskId = a
+      elif a.startsWith("-"):
+        stderr.writeLine("Error: Unknown option " & a & " for vine report")
+        stderr.writeLine("Valid options: --name <file>, --list, --task (--task-id), --json")
+        quit(2)
+      inc i
+    if taskId.len == 0:
+      stderr.writeLine("Usage: vine report <task_id> [--name <file>] [--list] [--json]")
+      quit(1)
+    if listOnly or reportName.len == 0:
+      let names = listStrandReports(taskId)
+      if jsonOut:
+        echo pretty(%*{"status": "OK", "task_id": taskId.toLowerAscii, "reports": names})
+      else:
+        for n in names:
+          echo n
+      quit(0)
+    let rep = readStrandReport(taskId, reportName)
+    if rep == nil:
+      let msg = "Report '" & reportName & "' not found in Redis for task '" & taskId & "'."
+      if jsonOut:
+        stderr.writeLine(pretty(%*{"status": "NOT_FOUND", "task_id": taskId.toLowerAscii, "name": reportName, "error": msg}))
+      else:
+        stderr.writeLine(msg)
+      quit(1)
+    if jsonOut:
+      echo pretty(rep)
+    else:
+      echo rep.getOrDefault("content").getStr("")
+    quit(0)
+
   of "guide":
     if args.len < 2:
       stderr.writeLine("Usage: vine guide <install|uninstall|check> [path]")
@@ -1344,6 +1430,7 @@ vendor_dirs = ["deps", "nimbledeps", "vendor", "node_modules", ".zig-cache"]
       j["contract_primitives"] = %cfg.contractPrimitives
       j["sealed_paths"] = %cfg.sealedPaths
       j["shared_paths"] = %cfg.sharedPaths
+      j["remote_name"] = %cfg.remoteName
       var ownObj = newJObject()
       for k, v in cfg.ownership:
         ownObj[k] = %v

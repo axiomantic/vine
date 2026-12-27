@@ -2,7 +2,7 @@
 # Strand (workspace) provisioning, listing, and lifecycle management for Braid.
 
 import std/[os, osproc, strutils, json, times, tables, sets, algorithm]
-import config, redis_client, journal, cache
+import config, redis_client, journal, cache, transport, reports
 
 type
   StrandManifest* = object
@@ -661,6 +661,7 @@ proc doStrandPrune*(repoDirParam: string = "", maxAgeHours: float = 24.0, dryRun
             try: removeDir(path.parentDir())
             except CatchableError: discard
         if taskId.len > 0:
+          discard expireStrandReports(taskId, ReportTtlSeconds)
           discard pruneStrandRedis(taskId)
       var prunedItem = newJObject()
       prunedItem["strand_path"] = %path
@@ -682,10 +683,13 @@ proc doStrandPrune*(repoDirParam: string = "", maxAgeHours: float = 24.0, dryRun
 proc doStrandSync*(
   strandDirParam: string = "",
   baseRefParam: string = "",
-  useRebase: bool = false
+  useRebase: bool = false,
+  remoteParam: string = ""
 ): tuple[output: JsonNode, exitCode: int] =
   let strandDir = if strandDirParam.len > 0: strandDirParam.normalizedPath else: getCurrentDir()
   var manifest = findStrandManifest(strandDir)
+  if manifest != nil and isRemoteStrand(manifest, manifest.getOrDefault("strand_path").getStr("")):
+    return (remoteStrandError(manifest), 1)
 
   # Check working tree cleanliness (tracked changes or staged files, ignoring untracked metadata)
   let (_, dirtyCode) = execCmdEx("git -C " & quoteShell(strandDir) & " diff-index --quiet HEAD --")
@@ -723,6 +727,22 @@ proc doStrandSync*(
     errObj["status"] = %"error"
     errObj["message"] = %("Canonical repository not found for project: " & projectName)
     return (errObj, 1)
+
+  let cfg = loadVineConfig(startDir = strandDir)
+  let remoteName = resolveRemoteName(cfg, remoteParam)
+  if hasGitRemote(canonicalRepo, remoteName):
+    let bf = fetchBaseBranch(canonicalRepo, remoteName, baseBranch)
+    if bf.ok:
+      let (_, localRefCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " rev-parse --verify --quiet " & quoteShell("refs/heads/" & baseBranch))
+      if localRefCode == 0:
+        let (_, isAncCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " merge-base --is-ancestor " & quoteShell("refs/heads/" & baseBranch) & " " & quoteShell(bf.remoteTrackingRef))
+        if isAncCode == 0:
+          let (curCanonOut, curCanonCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " rev-parse --abbrev-ref HEAD")
+          let curCanonBranch = if curCanonCode == 0: curCanonOut.strip() else: ""
+          if curCanonBranch == baseBranch:
+            discard execCmdEx("git -C " & quoteShell(canonicalRepo) & " merge --ff-only " & quoteShell(bf.remoteTrackingRef))
+          else:
+            discard execCmdEx("git -C " & quoteShell(canonicalRepo) & " fetch . " & quoteShell(bf.remoteTrackingRef & ":refs/heads/" & baseBranch))
 
   let isWorktree = (manifest != nil and manifest.hasKey("tool") and manifest["tool"].getStr() == "git-worktree") or
                    (execCmdEx("git -C " & quoteShell(canonicalRepo) & " worktree list").output.replace('\\', '/').contains(strandDir.replace('\\', '/')))

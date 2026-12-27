@@ -31,6 +31,7 @@ type
     cachePrefixMap*: string
     cacheSccache*: string
     cacheGoTrimpath*: bool
+    remoteName*: string
 
   BraidConfig* = VineConfig
 
@@ -685,7 +686,8 @@ proc loadVineConfig*(configPath: string = "", startDir: string = ""): VineConfig
     cacheCcache: "auto",
     cachePrefixMap: "debug",
     cacheSccache: "auto",
-    cacheGoTrimpath: true
+    cacheGoTrimpath: true,
+    remoteName: "origin"
   )
 
   let envConfig = getEnv("VINE_CONFIG", "")
@@ -726,6 +728,17 @@ proc loadVineConfig*(configPath: string = "", startDir: string = ""): VineConfig
             if v.len > 0: result.contractPrimitives = parseStringList(v)
           of "sealed_paths", "sealedpaths", "sealed":
             if v.len > 0: result.sealedPaths = parseStringList(v)
+          else:
+            discard
+        continue
+      elif secName == "remote":
+        for k, v in dict:
+          let low = k.toLowerAscii.replace("-", "_")
+          case low
+          of "name", "remote_name", "remotename":
+            let norm = v.strip()
+            if norm.len > 0:
+              result.remoteName = norm
           else:
             discard
         continue
@@ -841,6 +854,10 @@ proc loadVineConfig*(configPath: string = "", startDir: string = ""): VineConfig
     result.cacheGoTrimpath = false
   elif envCacheGoTrimpath in ["1", "true", "yes", "on", "auto"]:
     result.cacheGoTrimpath = true
+
+  let envRemote = getEnv("VINE_GIT_REMOTE", "").strip()
+  if envRemote.len > 0:
+    result.remoteName = envRemote
 
 proc loadBraidConfig*(configPath: string = ""): BraidConfig =
   loadVineConfig(configPath)

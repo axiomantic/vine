@@ -548,10 +548,9 @@ suite "Vine Advanced Two-Key Gate & Timeout Rail Suite":
       check passMd[capIdx .. ^1].contains("GATE_TEST_MARKER_OK")
       check passMd.contains(subRes1["gate_token"].getStr())
 
-      # Verify non-integer filenames are ignored by nextAuditRound
+      # Non-integer local filenames must not interfere with Redis-allocated audit rounds
       writeFile(reportDir / "audit-round-foo.md", "ignored\n")
       writeFile(reportDir / "audit-round--9.md", "ignored\n")
-      check nextAuditRound(reportDir) == 1
 
       # 3. Round 1 rejection writes audit-round-1.md and audit-latest.md
       let rejReason = "Missing edge-case assertion in src/reporter.nim"

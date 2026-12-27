@@ -5,7 +5,7 @@
 import std/[unittest, os, osproc, strutils, json, tables, times, net, nativesockets]
 import tripwire
 import tripwire/plugins/osproc as nfos
-import config, redis_client, gate, strand, weave, crypto, test_helpers
+import config, redis_client, gate, strand, weave, crypto, transport, reports, test_helpers
 
 var
   testTmpDir = ""
@@ -2620,7 +2620,7 @@ id = "acme/widget-explicit"
       check stillAlive != nil and not stillAlive.hasKey("error")
       check stillAlive["machine_id"].getStr() == hostB
 
-      # 5. gate / submit / audit inspect / audit approve / audit reject / weave fail closed with remote_strand_owner
+      # 5. gate / submit fail closed with remote_strand_owner; strands without remote_ref fail closed on audit/weave with remote_ref_missing
       let (gRes, gCode) = doBraidGate(branchParam = tidB, strandDirParam = tidB)
       check gCode != 0
       check gRes["status"].getStr() == "remote_strand_owner"
@@ -2633,23 +2633,19 @@ id = "acme/widget-explicit"
 
       let (inspRes, inspCode) = doStrandAuditInspect(taskIdParam = tidB)
       check inspCode != 0
-      check inspRes["status"].getStr() == "remote_strand_owner"
-      check inspRes["error"].getStr().contains(hostB)
+      check inspRes["status"].getStr() == "remote_ref_missing"
 
       let (appRes, appCode) = doStrandAudit("approve", strandDirParam = tidB, auditorParam = "vine-auditor-a", evidenceParam = "src/core.nim:V")
       check appCode != 0
-      check appRes["status"].getStr() == "remote_strand_owner"
-      check appRes["error"].getStr().contains(hostB)
+      check appRes["status"].getStr() == "remote_ref_missing"
 
       let (rejRes, rejCode) = doStrandAudit("reject", strandDirParam = tidB, auditorParam = "vine-auditor-a", reasonParam = "defect")
       check rejCode != 0
-      check rejRes["status"].getStr() == "remote_strand_owner"
-      check rejRes["error"].getStr().contains(hostB)
+      check rejRes["status"].getStr() == "remote_ref_missing"
 
       let (wRes, wCode) = doBraidWeave(branchParam = tidB, strandDirParam = tidB)
       check wCode != 0
-      check wRes["status"].getStr() == "remote_strand_owner"
-      check wRes["message"].getStr().contains(hostB)
+      check wRes["status"].getStr() == "remote_ref_missing"
 
       # 7. vine status on Host A reports remote: true, machine_id, repo_id without running git -C on nonexistent path
       let stJsonRes = runVineInProcess(["status", tidB, "--json"])
@@ -2681,4 +2677,245 @@ id = "acme/widget-explicit"
       check foundBRemoteGc == true
       let bAfterAllPrune = getStrandRedis(tidB)
       check bAfterAllPrune == nil or bAfterAllPrune.hasKey("error")
+
+  test "cross-host remote ref transport, Redis reports, TTL, and negative controls":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+      let origMachine = getEnv("VINE_MACHINE_ID")
+      let origRemote = getEnv("VINE_GIT_REMOTE")
+      defer:
+        if origMachine.len > 0: putEnv("VINE_MACHINE_ID", origMachine) else: delEnv("VINE_MACHINE_ID")
+        if origRemote.len > 0: putEnv("VINE_GIT_REMOTE", origRemote) else: delEnv("VINE_GIT_REMOTE")
+        setCurrentDir(origCwd)
+
+      # Truncation contract: preserves header and tail within maxBytes
+      let headerMark = "HEADER_SENTINEL_TOP_LINE\n"
+      let tailMark = "\nTAIL_SENTINEL_BOTTOM_LINE"
+      let hugeBody = headerMark & repeat("X", 2000) & tailMark
+      let (truncOut, wasTrunc) = truncateReportHeaderTail(hugeBody, maxBytes = 512)
+      check wasTrunc == true
+      check truncOut.len <= 512
+      check truncOut.startsWith(headerMark)
+      check truncOut.endsWith(tailMark)
+      check truncOut.contains("VINE REPORT TRUNCATED")
+      let (smallOut, smallTrunc) = truncateReportHeaderTail("small report", maxBytes = 512)
+      check smallTrunc == false
+      check smallOut == "small report"
+
+      let hostB = "host-b-" & $getCurrentProcessId()
+      let hostA = "host-a-" & $getCurrentProcessId()
+      let baseDir = testTmpDir / ("xhost_" & $taskCounter & "_" & $getCurrentProcessId())
+      let bareRemote = baseDir / "origin.git"
+      let repoB = baseDir / "checkout_b"
+      let repoA = baseDir / "checkout_a"
+      createDir(baseDir)
+      defer:
+        setCurrentDir(origCwd)
+        if dirExists(baseDir): removeDir(baseDir)
+
+      check execCmdEx("git init --bare -b main -q " & quoteShell(bareRemote)).exitCode == 0
+      createDir(repoB)
+      check execCmdEx("git init -b main -q " & quoteShell(repoB)).exitCode == 0
+      check execCmdEx("git -C " & quoteShell(repoB) & " config user.email b@vine.local").exitCode == 0
+      check execCmdEx("git -C " & quoteShell(repoB) & " config user.name HostB").exitCode == 0
+      createDir(repoB / "src")
+      createDir(repoB / "tests")
+      writeFile(repoB / "src" / "app.nim", "proc main*(): string = \"base\"\n")
+      writeFile(repoB / "tests" / "test_app.nim", "assert true\n")
+      writeFile(repoB / "vine.toml", "[repo]\nid = \"vine/xhost-test\"\n\n[verification]\ntest_command = \"true\"\n\n[remote]\nname = \"origin\"\n")
+      check execCmdEx("git -C " & quoteShell(repoB) & " add .").exitCode == 0
+      check execCmdEx("git -C " & quoteShell(repoB) & " commit -q -m init").exitCode == 0
+      check execCmdEx("git -C " & quoteShell(repoB) & " remote add origin " & quoteShell(bareRemote)).exitCode == 0
+      check execCmdEx("git -C " & quoteShell(repoB) & " push -q -u origin main").exitCode == 0
+
+      check execCmdEx("git clone -q " & quoteShell(bareRemote) & " " & quoteShell(repoA)).exitCode == 0
+      check execCmdEx("git -C " & quoteShell(repoA) & " config user.email a@vine.local").exitCode == 0
+      check execCmdEx("git -C " & quoteShell(repoA) & " config user.name HostA").exitCode == 0
+
+      # Host B creates and submits strand (pushes r1 + latest ref)
+      putEnv("VINE_MACHINE_ID", hostB)
+      let tid = nextId("xhost-flow")
+      let (newRes, newCode) = doStrandNew(
+        taskId = tid,
+        repoDirParam = repoB,
+        branchParam = "strand/" & tid,
+        forceWorktree = true
+      )
+      check newCode == 0
+      let strandB = newRes["strand_path"].getStr()
+      defer:
+        discard execCmdEx("git -C " & quoteShell(repoB) & " worktree remove --force " & quoteShell(strandB))
+        discard execCmdEx("git -C " & quoteShell(repoB) & " worktree prune")
+        if dirExists(strandB.parentDir()): removeDir(strandB.parentDir())
+
+      writeFile(strandB / "src" / "app.nim", "import helper\nproc main*(): string = greet()\n")
+      writeFile(strandB / "src" / "helper.nim", "proc greet*(): string = \"v1\"\n")
+      check execCmdEx("git -C " & quoteShell(strandB) & " add src/app.nim src/helper.nim").exitCode == 0
+      check execCmdEx("git -C " & quoteShell(strandB) & " commit -q -m v1").exitCode == 0
+      let r1Sha = resolveHeadCommit(strandB)
+
+      let (sub1, sub1Code) = doStrandSubmit(
+        strandDirParam = strandB,
+        authorParam = "vine-worker-b",
+        allowNoChangelog = true,
+        noNotify = true
+      )
+      check sub1Code == 0
+      check sub1["head_commit"].getStr() == r1Sha
+      check sub1["remote_ref"].getStr() == "refs/vine/strands/" & tid.toLowerAscii & "/latest"
+      check sub1["remote_round_ref"].getStr() == "refs/vine/strands/" & tid.toLowerAscii & "/r1"
+      check sub1["submit_round"].getInt() == 1
+      let m1 = getStrandRedis(tid)
+      check m1["head_commit"].getStr() == r1Sha
+      check m1["head_commit"].getStr() != m1["merge_tree_sha"].getStr()
+
+      # Host A: remote vine sync fails closed with remote_strand_owner
+      putEnv("VINE_MACHINE_ID", hostA)
+      let (syncRem, syncRemCode) = doStrandSync(strandDirParam = tid)
+      check syncRemCode != 0
+      check syncRem["status"].getStr() == "remote_strand_owner"
+
+      # Host A: audit inspect fetches refs/vine/remote/<tid> and verifies merge_tree_sha
+      let (insp1, insp1Code) = doStrandAuditInspect(strandDirParam = repoA, taskIdParam = tid)
+      check insp1Code == 0
+      check insp1["remote"].getBool() == true
+      check insp1["head_commit"].getStr() == r1Sha
+      check insp1["diff"].getStr().contains("proc greet*(): string = \"v1\"")
+
+      # Host A: repo_not_found fails closed when cwd doesn't match repo_id; succeeds once cwd is repoA
+      let (rejRes, rejCode) = doStrandAudit(
+        action = "reject",
+        strandDirParam = tid,
+        auditorParam = "vine-auditor-a",
+        reasonParam = "Need v2 greeting in src/helper.nim",
+        noNotify = true
+      )
+      check rejCode != 0
+      check rejRes["status"].getStr() == "repo_not_found"
+
+      setCurrentDir(repoA)
+      let (rejOk, rejOkCode) = doStrandAudit(
+        action = "reject",
+        strandDirParam = tid,
+        auditorParam = "vine-auditor-a",
+        reasonParam = "Need v2 greeting in src/helper.nim",
+        noNotify = true
+      )
+      check rejOkCode == 0
+      check rejOk["audit_round"].getInt() == 1
+      check rejOk["last_rejected_ref"].getStr() == "refs/vine/strands/" & tid.toLowerAscii & "/r1"
+      let mRej = getStrandRedis(tid)
+      check mRej["last_rejected_commit"].getStr() == r1Sha
+      check mRej["last_rejected_ref"].getStr() == "refs/vine/strands/" & tid.toLowerAscii & "/r1"
+
+      # Host B amends (forces non-FF update!) and resubmits -> pushes r2 + lease-checked latest
+      putEnv("VINE_MACHINE_ID", hostB)
+      setCurrentDir(origCwd)
+      writeFile(strandB / "src" / "helper.nim", "proc greet*(): string = \"v2\"\n")
+      check execCmdEx("git -C " & quoteShell(strandB) & " add src/helper.nim").exitCode == 0
+      check execCmdEx("git -C " & quoteShell(strandB) & " commit --amend -q -m v2").exitCode == 0
+      let r2Sha = resolveHeadCommit(strandB)
+      check r2Sha != r1Sha
+
+      let (sub2, sub2Code) = doStrandSubmit(
+        strandDirParam = strandB,
+        authorParam = "vine-worker-b",
+        allowNoChangelog = true,
+        noNotify = true
+      )
+      check sub2Code == 0
+      check sub2["head_commit"].getStr() == r2Sha
+      check sub2["remote_round_ref"].getStr() == "refs/vine/strands/" & tid.toLowerAscii & "/r2"
+      check sub2["submit_round"].getInt() == 2
+
+      # Host A: negative control - mismatched head_commit fails closed with remote_ref_mismatch
+      putEnv("VINE_MACHINE_ID", hostA)
+      setCurrentDir(repoA)
+      let badFetch = fetchStrandRef(repoA, "origin", tid, "0000000000000000000000000000000000000000", remoteRefOverride = "refs/vine/strands/" & tid.toLowerAscii & "/latest")
+      check badFetch.ok == false
+      check badFetch.status == "remote_ref_mismatch"
+
+      # Host A: inspect --since-last-reject diffs r1..r2, then approve round 2
+      let (insp2, insp2Code) = doStrandAuditInspect(strandDirParam = repoA, taskIdParam = tid, sinceLastReject = true)
+      check insp2Code == 0
+      check insp2["delta_diff"].getStr().contains("\"v2\"")
+      check insp2["delta_diff"].getStr().contains("\"v1\"")
+
+      let (appRes, appCode) = doStrandAudit(
+        action = "approve",
+        strandDirParam = tid,
+        auditorParam = "vine-auditor-a",
+        evidenceParam = "Verified src/helper.nim:greet v2 and src/app.nim:main on fetched remote ref.",
+        noNotify = true
+      )
+      check appCode == 0
+      check appRes["audit_round"].getInt() == 2
+
+      # Verify vine report lists and reads reports from Redis
+      let listOut = runVineInProcess(["report", tid, "--list", "--json"])
+      check listOut.code == 0
+      let listJson = parseJson(listOut.outStr)
+      var repNames: seq[string] = @[]
+      for n in listJson["reports"]: repNames.add(n.getStr())
+      check "gate-latest.md" in repNames
+      check "audit-round-1.md" in repNames
+      check "audit-round-2.md" in repNames
+      check "audit-latest.md" in repNames
+
+      let readOut = runVineInProcess(["report", tid, "--name", "audit-round-1.md", "--json"])
+      check readOut.code == 0
+      let readJson = parseJson(readOut.outStr)
+      check readJson["audit_round"].getStr() == "1"
+      check readJson["content"].getStr().contains("Need v2 greeting")
+
+      # Host A: weave --push fast-forwards local main, expires reports (30d TTL), and pushes main to bare remote
+      let (wRes, wCode) = doBraidWeave(branchParam = tid, strandDirParam = tid, pushBase = true, noNotify = true)
+      check wCode == 0
+      check wRes["remote"].getBool() == true
+      check wRes["pushed"].getBool() == true
+      check resolveHeadCommit(repoA) == r2Sha
+      let (bareMainOut, bareMainCode) = execCmdEx("git -C " & quoteShell(bareRemote) & " rev-parse refs/heads/main")
+      check bareMainCode == 0
+      check bareMainOut.strip() == r2Sha
+
+      # Verify 30-day TTL applied to Redis report index and hash
+      if isRedisAvailable():
+        let pfx = loadRedisConfig().prefix
+        let idxTtl = executeRawRedis(["TTL", reportIndexKey(pfx, tid)])
+        let repTtl = executeRawRedis(["TTL", reportHashKey(pfx, tid, "audit-latest.md")])
+        check idxTtl != nil and idxTtl.kind == JInt and idxTtl.getInt() > 0 and idxTtl.getInt() <= ReportTtlSeconds
+        check repTtl != nil and repTtl.kind == JInt and repTtl.getInt() > 0 and repTtl.getInt() <= ReportTtlSeconds
+
+      # Push failure negative control: bad remote leaves strand unsubmitted
+      putEnv("VINE_MACHINE_ID", hostB)
+      setCurrentDir(origCwd)
+      let tidFail = nextId("xhost-push-fail")
+      let (nfRes, nfCode) = doStrandNew(
+        taskId = tidFail,
+        repoDirParam = repoB,
+        branchParam = "strand/" & tidFail,
+        forceWorktree = true
+      )
+      check nfCode == 0
+      let strandFail = nfRes["strand_path"].getStr()
+      defer:
+        discard execCmdEx("git -C " & quoteShell(repoB) & " worktree remove --force " & quoteShell(strandFail))
+        discard execCmdEx("git -C " & quoteShell(repoB) & " worktree prune")
+        if dirExists(strandFail.parentDir()): removeDir(strandFail.parentDir())
+      writeFile(strandFail / "src" / "helper.nim", "proc greet*(): string = \"fail\"\n")
+      writeFile(strandFail / "src" / "app.nim", "import helper\nproc main*(): string = greet() & \"!\"\n")
+      check execCmdEx("git -C " & quoteShell(strandFail) & " add src/helper.nim src/app.nim").exitCode == 0
+      check execCmdEx("git -C " & quoteShell(strandFail) & " commit -q -m fail").exitCode == 0
+      check execCmdEx("git -C " & quoteShell(repoB) & " remote add broken /nonexistent/bare.git").exitCode == 0
+      let (pfRes, pfCode) = doStrandSubmit(
+        strandDirParam = strandFail,
+        authorParam = "vine-worker-b",
+        allowNoChangelog = true,
+        noNotify = true,
+        remoteParam = "broken"
+      )
+      check pfCode != 0
+      check pfRes["status"].getStr() == "remote_push_failed"
+      let mFail = getStrandRedis(tidFail)
+      check mFail["state"].getStr() != "SUBMITTED"
 teardownSuite()

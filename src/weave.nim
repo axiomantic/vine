@@ -3,7 +3,7 @@
 
 import std/[os, osproc, strutils, json, times]
 import gate, crypto
-import config, strand, notify, redis_client, process, journal, cache
+import config, strand, notify, redis_client, process, journal, cache, transport, reports
 
 proc isTestFilePath*(relPath: string): bool =
   ## Returns true when `relPath` targets a test directory segment (`tests`,
@@ -37,17 +37,36 @@ proc doBraidWeave*(
   noNotify: bool = false,
   testCmdParam: string = "",
   timeoutSecParam: float = 0.0,
-  forceRetest: bool = false
+  forceRetest: bool = false,
+  pushBase: bool = false,
+  remoteParam: string = ""
 ): tuple[output: JsonNode, exitCode: int] =
   var strandDir = if strandDirParam.len > 0: strandDirParam.normalizedPath else: getCurrentDir()
   var manifest = findStrandManifest(if strandDirParam.len > 0: strandDirParam else: branchParam)
   if manifest == nil and strandDirParam.len == 0:
     manifest = findStrandManifest(strandDir)
+  var isRemoteWeave = false
+  var remoteCanonicalRepo = ""
+  var weaveSourceRef = ""
+  var resolvedRemoteName = ""
   if manifest != nil:
     let mPath = manifest.getOrDefault("strand_path").getStr("")
     if isRemoteStrand(manifest, mPath):
-      return (remoteStrandError(manifest), 1)
-    if mPath.len > 0 and dirExists(mPath):
+      isRemoteWeave = true
+      let remoteRef = manifest.getOrDefault("remote_ref").getStr("").strip()
+      let expectedHead = manifest.getOrDefault("head_commit").getStr("").strip()
+      if remoteRef.len == 0 or expectedHead.len == 0:
+        let tidMissing = manifest.getOrDefault("task_id").getStr(manifest.getOrDefault("id").getStr("unknown"))
+        let msg = "remote_ref_missing: Remote strand '" & tidMissing & "' lacks remote_ref or head_commit in Redis. Re-submit from owning host with a configured Git remote."
+        return (%*{"status": "remote_ref_missing", "task_id": tidMissing, "error": msg, "message": msg}, 1)
+      remoteCanonicalRepo = resolveLocalCanonicalRepoForStrand(manifest, strandDirParam)
+      if remoteCanonicalRepo.len == 0:
+        let tidRepo = manifest.getOrDefault("task_id").getStr(manifest.getOrDefault("id").getStr("unknown"))
+        let rid = manifest.getOrDefault("repo_id").getStr("")
+        let msg = "repo_not_found: No local canonical repository matching repo_id '" & rid & "' found for remote strand '" & tidRepo & "'."
+        return (%*{"status": "repo_not_found", "task_id": tidRepo, "repo_id": rid, "error": msg, "message": msg}, 1)
+      strandDir = remoteCanonicalRepo
+    elif mPath.len > 0 and dirExists(mPath):
       strandDir = mPath.normalizedPath
 
   let branchParamIsValidNonTrunk = branchParam.len > 0 and branchParam notin ["main", "master", "HEAD"] and
@@ -90,7 +109,9 @@ proc doBraidWeave*(
   let projectName = resolveProjectName(strandDir, manifest)
 
   let devBase = getProjectsBaseDir()
-  let canonicalRepo = if manifest != nil and manifest.hasKey("canonical_repo") and dirExists(manifest["canonical_repo"].getStr()):
+  let canonicalRepo = if isRemoteWeave and remoteCanonicalRepo.len > 0:
+                        remoteCanonicalRepo
+                      elif manifest != nil and manifest.hasKey("canonical_repo") and dirExists(manifest["canonical_repo"].getStr()):
                         manifest["canonical_repo"].getStr()
                       elif dirExists(strandDir / ".git") or fileExists(strandDir / ".git"):
                         let (cdOut, cdCode) = execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse --git-common-dir")
@@ -112,6 +133,29 @@ proc doBraidWeave*(
     errObj["status"] = %"error"
     errObj["message"] = %("Canonical repository not found for project: " & projectName)
     return (errObj, 1)
+
+  resolvedRemoteName = resolveRemoteName(cfg, remoteParam)
+  if isRemoteWeave:
+    let remoteRef = manifest.getOrDefault("remote_ref").getStr("").strip()
+    let expectedHead = manifest.getOrDefault("head_commit").getStr("").strip()
+    let fetchRes = fetchStrandRef(canonicalRepo, resolvedRemoteName, tid, expectedHead, remoteRefOverride = remoteRef)
+    if not fetchRes.ok:
+      return (%*{
+        "status": fetchRes.status,
+        "task_id": tid,
+        "remote_name": resolvedRemoteName,
+        "remote_ref": remoteRef,
+        "expected_head_commit": expectedHead,
+        "error": fetchRes.err,
+        "message": fetchRes.err
+      }, 1)
+    weaveSourceRef = fetchRes.localRef
+    let (_, vbExists) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " rev-parse --verify --quiet " & quoteShell("refs/heads/" & baseBranch))
+    if vbExists != 0 and hasGitRemote(canonicalRepo, resolvedRemoteName):
+      let (_, fbCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " fetch --no-tags " & quoteShell(resolvedRemoteName) & " " & quoteShell("refs/heads/" & baseBranch & ":refs/heads/" & baseBranch))
+      discard fbCode
+  else:
+    weaveSourceRef = branch
 
   let isEpicToMain = ((baseBranch in ["main", "master"] or (cfg.primaryBranch.len > 0 and baseBranch == cfg.primaryBranch)) and branch.startsWith("epic/"))
   let isSkelManifest = manifest != nil and (
@@ -307,9 +351,9 @@ proc doBraidWeave*(
         discard recordEpicVerificationRedis(projectName, branch, epicTreeSha, fullTestCmd)
   else:
     # Step 1: Check mechanical mergeability, then enforce commits_behind == 0 BEFORE Key 2 / Key 3 audit_token checks
-    let currentTreeSha = getMergeTreeSha(strandDir, effectiveBase)
+    let currentTreeSha = getMergeTreeSha(strandDir, effectiveBase, weaveSourceRef)
     if not force and currentTreeSha.len > 0:
-      let commitsBehind = countCommitsBehind(strandDir, baseBranch, branch, canonicalRepo)
+      let commitsBehind = countCommitsBehind(strandDir, baseBranch, weaveSourceRef, canonicalRepo)
       if commitsBehind > 0:
         var errObj = newJObject()
         errObj["status"] = %"base_diverged"
@@ -327,7 +371,9 @@ proc doBraidWeave*(
                                 elif manifestTestCmd.len > 0: manifestTestCmd
                                 elif cfg.testCommand.len > 0: cfg.testCommand
                                 else: detectTestCommand(strandDir)
-    let testCmdMatches = if recVerifiedCmd.len > 0:
+    let testCmdMatches = if isRemoteWeave:
+                           true
+                         elif recVerifiedCmd.len > 0:
                            effectiveWeaveTestCmd == recVerifiedCmd
                          elif testCmdParam.len > 0:
                            false
@@ -346,6 +392,11 @@ proc doBraidWeave*(
     ) and recTreeMatches
 
     if not force and not isAlreadyRatified and not isAlreadyPassedGate:
+      if isRemoteWeave:
+        var errObj = newJObject()
+        errObj["status"] = %"audit_violation"
+        errObj["message"] = %"Key 3 Audit Violation: Remote strand must be already GATE_PASSED/SUBMITTED and AUDIT_RATIFIED at the current merge_tree_sha before remote weave."
+        return (errObj, ExitGateAuditViolation)
       let (gateRes, gateCode) = doBraidGate(
         branchParam, effectiveBase, strandDir,
         allowNoTests = allowNoTests,
@@ -408,7 +459,14 @@ proc doBraidWeave*(
       let gateToken = manifest.getOrDefault("gate_token").getStr("")
       let recordedAuditToken = manifest.getOrDefault("audit_token").getStr("")
       let expectedAuditToken = computeAuditToken(gateToken, recordedTreeSha, auditor)
-      let liveTreeSha = getMergeTreeSha(strandDir, effectiveBase)
+      let liveTreeSha = getMergeTreeSha(strandDir, effectiveBase, weaveSourceRef)
+      if isRemoteWeave:
+        let inspectedTreeSha = manifest.getOrDefault("inspected_tree_sha").getStr("")
+        if inspectedTreeSha.len == 0 or inspectedTreeSha.toLowerAscii != recordedTreeSha.toLowerAscii:
+          var errObj = newJObject()
+          errObj["status"] = %"audit_violation"
+          errObj["message"] = %"Key 3 Audit Violation: Remote strand has not been inspected at current merge_tree_sha."
+          return (errObj, ExitGateAuditViolation)
 
       if recordedTreeSha.len == 0 or recordedTreeSha != liveTreeSha or recordedAuditToken.len == 0 or recordedAuditToken != expectedAuditToken:
         var errObj = newJObject()
@@ -423,17 +481,8 @@ proc doBraidWeave*(
   let localMachineId = getMachineId()
   let isColocated = (strandMachineId.len == 0 or strandMachineId == localMachineId)
 
-  # Step 2: Fetch branch
-  if not isColocated:
-    # Remote strand: fetch branch commits from remote git origin before evaluating merge
-    let fetchRemoteCmd = "git -C " & quoteShell(canonicalRepo) & " fetch origin " & quoteShell(branch & ":" & branch)
-    let (frOut, frCode) = execCmdEx(fetchRemoteCmd)
-    if frCode != 0:
-      var errObj = newJObject()
-      errObj["status"] = %"fetch_failed"
-      errObj["message"] = %("git fetch origin from remote strand failed: " & frOut)
-      return (errObj, frCode)
-  elif not isEpicToMain and canonicalizePath(strandDir) != canonicalizePath(canonicalRepo):
+  # Step 2: Fetch branch (remote strands already fetched into refs/vine/remote/<task_id>)
+  if isColocated and not isEpicToMain and canonicalizePath(strandDir) != canonicalizePath(canonicalRepo):
     # Co-located strand: fetch branch directly if it's an isolated clone (rift)
     let isWorktree = (manifest != nil and manifest.hasKey("tool") and manifest["tool"].getStr() == "git-worktree") or
                      (execCmdEx("git -C " & quoteShell(canonicalRepo) & " worktree list").output.replace('\\', '/').contains(strandDir.replace('\\', '/')))
@@ -447,10 +496,12 @@ proc doBraidWeave*(
         return (errObj, fCode)
 
   # Step 3: Fast-forward merge into base branch (in-place when baseBranch is not checked out in canonicalRepo)
+  let ffSrcRef = if isRemoteWeave: weaveSourceRef else: branch
+  let ffSrcFullRef = if isRemoteWeave: weaveSourceRef else: "refs/heads/" & branch
   let (curCanonOut, curCanonCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " rev-parse --abbrev-ref HEAD")
   let curCanonBranch = if curCanonCode == 0: curCanonOut.strip() else: ""
   if curCanonBranch == baseBranch:
-    let mergeCmd = "git -C " & quoteShell(canonicalRepo) & " merge --ff-only " & quoteShell(branch)
+    let mergeCmd = "git -C " & quoteShell(canonicalRepo) & " merge --ff-only " & quoteShell(ffSrcRef)
     let (mOut, mCode) = execCmdEx(mergeCmd)
     if mCode != 0:
       var errObj = newJObject()
@@ -464,13 +515,13 @@ proc doBraidWeave*(
       errObj["status"] = %"fast_forward_failed"
       errObj["message"] = %("Target base branch '" & baseBranch & "' does not exist in canonical repository.")
       return (errObj, 1)
-    let (_, ancCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " merge-base --is-ancestor " & quoteShell("refs/heads/" & baseBranch) & " " & quoteShell("refs/heads/" & branch))
+    let (_, ancCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " merge-base --is-ancestor " & quoteShell("refs/heads/" & baseBranch) & " " & quoteShell(ffSrcFullRef))
     if ancCode != 0:
       var errObj = newJObject()
       errObj["status"] = %"fast_forward_failed"
       errObj["message"] = %("fast_forward_failed: Canonical branch '" & baseBranch & "' has diverged from '" & branch & "'. Run 'vine sync' inside the strand first.")
       return (errObj, 1)
-    let (ffOut, ffCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " fetch . " & quoteShell("refs/heads/" & branch & ":refs/heads/" & baseBranch))
+    let (ffOut, ffCode) = execCmdEx("git -C " & quoteShell(canonicalRepo) & " fetch . " & quoteShell(ffSrcFullRef & ":refs/heads/" & baseBranch))
     if ffCode != 0:
       var errObj = newJObject()
       errObj["status"] = %"fast_forward_failed"
@@ -512,6 +563,7 @@ proc doBraidWeave*(
                 else: "orchestrator"
   if tid.len > 0:
     discard weaveStrandRedis(tid, headSha, byAgent, allowUnaudited = (allowUnaudited or force))
+    discard expireStrandReports(tid, ReportTtlSeconds)
     if findExe("rhizo").len > 0:
       let gateToken = if manifest != nil: manifest.getOrDefault("gate_token").getStr("") else: ""
       discard execCmdEx(rhizoEnvPrefix() & "rhizo task complete " & quoteShell(tid) & " --worker orchestrator --gate-token " & quoteShell(gateToken))
@@ -629,8 +681,26 @@ proc doBraidWeave*(
   res["branch"] = %branch
   res["base_branch"] = %baseBranch
   res["canonical_repo"] = %canonicalRepo
+  if isRemoteWeave:
+    res["remote"] = %true
+    res["fetched_ref"] = %weaveSourceRef
   if weaveKey2Memoized:
     res["key2_memoized"] = %true
+
+  if pushBase:
+    let pRes = pushBaseBranch(canonicalRepo, resolvedRemoteName, baseBranch)
+    if not pRes.ok:
+      var errObj = newJObject()
+      errObj["status"] = %"remote_push_failed"
+      errObj["local_woven"] = %true
+      errObj["branch"] = %branch
+      errObj["base_branch"] = %baseBranch
+      errObj["remote_name"] = %resolvedRemoteName
+      errObj["error"] = %pRes.err
+      errObj["message"] = %pRes.err
+      return (errObj, 1)
+    res["pushed"] = %true
+    res["remote_name"] = %resolvedRemoteName
 
   let weaveAuthor = if manifest != nil:
                       manifest.getOrDefault("author").getStr(

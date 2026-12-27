@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Multi-Host Git Ref Transport & Redis-Backed Reports (`src/transport.nim`, `src/reports.nim`, `src/config.nim`, `src/redis_client.nim`, `scripts/strand.lua`, `src/gate.nim`, `src/strand.nim`, `src/weave.nim`, `src/notify.nim`, `src/vine.nim`)**:
+  - Added `src/transport.nim` for cross-host Git ref transport using immutable per-round refs (`refs/vine/strands/<task_id>/r<N>`) and compare-and-swap latest refs (`refs/vine/strands/<task_id>/latest` with `--force-with-lease`, avoiding Git D/F refname conflicts), isolated remote fetch tracking (`refs/vine/remote/<task_id>/latest` and `/rejected`), `head_commit` verification (failing closed with `remote_ref_mismatch`), repo-matching canonical checkout resolution, and base-branch fetch/push helpers.
+  - Added `src/reports.nim` storing `gate-latest.md`, `audit-latest.md`, and `audit-round-<N>.md` in Redis (`{pfx}strand_reports:<task_id>` / `{pfx}strand_report:<task_id>:<name>`) alongside the `/tmp` local cache with 512 KiB header+tail truncation, 10s raw Redis I/O timeout, cross-prefix read fallback, fail-closed submit writes (unless `--local-only`), and 30-day TTL applied on `WOVEN` or `prune`.
+  - Added `[remote].name` / `VINE_GIT_REMOTE` in `src/config.nim`, optional `timeoutMs` on `executeRawRedis`, Lua `submit` idempotency + real `head_commit` / ref metadata + `submit_round`, atomic `alloc_audit_round` (replacing local `walkDir` `nextAuditRound`), and `last_rejected_ref` tracking on `reject`.
+  - Enabled remote `vine audit inspect` / `approve` / `reject` and `vine weave [--push] [--remote <name>]` via fetched refs (deleting the dead `git fetch origin <branch>:<branch>` block in `src/weave.nim`), added fail-closed remote guard and base-branch fetch on `vine sync`, added `vine submit [--local-only] [--remote <name>]`, and added `vine report <task_id> [--name <file>] [--list] [--json]`.
+  - Propagated `head_commit`, `remote_name`, `remote_ref`, `remote_round_ref`, `submit_round`, and `last_rejected_ref` in `src/notify.nim`.
+
 ## [0.2.37] - 2026-12-27
 
 ### Added
