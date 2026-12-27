@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `isRemoteStrand` / `remoteStrandError` fail-closed guards (`remote_strand_owner`) across `doBraidGate`, `doStrandSubmit`, `doStrandAuditInspect`, `doStrandAudit`, and `doBraidWeave`, replacing silent fallbacks to local `cwd`/`HEAD`; skipped ghost-pruning remote strands in `doStrandNew`; filtered `doStrandPrune` to the local host with `--all-machines` Redis-only GC using Redis `TIME`; reported `"remote": true` and `machine_id` in `vine status` without running `git -C` on nonexistent paths; and propagated `VINE_REDIS_URL` to `RHIZO_REDIS_URL` via `rhizoEnvPrefix()` when invoking `rhizo` subprocesses.
 
 ### Fixed
+- **Strict Remote Strand Ownership (`src/redis_client.nim`, `tests/test_contracts_and_gates.nim`)**: Removed the `dirExists` loophole from `isRemoteStrand` so any strand with a non-empty `machine_id` differing from `getMachineId()` is always treated as remote even when its path exists on local disk, and tightened `remoteStrandError` wording accordingly.
 - Isolated `VINE_REDIS_PREFIX` in legacy test suites (`tests/test_changelog_gate.nim`, `tests/test_gate_advanced.nim`, `tests/test_notify.nim`, `tests/test_submit_atomic.nim`, `tests/test_vine_tripwire.nim`) so hardcoded test strand IDs never collide with stale cross-host records in shared Redis.
 
 ## [0.2.36] - 2026-12-17

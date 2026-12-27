@@ -177,17 +177,13 @@ proc isRemoteStrand*(manifest: JsonNode, strandPath: string = ""): bool =
   if manifest == nil or manifest.kind != JObject:
     return false
   let owner = manifest.getOrDefault("machine_id").getStr("").strip()
-  if owner.len == 0 or owner == getMachineId():
-    return false
-  let effPath = if strandPath.len > 0: strandPath
-                else: manifest.getOrDefault("strand_path").getStr("").strip()
-  return effPath.len == 0 or not dirExists(effPath)
+  return owner.len > 0 and owner != getMachineId()
 
 proc remoteStrandError*(manifest: JsonNode): JsonNode =
   let owner = if manifest != nil and manifest.kind == JObject: manifest.getOrDefault("machine_id").getStr("unknown") else: "unknown"
   let tid = if manifest != nil and manifest.kind == JObject: manifest.getOrDefault("task_id").getStr(manifest.getOrDefault("id").getStr("unknown")) else: "unknown"
   let sp = if manifest != nil and manifest.kind == JObject: manifest.getOrDefault("strand_path").getStr("") else: ""
-  let msg = "remote_strand_owner: Strand '" & tid & "' belongs to remote machine '" & owner & "' (path '" & sp & "' is not present on local host '" & getMachineId() & "')."
+  let msg = "remote_strand_owner: Strand '" & tid & "' belongs to remote machine '" & owner & "' (local host is '" & getMachineId() & "')."
   result = newJObject()
   result["status"] = %"remote_strand_owner"
   result["task_id"] = %tid

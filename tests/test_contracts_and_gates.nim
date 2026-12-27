@@ -2601,6 +2601,13 @@ id = "acme/widget-explicit"
       # Switch local host to Host A for safety guard checks
       putEnv("VINE_MACHINE_ID", hostA)
 
+      # Strict remote ownership: machine_id != getMachineId() is remote even if path exists locally
+      check dirExists(repo)
+      check isRemoteStrand(%*{"machine_id": hostB, "strand_path": repo}, repo) == true
+      check isRemoteStrand(%*{"machine_id": hostA, "strand_path": repo}, repo) == false
+      check isRemoteStrand(%*{"machine_id": "", "strand_path": repo}, repo) == false
+      check isRemoteStrand(%*{"strand_path": repo}, repo) == false
+
       # 3. vine new on Host A with same task ID does NOT ghost-prune Host B's live strand
       let (_, ghostCode) = doStrandNew(
         taskId = tidB,
