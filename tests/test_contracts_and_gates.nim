@@ -2337,15 +2337,23 @@ shared_paths = ["src/registry.nim"]
       let origRhizoHost = getEnv("RHIZO_HOSTNAME")
       let origHostname = getEnv("HOSTNAME")
       let origHome = getEnv("HOME")
+      let origVineTlsCa = getEnv("VINE_REDIS_TLS_CA")
+      let origRhizoTlsCa = getEnv("RHIZO_REDIS_TLS_CA")
+      let origVineTlsInsecure = getEnv("VINE_REDIS_TLS_INSECURE")
+      let origRhizoTlsInsecure = getEnv("RHIZO_REDIS_TLS_INSECURE")
       defer:
-        putEnv("VINE_REDIS_URL", origVineUrl)
-        putEnv("RHIZO_REDIS_URL", origRhizoUrl)
-        putEnv("REDIS_URL", origRedisUrl)
-        putEnv("VINE_MACHINE_ID", origVineMid)
-        putEnv("RHIZO_MACHINE_ID", origRhizoMid)
-        putEnv("RHIZO_HOSTNAME", origRhizoHost)
-        putEnv("HOSTNAME", origHostname)
-        putEnv("HOME", origHome)
+        if origVineUrl.len > 0: putEnv("VINE_REDIS_URL", origVineUrl) else: delEnv("VINE_REDIS_URL")
+        if origRhizoUrl.len > 0: putEnv("RHIZO_REDIS_URL", origRhizoUrl) else: delEnv("RHIZO_REDIS_URL")
+        if origRedisUrl.len > 0: putEnv("REDIS_URL", origRedisUrl) else: delEnv("REDIS_URL")
+        if origVineMid.len > 0: putEnv("VINE_MACHINE_ID", origVineMid) else: delEnv("VINE_MACHINE_ID")
+        if origRhizoMid.len > 0: putEnv("RHIZO_MACHINE_ID", origRhizoMid) else: delEnv("RHIZO_MACHINE_ID")
+        if origRhizoHost.len > 0: putEnv("RHIZO_HOSTNAME", origRhizoHost) else: delEnv("RHIZO_HOSTNAME")
+        if origHostname.len > 0: putEnv("HOSTNAME", origHostname) else: delEnv("HOSTNAME")
+        if origHome.len > 0: putEnv("HOME", origHome) else: delEnv("HOME")
+        if origVineTlsCa.len > 0: putEnv("VINE_REDIS_TLS_CA", origVineTlsCa) else: delEnv("VINE_REDIS_TLS_CA")
+        if origRhizoTlsCa.len > 0: putEnv("RHIZO_REDIS_TLS_CA", origRhizoTlsCa) else: delEnv("RHIZO_REDIS_TLS_CA")
+        if origVineTlsInsecure.len > 0: putEnv("VINE_REDIS_TLS_INSECURE", origVineTlsInsecure) else: delEnv("VINE_REDIS_TLS_INSECURE")
+        if origRhizoTlsInsecure.len > 0: putEnv("RHIZO_REDIS_TLS_INSECURE", origRhizoTlsInsecure) else: delEnv("RHIZO_REDIS_TLS_INSECURE")
 
       delEnv("RHIZO_REDIS_URL")
       delEnv("REDIS_URL")
@@ -2376,6 +2384,23 @@ shared_paths = ["src/registry.nim"]
       check c3.username == ""
       check c3.password == "passonly"
       check c3.db == 0
+
+      # resolveRedisTlsOptions empty-string fallback and VINE_* precedence over RHIZO_*
+      delEnv("VINE_REDIS_TLS_CA")
+      delEnv("RHIZO_REDIS_TLS_CA")
+      delEnv("VINE_REDIS_TLS_INSECURE")
+      delEnv("RHIZO_REDIS_TLS_INSECURE")
+      check resolveRedisTlsOptions() == (caFile: "", insecure: false)
+
+      putEnv("VINE_REDIS_TLS_CA", "")
+      putEnv("RHIZO_REDIS_TLS_CA", "/etc/ssl/rhizo-ca.pem")
+      putEnv("VINE_REDIS_TLS_INSECURE", "")
+      putEnv("RHIZO_REDIS_TLS_INSECURE", "1")
+      check resolveRedisTlsOptions() == (caFile: "/etc/ssl/rhizo-ca.pem", insecure: true)
+
+      putEnv("VINE_REDIS_TLS_CA", "/etc/ssl/vine-ca.pem")
+      putEnv("VINE_REDIS_TLS_INSECURE", "0")
+      check resolveRedisTlsOptions() == (caFile: "/etc/ssl/vine-ca.pem", insecure: false)
 
       # getMachineId persists UUID when hostname is empty / localhost (and loadOrCreatePersistedMachineId works on any host)
       let fakeHome = testTmpDir / "fake_home_mid"

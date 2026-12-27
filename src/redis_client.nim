@@ -315,6 +315,16 @@ proc readRespResponse*(sock: Socket, timeoutMs: int = -1): JsonNode =
   else:
     return %line
 
+proc resolveRedisTlsOptions*(): tuple[caFile: string, insecure: bool] =
+  var caFile = getEnv("VINE_REDIS_TLS_CA", "").strip()
+  if caFile.len == 0:
+    caFile = getEnv("RHIZO_REDIS_TLS_CA", "").strip()
+  var insecureRaw = getEnv("VINE_REDIS_TLS_INSECURE", "").strip()
+  if insecureRaw.len == 0:
+    insecureRaw = getEnv("RHIZO_REDIS_TLS_INSECURE", "").strip()
+  let insecure = insecureRaw == "1"
+  return (caFile: caFile, insecure: insecure)
+
 proc executeRawRedis*(args: openArray[string]): JsonNode =
   let cfg = loadRedisConfig()
   var sock = newSocket()
@@ -324,10 +334,9 @@ proc executeRawRedis*(args: openArray[string]): JsonNode =
     except CatchableError: discard
     if cfg.tls:
       when defined(ssl):
-        let caFile = getEnv("VINE_REDIS_TLS_CA", getEnv("RHIZO_REDIS_TLS_CA", "")).strip()
-        let insecure = getEnv("VINE_REDIS_TLS_INSECURE", "").strip().toLowerAscii in ["1", "true", "yes"]
-        let verifyMode = if insecure: CVerifyNone else: CVerifyPeer
-        let ctx = newContext(verifyMode = verifyMode, caFile = caFile)
+        let tlsCfg = resolveRedisTlsOptions()
+        let verifyMode = if tlsCfg.insecure: CVerifyNone else: CVerifyPeer
+        let ctx = newContext(verifyMode = verifyMode, caFile = tlsCfg.caFile)
         ctx.wrapConnectedSocket(sock, handshakeAsClient, cfg.host)
       else:
         try: sock.close()

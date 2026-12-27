@@ -304,8 +304,8 @@ suite "Vine Strand Lifecycle Notifications & Multicast Suite":
     let origVineUrl = getEnv("VINE_REDIS_URL")
     let origRhizoUrl = getEnv("RHIZO_REDIS_URL")
     defer:
-      putEnv("VINE_REDIS_URL", origVineUrl)
-      putEnv("RHIZO_REDIS_URL", origRhizoUrl)
+      if origVineUrl.len > 0: putEnv("VINE_REDIS_URL", origVineUrl) else: delEnv("VINE_REDIS_URL")
+      if origRhizoUrl.len > 0: putEnv("RHIZO_REDIS_URL", origRhizoUrl) else: delEnv("RHIZO_REDIS_URL")
 
     delEnv("RHIZO_REDIS_URL")
     delEnv("VINE_REDIS_URL")

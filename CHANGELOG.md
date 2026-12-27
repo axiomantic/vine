@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Multi-Host Cluster Foundation (`config.nims`, `src/redis_client.nim`, `scripts/strand.lua`, `src/strand.nim`, `src/gate.nim`, `src/weave.nim`, `src/notify.nim`, `src/vine.nim`, `tests/test_contracts_and_gates.nim`)**:
-  - Enabled `-d:ssl` in `config.nims` and added TLS (`rediss://`, `valkeys://`, SNI, `CVerifyPeer` default, `VINE_REDIS_TLS_CA` / `RHIZO_REDIS_TLS_CA`, `VINE_REDIS_TLS_INSECURE`) and ACL `AUTH <username> <password>` support in `loadRedisConfig` / `executeRawRedis`, plus `getRedisTimeUnix()` backed by Redis `TIME`.
+  - Enabled `-d:ssl` in `config.nims` and added TLS (`rediss://`, `valkeys://`, SNI, `CVerifyPeer` default, `VINE_REDIS_TLS_CA` / `RHIZO_REDIS_TLS_CA`, `VINE_REDIS_TLS_INSECURE=1` / `RHIZO_REDIS_TLS_INSECURE=1`) and ACL `AUTH <username> <password>` support in `loadRedisConfig` / `resolveRedisTlsOptions` / `executeRawRedis`, plus `getRedisTimeUnix()` backed by Redis `TIME`.
   - Updated `getMachineId()` to persist a generated UUIDv4 in `~/.config/vine/machine_id` (temp-dir fallback) when the hostname is empty or `localhost`.
   - Added `normalizeRepoUrl`, `resolveRepoId` (priority: `vine.toml` `[repo] id` / `repo_id` → normalized `origin` URL → first sorted root commit SHA), and shared `isSameRepo` / Lua `is_same_repo` replacing all 7 `canonical_repo` path equality checks (falling back to `canonical_repo` only for legacy hashes without `repo_id`).
   - Added `repo_id` persistence to `create` / `get` / `list` in `scripts/strand.lua` and offline fallback, and dropped bare `strand_path` writes/deletes in `strands:by_path` (strictly `machine_id:strand_path`; bare key read only when `machine_id` is empty).
