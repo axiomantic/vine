@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Strict Remote Strand Ownership (`src/redis_client.nim`, `tests/test_contracts_and_gates.nim`)**: Removed the `dirExists` loophole from `isRemoteStrand` so any strand with a non-empty `machine_id` differing from `getMachineId()` is always treated as remote even when its path exists on local disk, and tightened `remoteStrandError` wording accordingly.
 - Isolated `VINE_REDIS_PREFIX` in legacy test suites (`tests/test_changelog_gate.nim`, `tests/test_gate_advanced.nim`, `tests/test_notify.nim`, `tests/test_submit_atomic.nim`, `tests/test_vine_tripwire.nim`) so hardcoded test strand IDs never collide with stale cross-host records in shared Redis.
 
+### Changed
+- **Risk-Driven Pillar 5 Boundary (`src/gate.nim`, `skills/vine/SKILL.md`, `SKILL.md`, `skills/vine/references/cli_and_sop.md`)**: Scoped Pillar 5 (Structural Assertion Rigor) in `Key3AuditRubric` and Vine skill documentation strictly to tests guarding real runtime behavior or wire/schema/security contracts, prohibiting test demands for non-behavioral edits and rejecting prose-policing, proof-of-edit, constant-mirroring, and mock-call echo tests as `CRIT-TEST-BLOAT`.
+
 ## [0.2.36] - 2026-12-17
 
 ### Added
