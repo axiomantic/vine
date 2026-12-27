@@ -5,7 +5,7 @@
 import std/[os, osproc, strutils, json, unittest]
 import tripwire
 import tripwire/plugins/osproc as nfos
-import notify, gate, weave, config, strand
+import notify, gate, weave, config, strand, redis_client
 import ./test_helpers
 
 var testRepoCounter = 0
@@ -229,6 +229,19 @@ suite "Vine Strand Lifecycle Notifications & Multicast Suite":
     sandbox:
       allow(nfos.osprocPluginInstance)
 
+      let origPrefixEnv = getEnv("VINE_REDIS_PREFIX")
+      let testPrefix = "test_vine_notify_" & $getCurrentProcessId() & ":"
+      putEnv("VINE_REDIS_PREFIX", testPrefix)
+      defer:
+        if isRedisAvailable():
+          let keysNode = executeRawRedis(["KEYS", testPrefix & "*"])
+          if keysNode != nil and keysNode.kind == JArray and keysNode.len > 0:
+            var delArgs = @["DEL"]
+            for k in keysNode:
+              if k.kind == JString: delArgs.add(k.getStr())
+            if delArgs.len > 1: discard executeRawRedis(delArgs)
+        if origPrefixEnv.len > 0: putEnv("VINE_REDIS_PREFIX", origPrefixEnv) else: delEnv("VINE_REDIS_PREFIX")
+
       let repo = createTestGitRepo("vine_strand_orch_test")
       defer:
         try: setCurrentDir(initialWorkingDir)
@@ -286,3 +299,21 @@ suite "Vine Strand Lifecycle Notifications & Multicast Suite":
       # Negative control: assert it does NOT contain the old pattern "<repoName>-orchestrator"
       let repoBase = repo.splitPath.tail
       check strandDotJson2["orchestrator"].getStr() != (repoBase & "-orchestrator")
+
+  test "rhizoEnvPrefix propagates VINE_REDIS_URL to RHIZO_REDIS_URL when unset":
+    let origVineUrl = getEnv("VINE_REDIS_URL")
+    let origRhizoUrl = getEnv("RHIZO_REDIS_URL")
+    defer:
+      putEnv("VINE_REDIS_URL", origVineUrl)
+      putEnv("RHIZO_REDIS_URL", origRhizoUrl)
+
+    delEnv("RHIZO_REDIS_URL")
+    delEnv("VINE_REDIS_URL")
+    check rhizoEnvPrefix() == ""
+
+    putEnv("VINE_REDIS_URL", "rediss://u:p@redis.mesh:6380/1")
+    check rhizoEnvPrefix().contains("RHIZO_REDIS_URL=")
+    check rhizoEnvPrefix().contains("rediss://u:p@redis.mesh:6380/1")
+
+    putEnv("RHIZO_REDIS_URL", "redis://override:6379/0")
+    check rhizoEnvPrefix() == ""

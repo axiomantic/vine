@@ -4,7 +4,7 @@
 import tripwire
 import tripwire/plugins/osproc as nfos
 import std/[os, osproc, strutils, json, unittest]
-import strand, gate, notify, config, crypto, process
+import strand, gate, notify, config, crypto, process, redis_client
 import ./test_helpers
 
 var testRepoCounter = 0
@@ -26,10 +26,26 @@ proc createTestGitRepo(prefix: string): string =
   return repo
 
 suite "Vine Atomic Submit (--commit & --listen) Suite":
+  let origVinePrefix = getEnv("VINE_REDIS_PREFIX")
+  let origRhizoPrefix = getEnv("RHIZO_REDIS_PREFIX")
+  let suitePrefix = "test_vine_submit_" & $getCurrentProcessId() & ":"
+
+  setup:
+    putEnv("VINE_REDIS_PREFIX", suitePrefix)
+    putEnv("RHIZO_REDIS_PREFIX", suitePrefix)
 
   teardown:
     try: setCurrentDir(initialWorkingDir)
     except CatchableError: discard
+    if isRedisAvailable():
+      let keysNode = executeRawRedis(["KEYS", suitePrefix & "*"])
+      if keysNode != nil and keysNode.kind == JArray and keysNode.len > 0:
+        var delArgs = @["DEL"]
+        for k in keysNode:
+          if k.kind == JString: delArgs.add(k.getStr())
+        if delArgs.len > 1: discard executeRawRedis(delArgs)
+    if origVinePrefix.len > 0: putEnv("VINE_REDIS_PREFIX", origVinePrefix) else: delEnv("VINE_REDIS_PREFIX")
+    if origRhizoPrefix.len > 0: putEnv("RHIZO_REDIS_PREFIX", origRhizoPrefix) else: delEnv("RHIZO_REDIS_PREFIX")
 
   test "Atomic submit with --commit auto-stages and commits dirty working tree":
     sandbox:

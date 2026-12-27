@@ -95,11 +95,8 @@ local function mirror_strand_full(src_pfx, dst_pfx, strand_id)
     local sp = meta[3] or ""
     local mid = meta[4] or ""
     update_strand_state_for_prefix(dst_pfx, strand_id, nil, st, proj)
-    if sp ~= "" then
-        if mid ~= "" then
-            redis.call('HSET', dst_pfx .. "strands:by_path", mid .. ":" .. sp, strand_id)
-        end
-        redis.call('HSET', dst_pfx .. "strands:by_path", sp, strand_id)
+    if sp ~= "" and mid ~= "" then
+        redis.call('HSET', dst_pfx .. "strands:by_path", mid .. ":" .. sp, strand_id)
     end
 end
 
@@ -133,11 +130,8 @@ local function ensure_strand_loaded(strand_id)
             local sp = meta[3] or ""
             local mid = meta[4] or ""
             update_strand_state_for_prefix(prefix, strand_id, nil, st, proj)
-            if sp ~= "" then
-                if mid ~= "" then
-                    redis.call('HSET', prefix .. "strands:by_path", mid .. ":" .. sp, strand_id)
-                end
-                redis.call('HSET', prefix .. "strands:by_path", sp, strand_id)
+            if sp ~= "" and mid ~= "" then
+                redis.call('HSET', prefix .. "strands:by_path", mid .. ":" .. sp, strand_id)
             end
             return true
         end
@@ -422,6 +416,18 @@ local function is_inactive_state(st)
     return u == "WOVEN" or u == "MERGED" or u == "WEAVED" or u == "CLOSED" or u == "ABANDONED"
 end
 
+local function is_same_repo(a_repo_id, a_canon, b_repo_id, b_canon, a_proj, b_proj)
+    local ar = string.lower(a_repo_id or "")
+    local br = string.lower(b_repo_id or "")
+    if ar ~= "" and br ~= "" then
+        return ar == br
+    end
+    if a_canon and a_canon ~= "" and b_canon and b_canon ~= "" then
+        return a_canon == b_canon
+    end
+    return string.lower(a_proj or "") == string.lower(b_proj or "")
+end
+
 --------------------------------------------------------------------------------
 -- 1. ACTION: create
 -- ARGV[3]: strand_id
@@ -444,6 +450,7 @@ end
 -- ARGV[20]: build_command (optional)
 -- ARGV[21]: seed_id (optional)
 -- ARGV[22]: shared_paths (optional JSON array or comma-separated)
+-- ARGV[23]: repo_id (optional normalized repository identity)
 --------------------------------------------------------------------------------
 if action == "create" then
     local strand_id = string.lower(ARGV[3] or "")
@@ -482,6 +489,7 @@ if action == "create" then
     local build_command = ARGV[20] or ""
     local seed_id = ARGV[21] or ""
     local shared_raw = ARGV[22] or ""
+    local repo_id = string.lower(ARGV[23] or "")
 
     local owned_list, owned_err = parse_pattern_list(owned_raw)
     if not owned_list then
@@ -513,18 +521,14 @@ if action == "create" then
                     checked_sids[sid_low] = true
                     local sk = pfx .. "strand:" .. sid_low
                     if redis.call('EXISTS', sk) == 1 then
-                        local smeta = redis.call('HMGET', sk, "state", "parent_branch", "base_branch", "project", "canonical_repo", "owned_paths", "shared_paths")
+                        local smeta = redis.call('HMGET', sk, "state", "parent_branch", "base_branch", "project", "canonical_repo", "owned_paths", "shared_paths", "repo_id")
                         local sst = smeta[1] or ""
                         if not is_inactive_state(sst) then
                             local sparent = non_empty(smeta[2], smeta[3] or "main")
                             local sproj = string.lower(smeta[4] or "")
                             local scanon = smeta[5] or ""
-                            local same_repo = false
-                            if canonical_repo ~= "" and scanon ~= "" then
-                                same_repo = (scanon == canonical_repo)
-                            else
-                                same_repo = (sproj == project)
-                            end
+                            local srepo_id = smeta[8] or ""
+                            local same_repo = is_same_repo(repo_id, canonical_repo, srepo_id, scanon, project, sproj)
                             if same_repo and sparent == parent_branch and smeta[6] and smeta[6] ~= "" then
                                 local sib_owned = parse_pattern_list(smeta[6])
                                 local sib_shared = parse_pattern_list(smeta[7] or "") or {}
@@ -570,6 +574,7 @@ if action == "create" then
         "orchestrator", orchestrator,
         "created_by", created_by,
         "canonical_repo", canonical_repo,
+        "repo_id", repo_id,
         "machine_id", machine_id,
         "tool", tool,
         "owned_paths", owned_json,
@@ -597,11 +602,8 @@ if action == "create" then
         "audit_ticket_hash", ""
     )
 
-    if strand_path and strand_path ~= "" then
-        if machine_id and machine_id ~= "" then
-            redis.call('HSET', prefix .. "strands:by_path", machine_id .. ":" .. strand_path, strand_id)
-        end
-        redis.call('HSET', prefix .. "strands:by_path", strand_path, strand_id)
+    if strand_path and strand_path ~= "" and machine_id and machine_id ~= "" then
+        redis.call('HSET', prefix .. "strands:by_path", machine_id .. ":" .. strand_path, strand_id)
     end
 
     update_strand_state(strand_id, prev_state, "PROVISIONED", project)
@@ -628,6 +630,7 @@ if action == "create" then
         orig_base_commit = base_commit,
         author = author,
         author_pubkey = author_pubkey,
+        repo_id = repo_id,
         machine_id = machine_id,
         tool = tool,
         owned_paths = owned_json,
@@ -1029,11 +1032,8 @@ elseif action == "weave" then
 
     local old_path = redis.call('HGET', strand_key, "strand_path") or ""
     local old_mach = redis.call('HGET', strand_key, "machine_id") or ""
-    if old_path ~= "" then
-        if old_mach ~= "" then
-            redis.call('HDEL', prefix .. "strands:by_path", old_mach .. ":" .. old_path)
-        end
-        redis.call('HDEL', prefix .. "strands:by_path", old_path)
+    if old_path ~= "" and old_mach ~= "" then
+        redis.call('HDEL', prefix .. "strands:by_path", old_mach .. ":" .. old_path)
     end
 
     redis.call('HSET', strand_key,
@@ -1049,11 +1049,8 @@ elseif action == "weave" then
 
     local dst_pfx = get_mirror_target_prefix(strand_id)
     if dst_pfx then
-        if old_path ~= "" then
-            if old_mach ~= "" then
-                redis.call('HDEL', dst_pfx .. "strands:by_path", old_mach .. ":" .. old_path)
-            end
-            redis.call('HDEL', dst_pfx .. "strands:by_path", old_path)
+        if old_path ~= "" and old_mach ~= "" then
+            redis.call('HDEL', dst_pfx .. "strands:by_path", old_mach .. ":" .. old_path)
         end
         mirror_strand_fields(strand_id, current_state, "WOVEN", project, {
             state = "WOVEN",
@@ -1081,6 +1078,7 @@ elseif action == "weave" then
 --------------------------------------------------------------------------------
 elseif action == "get" then
     local query = ARGV[3] or ""
+    local machine_id = ARGV[4] or ""
     if query == "" then
         return redis.error_reply("ERR: Missing strand_id")
     end
@@ -1088,7 +1086,12 @@ elseif action == "get" then
     local strand_id = string.lower(query)
     local strand_key = prefix .. "strand:" .. strand_id
     if redis.call('EXISTS', strand_key) == 0 then
-        local sid = redis.call('HGET', prefix .. "strands:by_path", query)
+        local sid = nil
+        if machine_id ~= "" then
+            sid = redis.call('HGET', prefix .. "strands:by_path", machine_id .. ":" .. query)
+        else
+            sid = redis.call('HGET', prefix .. "strands:by_path", query)
+        end
         if sid and sid ~= "" then
             strand_id = string.lower(sid)
             strand_key = prefix .. "strand:" .. strand_id
@@ -1099,7 +1102,12 @@ elseif action == "get" then
         local alt_pfx = (prefix ~= "vine:") and "vine:" or "rhizo:"
         local alt_key = alt_pfx .. "strand:" .. strand_id
         if (redis.call('HGET', alt_key, "state") or "") == "" then
-            local sid = redis.call('HGET', alt_pfx .. "strands:by_path", query)
+            local sid = nil
+            if machine_id ~= "" then
+                sid = redis.call('HGET', alt_pfx .. "strands:by_path", machine_id .. ":" .. query)
+            else
+                sid = redis.call('HGET', alt_pfx .. "strands:by_path", query)
+            end
             if sid and sid ~= "" then
                 strand_id = string.lower(sid)
                 alt_key = alt_pfx .. "strand:" .. strand_id
@@ -1176,8 +1184,7 @@ elseif action == "resolve_path" then
     local strand_id = nil
     if machine_id ~= "" then
         strand_id = redis.call('HGET', prefix .. "strands:by_path", machine_id .. ":" .. path)
-    end
-    if not strand_id or strand_id == "" then
+    else
         strand_id = redis.call('HGET', prefix .. "strands:by_path", path)
     end
 
@@ -1185,8 +1192,7 @@ elseif action == "resolve_path" then
         local alt_pfx = (prefix ~= "vine:") and "vine:" or "rhizo:"
         if machine_id ~= "" then
             strand_id = redis.call('HGET', alt_pfx .. "strands:by_path", machine_id .. ":" .. path)
-        end
-        if not strand_id or strand_id == "" then
+        else
             strand_id = redis.call('HGET', alt_pfx .. "strands:by_path", path)
         end
         if strand_id and strand_id ~= "" then
@@ -1330,11 +1336,8 @@ elseif action == "prune" or action == "delete" then
         if project ~= "" then
             redis.call('SREM', pfx .. "strands:project:" .. string.lower(project), strand_id)
         end
-        if old_path ~= "" then
-            if old_mach ~= "" then
-                redis.call('HDEL', pfx .. "strands:by_path", old_mach .. ":" .. old_path)
-            end
-            redis.call('HDEL', pfx .. "strands:by_path", old_path)
+        if old_path ~= "" and old_mach ~= "" then
+            redis.call('HDEL', pfx .. "strands:by_path", old_mach .. ":" .. old_path)
         end
         redis.call('DEL', sk)
         return true, project
@@ -1400,8 +1403,14 @@ elseif action == "inspect" then
     end
 
     local strand_key = prefix .. "strand:" .. strand_id
+    local insp_machine = ARGV[5] or ""
     if redis.call('EXISTS', strand_key) == 0 then
-        local sid = redis.call('HGET', prefix .. "strands:by_path", ARGV[3] or "")
+        local sid = nil
+        if insp_machine ~= "" then
+            sid = redis.call('HGET', prefix .. "strands:by_path", insp_machine .. ":" .. (ARGV[3] or ""))
+        else
+            sid = redis.call('HGET', prefix .. "strands:by_path", ARGV[3] or "")
+        end
         if sid and sid ~= "" then
             strand_id = string.lower(sid)
             strand_key = prefix .. "strand:" .. strand_id

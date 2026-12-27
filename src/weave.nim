@@ -43,8 +43,12 @@ proc doBraidWeave*(
   var manifest = findStrandManifest(if strandDirParam.len > 0: strandDirParam else: branchParam)
   if manifest == nil and strandDirParam.len == 0:
     manifest = findStrandManifest(strandDir)
-  if manifest != nil and manifest.hasKey("strand_path") and dirExists(manifest["strand_path"].getStr):
-    strandDir = manifest["strand_path"].getStr.normalizedPath
+  if manifest != nil:
+    let mPath = manifest.getOrDefault("strand_path").getStr("")
+    if isRemoteStrand(manifest, mPath):
+      return (remoteStrandError(manifest), 1)
+    if mPath.len > 0 and dirExists(mPath):
+      strandDir = mPath.normalizedPath
 
   let branchParamIsValidNonTrunk = branchParam.len > 0 and branchParam notin ["main", "master", "HEAD"] and
     execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse --verify --quiet " & quoteShell(branchParam)).exitCode == 0
@@ -131,6 +135,8 @@ proc doBraidWeave*(
         errObj["message"] = %("Epic Integration Gate failed: cannot query child strands in Redis: " & redisList["error"].getStr())
         return (errObj, ExitGateEpicIntegration)
       var unwovenChildren: seq[string] = @[]
+      let myRepoId = if manifest != nil and manifest.getOrDefault("repo_id").getStr("").len > 0: manifest.getOrDefault("repo_id").getStr("")
+                     else: resolveRepoId(canonicalRepo)
       if redisList.hasKey("strands") and redisList["strands"].kind == JArray:
         for s in redisList["strands"]:
           let sid = s.getOrDefault("id").getStr(s.getOrDefault("task_id").getStr(""))
@@ -138,8 +144,8 @@ proc doBraidWeave*(
           if sst in ["WOVEN", "MERGED", "WEAVED", "CLOSED", "ABANDONED"]: continue
           let sParent = s.getOrDefault("parent_branch").getStr(s.getOrDefault("base_branch").getStr(""))
           let sCanon = s.getOrDefault("canonical_repo").getStr("")
-          let sameRepo = if sCanon.len > 0: canonicalizePath(sCanon) == canonicalizePath(canonicalRepo)
-                         else: s.getOrDefault("project").getStr("").toLowerAscii == projectName.toLowerAscii
+          let sRepoId = s.getOrDefault("repo_id").getStr("")
+          let sameRepo = isSameRepo(myRepoId, canonicalRepo, sRepoId, sCanon, projectName, s.getOrDefault("project").getStr(""))
           if sameRepo and sParent == branch:
             unwovenChildren.add(sid & " (" & sst & ")")
       if unwovenChildren.len > 0 and not force:
@@ -508,7 +514,7 @@ proc doBraidWeave*(
     discard weaveStrandRedis(tid, headSha, byAgent, allowUnaudited = (allowUnaudited or force))
     if findExe("rhizo").len > 0:
       let gateToken = if manifest != nil: manifest.getOrDefault("gate_token").getStr("") else: ""
-      discard execCmdEx("rhizo task complete " & quoteShell(tid) & " --worker orchestrator --gate-token " & quoteShell(gateToken))
+      discard execCmdEx(rhizoEnvPrefix() & "rhizo task complete " & quoteShell(tid) & " --worker orchestrator --gate-token " & quoteShell(gateToken))
 
   let customTestUsedOnManifest = manifest != nil and (
     manifest.getOrDefault("custom_test_used").getStr("") == "true" or

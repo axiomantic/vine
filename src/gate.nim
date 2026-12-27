@@ -1232,6 +1232,8 @@ proc computeMergeForensics*(
       let effectiveSharedPaths = if mySharedParsed.ok: mySharedParsed.patterns else: repoSharedPaths
       if effectiveSharedPaths.len > 0:
         let canonicalRepoDir = manifest.getOrDefault("canonical_repo").getStr("")
+        let myRepoId = if manifest.getOrDefault("repo_id").getStr("").len > 0: manifest.getOrDefault("repo_id").getStr("")
+                       else: resolveRepoId(strandDir)
         let redisSibList = listStrandsRedis("", effProj)
         if redisSibList != nil and redisSibList.kind == JObject and redisSibList.hasKey("strands") and redisSibList["strands"].kind == JArray:
           for s in redisSibList["strands"]:
@@ -1240,8 +1242,8 @@ proc computeMergeForensics*(
             let sst = s.getOrDefault("state").getStr(s.getOrDefault("status").getStr("")).toUpperAscii
             if sst in ["WOVEN", "MERGED", "WEAVED", "CLOSED", "ABANDONED"]: continue
             let sibCanon = s.getOrDefault("canonical_repo").getStr("")
-            let sameRepo = if sibCanon.len > 0 and canonicalRepoDir.len > 0: canonicalizePath(sibCanon) == canonicalizePath(canonicalRepoDir)
-                           else: s.getOrDefault("project").getStr("").toLowerAscii == effProj.toLowerAscii
+            let sibRepoId = s.getOrDefault("repo_id").getStr("")
+            let sameRepo = isSameRepo(myRepoId, canonicalRepoDir, sibRepoId, sibCanon, effProj, s.getOrDefault("project").getStr(""))
             if not sameRepo: continue
             let sibParent = s.getOrDefault("parent_branch").getStr(s.getOrDefault("base_branch").getStr("main"))
             if sibParent != effParent: continue
@@ -1565,8 +1567,12 @@ proc doBraidGate*(
   var manifest = findStrandManifest(if strandDirParam.len > 0: strandDirParam else: branchParam)
   if manifest == nil and strandDirParam.len == 0:
     manifest = findStrandManifest(strandDir)
-  if manifest != nil and manifest.hasKey("strand_path") and dirExists(manifest["strand_path"].getStr):
-    strandDir = manifest["strand_path"].getStr.normalizedPath
+  if manifest != nil:
+    let mPath = manifest.getOrDefault("strand_path").getStr("")
+    if isRemoteStrand(manifest, mPath):
+      return (remoteStrandError(manifest), 1)
+    if mPath.len > 0 and dirExists(mPath):
+      strandDir = mPath.normalizedPath
 
   if manifest == nil and strandDirParam.len == 0:
     let (bOut, bCode) = execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse --abbrev-ref HEAD")
@@ -1830,6 +1836,8 @@ proc doBraidGate*(
                                let absC = if isAbsolute(rawC): rawC.normalizedPath else: (strandDir / rawC).normalizedPath
                                if absC.splitPath.tail == ".git": absC.parentDir() else: ""
                              else: ""
+    let myRepoId = if manifest != nil and manifest.getOrDefault("repo_id").getStr("").len > 0: manifest.getOrDefault("repo_id").getStr("")
+                   else: resolveRepoId(strandDir)
     let redisList = listStrandsRedis("", projectName)
     if redisList != nil and redisList.kind == JObject:
       if redisList.hasKey("error"):
@@ -1847,8 +1855,8 @@ proc doBraidGate*(
           let sst = s.getOrDefault("state").getStr(s.getOrDefault("status").getStr("")).toUpperAscii
           if sst in ["WOVEN", "MERGED", "WEAVED", "CLOSED", "ABANDONED"]: continue
           let sibCanon = s.getOrDefault("canonical_repo").getStr("")
-          let sameRepo = if sibCanon.len > 0 and canonicalRepoDir.len > 0: canonicalizePath(sibCanon) == canonicalizePath(canonicalRepoDir)
-                         else: s.getOrDefault("project").getStr("").toLowerAscii == projectName.toLowerAscii
+          let sibRepoId = s.getOrDefault("repo_id").getStr("")
+          let sameRepo = isSameRepo(myRepoId, canonicalRepoDir, sibRepoId, sibCanon, projectName, s.getOrDefault("project").getStr(""))
           if not sameRepo: continue
           let sibParent = s.getOrDefault("parent_branch").getStr(s.getOrDefault("base_branch").getStr("main"))
           if sibParent != effectiveEpic: continue
@@ -1999,6 +2007,8 @@ proc doBraidGate*(
                                let absC = if isAbsolute(rawC): rawC.normalizedPath else: (strandDir / rawC).normalizedPath
                                if absC.splitPath.tail == ".git": absC.parentDir() else: ""
                              else: ""
+    let myRepoId = if manifest != nil and manifest.getOrDefault("repo_id").getStr("").len > 0: manifest.getOrDefault("repo_id").getStr("")
+                   else: resolveRepoId(strandDir)
     let redisSibList = listStrandsRedis("", projectName)
     if redisSibList != nil and redisSibList.kind == JObject and redisSibList.hasKey("strands") and redisSibList["strands"].kind == JArray:
       for s in redisSibList["strands"]:
@@ -2007,8 +2017,8 @@ proc doBraidGate*(
         let sst = s.getOrDefault("state").getStr(s.getOrDefault("status").getStr("")).toUpperAscii
         if sst in ["WOVEN", "MERGED", "WEAVED", "CLOSED", "ABANDONED"]: continue
         let sibCanon = s.getOrDefault("canonical_repo").getStr("")
-        let sameRepo = if sibCanon.len > 0 and canonicalRepoDir.len > 0: canonicalizePath(sibCanon) == canonicalizePath(canonicalRepoDir)
-                       else: s.getOrDefault("project").getStr("").toLowerAscii == projectName.toLowerAscii
+        let sibRepoId = s.getOrDefault("repo_id").getStr("")
+        let sameRepo = isSameRepo(myRepoId, canonicalRepoDir, sibRepoId, sibCanon, projectName, s.getOrDefault("project").getStr(""))
         if not sameRepo: continue
         let sibParent = s.getOrDefault("parent_branch").getStr(s.getOrDefault("base_branch").getStr("main"))
         if sibParent != effectiveEpic: continue
@@ -2698,8 +2708,12 @@ proc doStrandSubmit*(
     return (errObj, 1)
   var strandDir = if strandDirParam.len > 0: strandDirParam.normalizedPath else: getCurrentDir()
   var manifest = findStrandManifest(if strandDirParam.len > 0: strandDirParam else: strandDir)
-  if manifest != nil and manifest.hasKey("strand_path") and dirExists(manifest["strand_path"].getStr):
-    strandDir = manifest["strand_path"].getStr.normalizedPath
+  if manifest != nil:
+    let mPath = manifest.getOrDefault("strand_path").getStr("")
+    if isRemoteStrand(manifest, mPath):
+      return (remoteStrandError(manifest), 1)
+    if mPath.len > 0 and dirExists(mPath):
+      strandDir = mPath.normalizedPath
 
   if manifest == nil:
     let (bOut, bCode) = execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse --abbrev-ref HEAD")
@@ -2876,8 +2890,11 @@ proc doStrandAuditInspect*(
     return (errObj, 1)
 
   let tid = manifest.getOrDefault("task_id").getStr(manifest.getOrDefault("id").getStr(taskIdParam))
-  if manifest.hasKey("strand_path") and dirExists(manifest["strand_path"].getStr):
-    strandDir = manifest["strand_path"].getStr.normalizedPath
+  let mPath = manifest.getOrDefault("strand_path").getStr("")
+  if isRemoteStrand(manifest, mPath):
+    return (remoteStrandError(manifest), 1)
+  if mPath.len > 0 and dirExists(mPath):
+    strandDir = mPath.normalizedPath
 
   let parentBranch = if baseRefParam.len > 0: baseRefParam
                      elif manifest.hasKey("parent_branch") and manifest["parent_branch"].getStr().len > 0: manifest["parent_branch"].getStr()
@@ -3044,8 +3061,12 @@ proc doStrandAudit*(
 
   var strandDir = if strandDirParam.len > 0: strandDirParam.normalizedPath else: getCurrentDir()
   var manifest = findStrandManifest(if strandDirParam.len > 0: strandDirParam else: strandDir)
-  if manifest != nil and manifest.hasKey("strand_path") and dirExists(manifest["strand_path"].getStr):
-    strandDir = manifest["strand_path"].getStr.normalizedPath
+  if manifest != nil:
+    let mPath = manifest.getOrDefault("strand_path").getStr("")
+    if isRemoteStrand(manifest, mPath):
+      return (remoteStrandError(manifest), 1)
+    if mPath.len > 0 and dirExists(mPath):
+      strandDir = mPath.normalizedPath
 
   if manifest == nil:
     var errObj = newJObject()
@@ -3058,6 +3079,9 @@ proc doStrandAudit*(
     let updated = getStrandRedis(tid)
     if updated != nil and updated.kind == JObject:
       manifest = updated
+      let upPath = manifest.getOrDefault("strand_path").getStr("")
+      if isRemoteStrand(manifest, upPath):
+        return (remoteStrandError(manifest), 1)
   let effProject = resolveProjectName(strandDir, manifest)
 
   case normAction

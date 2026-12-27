@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Multi-Host Cluster Foundation (`config.nims`, `src/redis_client.nim`, `scripts/strand.lua`, `src/strand.nim`, `src/gate.nim`, `src/weave.nim`, `src/notify.nim`, `src/vine.nim`, `tests/test_contracts_and_gates.nim`)**:
+  - Enabled `-d:ssl` in `config.nims` and added TLS (`rediss://`, `valkeys://`, SNI, `CVerifyPeer` default, `VINE_REDIS_TLS_CA` / `RHIZO_REDIS_TLS_CA`, `VINE_REDIS_TLS_INSECURE`) and ACL `AUTH <username> <password>` support in `loadRedisConfig` / `executeRawRedis`, plus `getRedisTimeUnix()` backed by Redis `TIME`.
+  - Updated `getMachineId()` to persist a generated UUIDv4 in `~/.config/vine/machine_id` (temp-dir fallback) when the hostname is empty or `localhost`.
+  - Added `normalizeRepoUrl`, `resolveRepoId` (priority: `vine.toml` `[repo] id` / `repo_id` → normalized `origin` URL → first sorted root commit SHA), and shared `isSameRepo` / Lua `is_same_repo` replacing all 7 `canonical_repo` path equality checks (falling back to `canonical_repo` only for legacy hashes without `repo_id`).
+  - Added `repo_id` persistence to `create` / `get` / `list` in `scripts/strand.lua` and offline fallback, and dropped bare `strand_path` writes/deletes in `strands:by_path` (strictly `machine_id:strand_path`; bare key read only when `machine_id` is empty).
+  - Added `isRemoteStrand` / `remoteStrandError` fail-closed guards (`remote_strand_owner`) across `doBraidGate`, `doStrandSubmit`, `doStrandAuditInspect`, `doStrandAudit`, and `doBraidWeave`, replacing silent fallbacks to local `cwd`/`HEAD`; skipped ghost-pruning remote strands in `doStrandNew`; filtered `doStrandPrune` to the local host with `--all-machines` Redis-only GC using Redis `TIME`; reported `"remote": true` and `machine_id` in `vine status` without running `git -C` on nonexistent paths; and propagated `VINE_REDIS_URL` to `RHIZO_REDIS_URL` via `rhizoEnvPrefix()` when invoking `rhizo` subprocesses.
+
+### Fixed
+- Isolated `VINE_REDIS_PREFIX` in legacy test suites (`tests/test_changelog_gate.nim`, `tests/test_gate_advanced.nim`, `tests/test_notify.nim`, `tests/test_submit_atomic.nim`, `tests/test_vine_tripwire.nim`) so hardcoded test strand IDs never collide with stale cross-host records in shared Redis.
+
 ## [0.2.36] - 2026-12-17
 
 ### Added

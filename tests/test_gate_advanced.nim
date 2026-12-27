@@ -35,10 +35,26 @@ proc createTestGitRepo(prefix: string): string =
   return repo
 
 suite "Vine Advanced Two-Key Gate & Timeout Rail Suite":
+  let origVinePrefix = getEnv("VINE_REDIS_PREFIX")
+  let origRhizoPrefix = getEnv("RHIZO_REDIS_PREFIX")
+  let suitePrefix = "test_vine_gate_adv_" & $getCurrentProcessId() & ":"
+
+  setup:
+    putEnv("VINE_REDIS_PREFIX", suitePrefix)
+    putEnv("RHIZO_REDIS_PREFIX", suitePrefix)
 
   teardown:
     try: setCurrentDir(initialWorkingDir)
     except CatchableError: discard
+    if isRedisAvailable():
+      let keysNode = executeRawRedis(["KEYS", suitePrefix & "*"])
+      if keysNode != nil and keysNode.kind == JArray and keysNode.len > 0:
+        var delArgs = @["DEL"]
+        for k in keysNode:
+          if k.kind == JString: delArgs.add(k.getStr())
+        if delArgs.len > 1: discard executeRawRedis(delArgs)
+    if origVinePrefix.len > 0: putEnv("VINE_REDIS_PREFIX", origVinePrefix) else: delEnv("VINE_REDIS_PREFIX")
+    if origRhizoPrefix.len > 0: putEnv("RHIZO_REDIS_PREFIX", origRhizoPrefix) else: delEnv("RHIZO_REDIS_PREFIX")
 
   test "Key 2 Green Mirage Elimination: fails when no tests detected unless allowNoTests is set":
     sandbox:

@@ -66,6 +66,22 @@ suite "Vine Pre-Weave Changelog Gate & 'vine changelog' Suite":
     sandbox:
       allow(nfos.osprocPluginInstance)
 
+      let origPrefixEnv = getEnv("VINE_REDIS_PREFIX")
+      let origRhizoPrefixEnv = getEnv("RHIZO_REDIS_PREFIX")
+      let testPrefix = "test_vine_cl_gate_" & $getCurrentProcessId() & ":"
+      putEnv("VINE_REDIS_PREFIX", testPrefix)
+      putEnv("RHIZO_REDIS_PREFIX", testPrefix)
+      defer:
+        if isRedisAvailable():
+          let keysNode = executeRawRedis(["KEYS", testPrefix & "*"])
+          if keysNode != nil and keysNode.kind == JArray and keysNode.len > 0:
+            var delArgs = @["DEL"]
+            for k in keysNode:
+              if k.kind == JString: delArgs.add(k.getStr())
+            if delArgs.len > 1: discard executeRawRedis(delArgs)
+        if origPrefixEnv.len > 0: putEnv("VINE_REDIS_PREFIX", origPrefixEnv) else: delEnv("VINE_REDIS_PREFIX")
+        if origRhizoPrefixEnv.len > 0: putEnv("RHIZO_REDIS_PREFIX", origRhizoPrefixEnv) else: delEnv("RHIZO_REDIS_PREFIX")
+
       let repo = getTempDir() / ("vine_gate_cl_repo_" & $getCurrentProcessId())
       removeDir(repo)
       createDir(repo)

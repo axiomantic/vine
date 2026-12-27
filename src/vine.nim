@@ -29,7 +29,7 @@ proc printHelp*() =
   echo "  vine sync [--dir <path>] [--base <ref>] [--parent <ref>] [--rebase]"
   echo "  vine weave [branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--force] [--force-retest] [--timeout <sec>] [--allow-no-tests] [--allow-no-changelog] [--allow-unaudited] [--test-command <cmd>] [--no-notify]"
   echo "  vine changelog [entry] [--dir <path>] [--section <sec>] [--epic <branch>] [--local] [--list] [--assemble] [--ensure-unreleased] [--check] [--json]"
-  echo "  vine prune [--repo <path>] [--max-age <hours>] [--apply]"
+  echo "  vine prune [--repo <path>] [--max-age <hours>] [--all-machines] [--apply]"
   echo "  vine update [--check] [--apply] [--skip <pkg@ver>] [--disable] [--enable] [--json]"
   echo "  vine guide <install|uninstall|check> [path]"
   echo "  vine config <init|show> [path]"
@@ -213,11 +213,12 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --json                Output structured JSON"
     return true
   of "prune":
-    echo "Usage: vine prune [--repo <path>] [--max-age <hours>] [--apply]"
+    echo "Usage: vine prune [--repo <path>] [--max-age <hours>] [--all-machines] [--apply]"
     echo ""
     echo "Options:"
     echo "  --repo <path>         Target repository directory"
     echo "  --max-age <hours>     Maximum workspace age before pruning (default: 48)"
+    echo "  --all-machines        Include remote-host strands (Redis-only GC; never deletes local dirs)"
     echo "  --apply               Apply pruning actions (default is dry-run)"
     return true
   of "update":
@@ -413,6 +414,9 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         echo "  Commits Behind: " & $res{"commits_behind"}.getInt(0)
         echo "  Dirty Files   : " & $res{"dirty_count"}.getInt(0)
         echo "  Strand Path   : " & res{"strand_path"}.getStr("")
+        if res.hasKey("machine_id") and res{"machine_id"}.getStr("").len > 0:
+          let remoteTag = if res{"remote"}.getBool(false): " [REMOTE]" else: ""
+          echo "  Machine       : " & res{"machine_id"}.getStr("") & remoteTag
         let rider = getUpdatePromptRider(Version, "vine")
         if rider.len > 0:
           echo ""
@@ -1245,10 +1249,12 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
     var repoDir = ""
     var maxAge = 24.0
     var dryRun = true
+    var allMachines = false
     var i = 1
     while i < args.len:
       let a = args[i]
       if a == "--apply": dryRun = false
+      elif a == "--all-machines": allMachines = true
       elif (a in ["--repo", "-r"]) and i + 1 < args.len:
         repoDir = args[i+1]; inc i
       elif a.startsWith("--repo="): repoDir = a[7..^1]
@@ -1261,10 +1267,10 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         except ValueError: discard
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine prune")
-        stderr.writeLine("Valid options: --repo (-r), --max-age, --apply")
+        stderr.writeLine("Valid options: --repo (-r), --max-age, --all-machines, --apply")
         quit(2)
       inc i
-    let res = doStrandPrune(repoDir, maxAge, dryRun)
+    let res = doStrandPrune(repoDir, maxAge, dryRun, allMachines)
     echo pretty(res)
 
   of "guide":

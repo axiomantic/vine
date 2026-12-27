@@ -3,6 +3,13 @@
 
 import std/[os, osproc, strutils, json]
 
+proc rhizoEnvPrefix*(): string =
+  if getEnv("RHIZO_REDIS_URL", "").strip().len == 0:
+    let vUrl = getEnv("VINE_REDIS_URL", "").strip()
+    if vUrl.len > 0:
+      return "RHIZO_REDIS_URL=" & quoteShell(vUrl) & " "
+  return ""
+
 proc isRhizoAvailable*(): bool =
   findExe("rhizo").len > 0
 
@@ -15,7 +22,7 @@ proc isAgentActive*(agentName: string): bool =
   if agentName.len == 0 or not isRhizoAvailable(): return false
 
   # First try exact codename query via rhizo who <agentName> --json
-  let (outp, code) = execCmdEx("rhizo who " & quoteShell(agentName) & " --json")
+  let (outp, code) = execCmdEx(rhizoEnvPrefix() & "rhizo who " & quoteShell(agentName) & " --json")
   if code == 0 and outp.strip().len > 0:
     try:
       let node = parseJson(outp)
@@ -38,7 +45,7 @@ proc isAgentActive*(agentName: string): bool =
       discard
 
   # Fallback to rhizo who --all --json in case exact query didn't match or failed
-  let (allOut, allCode) = execCmdEx("rhizo who --all --json")
+  let (allOut, allCode) = execCmdEx(rhizoEnvPrefix() & "rhizo who --all --json")
   if allCode == 0 and allOut.strip().len > 0:
     try:
       let roster = parseJson(allOut)
@@ -61,7 +68,7 @@ proc isOrchestratorActive*(orchestrator: string): bool =
 proc queryElectedLeader*(project: string): string =
   if project.len == 0 or not isRhizoAvailable(): return ""
   let role = "orchestrator:" & project
-  let cmd = "rhizo leader status " & quoteShell(role)
+  let cmd = rhizoEnvPrefix() & "rhizo leader status " & quoteShell(role)
   let (outp, code) = execCmdEx(cmd)
   if code == 0 and outp.strip().len > 0:
     try:
@@ -77,7 +84,7 @@ proc sendRhizoDirect*(target: string, subject: string, bodyJson: string, project
   let effSender = if sender.len > 0: sender
                   elif getEnv("RHIZO_AGENT_NAME").len > 0: getEnv("RHIZO_AGENT_NAME")
                   else: "system:vine"
-  var cmd = "RHIZO_AGENT_NAME=" & quoteShell(effSender) & " rhizo "
+  var cmd = rhizoEnvPrefix() & "RHIZO_AGENT_NAME=" & quoteShell(effSender) & " rhizo "
   if project.len > 0:
     cmd &= "--project " & quoteShell(project) & " "
   cmd &= "send --to " & quoteShell(target) & " --subject " & quoteShell(subject) & " --body " & quoteShell(bodyJson) & " --skip-gate"
@@ -90,7 +97,7 @@ proc sendRhizoMulticast*(project: string, subject: string, bodyJson: string, sen
   let effSender = if sender.len > 0: sender
                   elif getEnv("RHIZO_AGENT_NAME").len > 0: getEnv("RHIZO_AGENT_NAME")
                   else: "system:vine"
-  var cmd = "RHIZO_AGENT_NAME=" & quoteShell(effSender) & " rhizo "
+  var cmd = rhizoEnvPrefix() & "RHIZO_AGENT_NAME=" & quoteShell(effSender) & " rhizo "
   if project.len > 0:
     cmd &= "--project " & quoteShell(project) & " "
   cmd &= "broadcast --tags " & quoteShell(targetTag) & " --subject " & quoteShell(subject) & " --body " & quoteShell(bodyJson)
@@ -376,7 +383,7 @@ proc runRhizoListen*(author: string = "", project: string = ""): int =
   if not isRhizoAvailable():
     stderr.writeLine("[WARNING] rhizo CLI not found in PATH; cannot execute foreground listener")
     return 1
-  var cmd = "rhizo "
+  var cmd = rhizoEnvPrefix() & "rhizo "
   if project.len > 0:
     cmd &= "--project " & quoteShell(project) & " "
   cmd &= "listen"

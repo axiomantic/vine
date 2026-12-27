@@ -134,13 +134,17 @@ proc doStrandNew*(
     errObj["message"] = %("Strand directory already exists at: " & strandDir)
     return (errObj, 1)
 
-  # Prune ghost/stale strand record if its directory or canonical repo was deleted externally
+  # Prune ghost/stale strand record if its directory or canonical repo was deleted externally (same host or legacy record only)
   let existing = getStrandRedis(taskId)
   if existing != nil and (existing.hasKey("id") or existing.hasKey("task_id")):
-    let oldPath = existing.getOrDefault("strand_path").getStr("")
-    let oldCanon = existing.getOrDefault("canonical_repo").getStr("")
-    if (oldPath.len > 0 and not dirExists(oldPath)) or (oldCanon.len > 0 and not dirExists(oldCanon)):
-      discard pruneStrandRedis(taskId)
+    let existingMachine = existing.getOrDefault("machine_id").getStr("").strip()
+    if existingMachine.len == 0 or existingMachine == getMachineId():
+      let oldPath = existing.getOrDefault("strand_path").getStr("")
+      let oldCanon = existing.getOrDefault("canonical_repo").getStr("")
+      if (oldPath.len > 0 and not dirExists(oldPath)) or (oldCanon.len > 0 and not dirExists(oldCanon)):
+        discard pruneStrandRedis(taskId)
+
+  let repoId = resolveRepoId(repoDir)
 
   # Enforce pairwise ownership disjointness against [ownership] and active Redis strands on same parent_branch
   if effectiveOwnPaths.len > 0:
@@ -155,8 +159,8 @@ proc doStrandNew*(
         if sst in ["WOVEN", "MERGED", "WEAVED", "CLOSED", "ABANDONED"]: continue
         let sibParent = s.getOrDefault("parent_branch").getStr(s.getOrDefault("base_branch").getStr("main"))
         let sibCanon = s.getOrDefault("canonical_repo").getStr("")
-        let sameRepo = if sibCanon.len > 0: canonicalizePath(sibCanon) == canonicalizePath(repoDir)
-                       else: s.getOrDefault("project").getStr("").toLowerAscii == projectName.toLowerAscii
+        let sibRepoId = s.getOrDefault("repo_id").getStr("")
+        let sameRepo = isSameRepo(repoId, repoDir, sibRepoId, sibCanon, projectName, s.getOrDefault("project").getStr(""))
         if sameRepo and sibParent == effectiveParent:
           let sibOwned = parseJsonStringList(s, "owned_paths")
           let sibShared = parseJsonStringList(s, "shared_paths") & repoSharedPaths
@@ -417,7 +421,8 @@ proc doStrandNew*(
     sealedPaths = effectiveSealPaths,
     buildCommand = effectiveBuildCmd,
     seedId = seedIdParam,
-    sharedPaths = effectiveSharedPaths
+    sharedPaths = effectiveSharedPaths,
+    repoId = repoId
   )
   if createRes != nil and createRes.kind == JObject and createRes.hasKey("error"):
     let errText = createRes["error"].getStr("Redis strand registration failed")
@@ -458,6 +463,8 @@ proc doStrandNew*(
   res["orchestrator"] = %effectiveOrch
   res["created_by"] = %effectiveCreatedBy
   res["machine_id"] = %machineId
+  if repoId.len > 0:
+    res["repo_id"] = %repoId
   res["tool"] = %toolUsed
   if effectiveOwnPaths.len > 0:
     res["owned_paths"] = %effectiveOwnPaths
@@ -608,17 +615,25 @@ proc resolveStrandAuditor*(explicitAuditor: string = ""): string =
   return ""
 
 
-proc doStrandPrune*(repoDirParam: string = "", maxAgeHours: float = 24.0, dryRun: bool = true): JsonNode =
+proc doStrandPrune*(repoDirParam: string = "", maxAgeHours: float = 24.0, dryRun: bool = true, allMachines: bool = false): JsonNode =
   let listData = doStrandList(repoDirParam, includeAll = false, includeWoven = true)
   var pruned = newJArray()
-  let nowEpoch = getTime().toUnix().float
+  let nowEpoch = getRedisTimeUnix().float
+  let localMachineId = getMachineId()
 
   for item in listData["strands"]:
     let path = item{"strand_path"}.getStr("")
     let status = item{"status"}.getStr(item{"state"}.getStr(""))
     let taskId = item{"task_id"}.getStr(item{"id"}.getStr(""))
-    let createdAt = item{"created_at"}.getStr("")
+    let createdNode = item{"created_at"}
+    let createdAt = if createdNode != nil and createdNode.kind == JInt: $createdNode.getBiggestInt()
+                    elif createdNode != nil and createdNode.kind == JString: createdNode.getStr("")
+                    else: ""
     let canonRepo = item{"canonical_repo"}.getStr("")
+    let strandMachine = item{"machine_id"}.getStr("").strip()
+    let isRemote = strandMachine.len > 0 and strandMachine != localMachineId
+    if isRemote and not allMachines:
+      continue
     var ageHours = 0.0
 
     try:
@@ -633,7 +648,7 @@ proc doStrandPrune*(repoDirParam: string = "", maxAgeHours: float = 24.0, dryRun
     let shouldPrune = (status in ["WEAVED", "WOVEN", "MERGED", "CLOSED"]) or (ageHours >= maxAgeHours)
     if shouldPrune:
       if not dryRun:
-        if path.len > 0 and dirExists(path):
+        if not isRemote and path.len > 0 and dirExists(path):
           if canonRepo.len > 0 and dirExists(canonRepo):
             discard execCmdEx("git -C " & quoteShell(canonRepo) & " worktree remove --force " & quoteShell(path))
             discard execCmdEx("git -C " & quoteShell(canonRepo) & " worktree prune")
@@ -651,6 +666,10 @@ proc doStrandPrune*(repoDirParam: string = "", maxAgeHours: float = 24.0, dryRun
       prunedItem["strand_path"] = %path
       prunedItem["task_id"] = %taskId
       prunedItem["age_hours"] = %ageHours
+      if strandMachine.len > 0:
+        prunedItem["machine_id"] = %strandMachine
+      if isRemote:
+        prunedItem["remote_gc"] = %true
       prunedItem["reason"] = if status in ["WEAVED", "WOVEN", "MERGED", "CLOSED"]: %status else: %"expired"
       pruned.add(prunedItem)
 
@@ -908,7 +927,9 @@ proc doStrandStatus*(strandDirOrId: string = ""): tuple[status: JsonNode, exitCo
                elif manifest != nil and manifest.hasKey("id"): manifest["id"].getStr
                else: strandDir.splitPath.tail
   let project = if manifest != nil and manifest.hasKey("project"): manifest["project"].getStr else: ""
+  let remoteFlag = isRemoteStrand(manifest, strandDir)
   let strandBranch = if manifest != nil and manifest.hasKey("branch"): manifest["branch"].getStr
+                     elif remoteFlag: "HEAD"
                      else:
                        let (bOut, bCode) = execCmdEx("git -C " & quoteShell(strandDir) & " rev-parse --abbrev-ref HEAD")
                        if bCode == 0: bOut.strip() else: "HEAD"
@@ -927,34 +948,35 @@ proc doStrandStatus*(strandDirOrId: string = ""): tuple[status: JsonNode, exitCo
 
   var commitsAhead = 0
   var commitsBehind = 0
-  let (aheadOut, aheadCode) = execCmdEx("git -C " & quoteShell(strandDir) & " rev-list --count " & quoteShell(parentBranch) & ".." & quoteShell(strandBranch))
-  if aheadCode == 0:
-    try: commitsAhead = parseInt(aheadOut.strip())
-    except CatchableError: discard
-
-  let (behindOut, behindCode) = execCmdEx("git -C " & quoteShell(strandDir) & " rev-list --count " & quoteShell(strandBranch) & ".." & quoteShell(parentBranch))
-  if behindCode == 0:
-    try: commitsBehind = parseInt(behindOut.strip())
-    except CatchableError: discard
-
   var dirtyFiles = newJArray()
-  let (stOut, stCode) = execCmdEx("git -C " & quoteShell(strandDir) & " status --porcelain")
-  if stCode == 0:
-    for line in stOut.splitLines():
-      if line.len >= 3:
-        let filePath = line[3..^1].strip()
-        let topDir = if filePath.contains('/'): filePath.split('/')[0] else: filePath
-        let fn = extractFilename(filePath)
-        if filePath in [".envrc", ".venv", ".git"] or topDir in ["deps", "nimbledeps", "vendor", "node_modules", ".zig-cache", ".venv"]:
-          continue
-        if fn == ".DS_Store" or filePath.endsWith(".DS_Store"):
-          continue
-        if line.startsWith("?? "):
-          if fn.endsWith(".kicad_prl") or fn.endsWith("-bak") or fn.endsWith(".lck") or
-             fn.endsWith(".lock") or fn.endsWith(".tmp") or fn.endsWith(".swp") or
-             fn.endsWith("~"):
+  if not remoteFlag:
+    let (aheadOut, aheadCode) = execCmdEx("git -C " & quoteShell(strandDir) & " rev-list --count " & quoteShell(parentBranch) & ".." & quoteShell(strandBranch))
+    if aheadCode == 0:
+      try: commitsAhead = parseInt(aheadOut.strip())
+      except CatchableError: discard
+
+    let (behindOut, behindCode) = execCmdEx("git -C " & quoteShell(strandDir) & " rev-list --count " & quoteShell(strandBranch) & ".." & quoteShell(parentBranch))
+    if behindCode == 0:
+      try: commitsBehind = parseInt(behindOut.strip())
+      except CatchableError: discard
+
+    let (stOut, stCode) = execCmdEx("git -C " & quoteShell(strandDir) & " status --porcelain")
+    if stCode == 0:
+      for line in stOut.splitLines():
+        if line.len >= 3:
+          let filePath = line[3..^1].strip()
+          let topDir = if filePath.contains('/'): filePath.split('/')[0] else: filePath
+          let fn = extractFilename(filePath)
+          if filePath in [".envrc", ".venv", ".git"] or topDir in ["deps", "nimbledeps", "vendor", "node_modules", ".zig-cache", ".venv"]:
             continue
-        dirtyFiles.add(%line.strip())
+          if fn == ".DS_Store" or filePath.endsWith(".DS_Store"):
+            continue
+          if line.startsWith("?? "):
+            if fn.endsWith(".kicad_prl") or fn.endsWith("-bak") or fn.endsWith(".lck") or
+               fn.endsWith(".lock") or fn.endsWith(".tmp") or fn.endsWith(".swp") or
+               fn.endsWith("~"):
+              continue
+          dirtyFiles.add(%line.strip())
 
   var lifecycleState = "IN_PROGRESS"
   if storedStatus in ["MERGED", "WEAVED", "WOVEN", "CLOSED"]:
@@ -1023,6 +1045,10 @@ proc doStrandStatus*(strandDirOrId: string = ""): tuple[status: JsonNode, exitCo
     if manifest.hasKey("inspected_tree_sha"): res["inspected_tree_sha"] = manifest["inspected_tree_sha"]
     if manifest.hasKey("inspected_at"): res["inspected_at"] = manifest["inspected_at"]
     if manifest.hasKey("machine_id"): res["machine_id"] = manifest["machine_id"]
+    if manifest.hasKey("repo_id") and manifest["repo_id"].getStr("").len > 0:
+      res["repo_id"] = manifest["repo_id"]
+    if remoteFlag:
+      res["remote"] = %true
     let ownedP = parseJsonStringList(manifest, "owned_paths")
     if ownedP.len > 0: res["owned_paths"] = %ownedP
     let sealedP = parseJsonStringList(manifest, "sealed_paths")

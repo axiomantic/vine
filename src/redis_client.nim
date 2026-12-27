@@ -6,10 +6,8 @@
 # 3. Transparently supports compound reverse-path keys (machine_id:path -> task_id).
 # 4. Provides hermetic offline fallback for test environments without live Redis.
 
-import std/[net, nativesockets, os, strutils, json, tables, uri, options, algorithm]
-when defined(inProcessTest):
-  import std/times
-  import config
+import std/[net, nativesockets, os, osproc, strutils, json, tables, uri, options, algorithm, times, sysrand]
+import config
 
 const strandLuaScript* = staticRead("../scripts/strand.lua")
 
@@ -17,7 +15,9 @@ type
   RedisConfig* = object
     host*: string
     port*: Port
+    username*: string
     password*: string
+    tls*: bool
     db*: int
     prefix*: string
     timeoutMs*: int
@@ -28,20 +28,173 @@ var gFallbackByPath*: Table[string, string] = initTable[string, string]()
 var gFallbackEpicSeals*: Table[string, JsonNode] = initTable[string, JsonNode]()
 var gFallbackEpicChangelogs*: Table[string, Table[string, JsonNode]] = initTable[string, Table[string, JsonNode]]()
 
+proc generateUuidV4(): string =
+  var bytes: array[16, byte]
+  if not urandom(bytes):
+    let ts = getTime().toUnix().uint64
+    let pid = getCurrentProcessId().uint64
+    for i in 0 ..< 8:
+      bytes[i] = byte((ts shr (i * 8)) and 0xff'u64)
+      bytes[i + 8] = byte((pid shr (i * 8)) and 0xff'u64)
+  bytes[6] = (bytes[6] and 0x0f'u8) or 0x40'u8
+  bytes[8] = (bytes[8] and 0x3f'u8) or 0x80'u8
+  var hex = newStringOfCap(32)
+  for b in bytes:
+    hex.add(b.toHex(2).toLowerAscii)
+  return hex[0..7] & "-" & hex[8..11] & "-" & hex[12..15] & "-" & hex[16..19] & "-" & hex[20..31]
+
+proc loadOrCreatePersistedMachineId*(): string =
+  let cfgDir = getHomeDir() / ".config" / "vine"
+  let candidates = [cfgDir / "machine_id", getTempDir() / "vine_machine_id"]
+  for path in candidates:
+    if fileExists(path):
+      try:
+        let existing = readFile(path).strip()
+        if existing.len > 0 and existing.toLowerAscii != "localhost":
+          return existing
+      except CatchableError:
+        discard
+  let generated = generateUuidV4()
+  for path in candidates:
+    try:
+      createDir(parentDir(path))
+      writeFile(path, generated & "\n")
+      return generated
+    except CatchableError:
+      discard
+  return generated
+
 proc getMachineId*(): string =
   let v = getEnv("VINE_MACHINE_ID", "").strip()
   if v.len > 0: return v
   let r = getEnv("RHIZO_MACHINE_ID", "").strip()
   if r.len > 0: return r
   let rh = getEnv("RHIZO_HOSTNAME", "").strip()
-  if rh.len > 0: return rh
+  if rh.len > 0 and rh.toLowerAscii != "localhost": return rh
   let h = getEnv("HOSTNAME", "").strip()
-  if h.len > 0: return h
+  if h.len > 0 and h.toLowerAscii != "localhost": return h
   try:
     let nh = getHostName().strip()
-    if nh.len > 0: return nh
+    if nh.len > 0 and nh.toLowerAscii != "localhost": return nh
   except CatchableError: discard
-  return "localhost"
+  return loadOrCreatePersistedMachineId()
+
+proc normalizeRepoUrl*(raw: string): string =
+  var s = raw.strip()
+  if s.len == 0:
+    return ""
+  let schemeIdx = s.find("://")
+  var hostPort = ""
+  var pathPart = ""
+  if schemeIdx >= 0:
+    let rest = s[(schemeIdx + 3) .. ^1]
+    let slashIdx = rest.find('/')
+    if slashIdx >= 0:
+      hostPort = rest[0 ..< slashIdx]
+      pathPart = rest[(slashIdx + 1) .. ^1]
+    else:
+      hostPort = rest
+      pathPart = ""
+  else:
+    let colonIdx = s.find(':')
+    let slashIdx = s.find('/')
+    if colonIdx > 0 and (slashIdx < 0 or colonIdx < slashIdx):
+      hostPort = s[0 ..< colonIdx]
+      pathPart = s[(colonIdx + 1) .. ^1]
+    else:
+      let sNoSlash = s.strip(chars = {'/'})
+      if sNoSlash.endsWith(".git"):
+        return sNoSlash[0 .. ^5].toLowerAscii
+      return sNoSlash.toLowerAscii
+
+  let atIdx = hostPort.rfind('@')
+  if atIdx >= 0:
+    hostPort = hostPort[(atIdx + 1) .. ^1]
+  hostPort = hostPort.toLowerAscii
+  if hostPort.endsWith(":22"):
+    hostPort = hostPort[0 .. ^4]
+  elif hostPort.endsWith(":443"):
+    hostPort = hostPort[0 .. ^5]
+
+  pathPart = pathPart.strip(chars = {'/'})
+  while pathPart.endsWith(".git"):
+    pathPart = pathPart[0 .. ^5].strip(chars = {'/'})
+  pathPart = pathPart.toLowerAscii
+
+  if hostPort.len == 0:
+    return pathPart
+  if pathPart.len == 0:
+    return hostPort
+  return hostPort & "/" & pathPart
+
+proc resolveRepoId*(repoDir: string): string =
+  if repoDir.len == 0 or not dirExists(repoDir):
+    return ""
+  # 1. Explicit repo_id in vine.toml ([repo] id or top-level repo_id)
+  let cfgPath = findVineConfigPath(repoDir)
+  if cfgPath.len > 0 and fileExists(cfgPath):
+    try:
+      let toml = parseSimpleToml(readFile(cfgPath))
+      if toml.hasKey("repo"):
+        let repoSec = toml["repo"]
+        if repoSec.hasKey("id") and repoSec["id"].strip().len > 0:
+          return repoSec["id"].strip().toLowerAscii
+        if repoSec.hasKey("repo_id") and repoSec["repo_id"].strip().len > 0:
+          return repoSec["repo_id"].strip().toLowerAscii
+      if toml.hasKey("") and toml[""].hasKey("repo_id") and toml[""]["repo_id"].strip().len > 0:
+        return toml[""]["repo_id"].strip().toLowerAscii
+    except CatchableError:
+      discard
+  # 2. Normalized origin remote URL
+  let (originOut, originCode) = execCmdEx("git -C " & quoteShell(repoDir) & " remote get-url origin")
+  if originCode == 0 and originOut.strip().len > 0:
+    let norm = normalizeRepoUrl(originOut)
+    if norm.len > 0:
+      return norm
+  # 3. Root commit SHA fallback (first sorted line)
+  let (rootOut, rootCode) = execCmdEx("git -C " & quoteShell(repoDir) & " rev-list --max-parents=0 HEAD")
+  if rootCode == 0 and rootOut.strip().len > 0:
+    var roots: seq[string] = @[]
+    for line in rootOut.splitLines():
+      let s = line.strip()
+      if s.len > 0:
+        roots.add(s.toLowerAscii)
+    if roots.len > 0:
+      roots.sort()
+      return roots[0]
+  return ""
+
+proc isSameRepo*(aRepoId, aCanon, bRepoId, bCanon: string, aProj: string = "", bProj: string = ""): bool =
+  let ar = aRepoId.strip().toLowerAscii
+  let br = bRepoId.strip().toLowerAscii
+  if ar.len > 0 and br.len > 0:
+    return ar == br
+  if aCanon.len > 0 and bCanon.len > 0:
+    return canonicalizePath(aCanon) == canonicalizePath(bCanon)
+  return aProj.toLowerAscii == bProj.toLowerAscii
+
+proc isRemoteStrand*(manifest: JsonNode, strandPath: string = ""): bool =
+  if manifest == nil or manifest.kind != JObject:
+    return false
+  let owner = manifest.getOrDefault("machine_id").getStr("").strip()
+  if owner.len == 0 or owner == getMachineId():
+    return false
+  let effPath = if strandPath.len > 0: strandPath
+                else: manifest.getOrDefault("strand_path").getStr("").strip()
+  return effPath.len == 0 or not dirExists(effPath)
+
+proc remoteStrandError*(manifest: JsonNode): JsonNode =
+  let owner = if manifest != nil and manifest.kind == JObject: manifest.getOrDefault("machine_id").getStr("unknown") else: "unknown"
+  let tid = if manifest != nil and manifest.kind == JObject: manifest.getOrDefault("task_id").getStr(manifest.getOrDefault("id").getStr("unknown")) else: "unknown"
+  let sp = if manifest != nil and manifest.kind == JObject: manifest.getOrDefault("strand_path").getStr("") else: ""
+  let msg = "remote_strand_owner: Strand '" & tid & "' belongs to remote machine '" & owner & "' (path '" & sp & "' is not present on local host '" & getMachineId() & "')."
+  result = newJObject()
+  result["status"] = %"remote_strand_owner"
+  result["task_id"] = %tid
+  result["machine_id"] = %owner
+  result["strand_path"] = %sp
+  result["error"] = %msg
+  result["message"] = %msg
 
 proc getRedisPrefix*(): string =
   let vp = getEnv("VINE_REDIS_PREFIX", "").strip()
@@ -64,19 +217,24 @@ proc loadRedisConfig*(): RedisConfig =
   var cfg = RedisConfig(
     host: "127.0.0.1",
     port: Port(6379),
+    username: "",
     password: "",
+    tls: false,
     db: 0,
     prefix: getRedisPrefix(),
     timeoutMs: 3000
   )
 
   try:
-    if rawUrl.startsWith("redis://") or rawUrl.startsWith("valkey://"):
+    if rawUrl.startsWith("redis://") or rawUrl.startsWith("valkey://") or
+       rawUrl.startsWith("rediss://") or rawUrl.startsWith("valkeys://"):
+      cfg.tls = rawUrl.startsWith("rediss://") or rawUrl.startsWith("valkeys://")
       let u = parseUri(rawUrl)
       if u.hostname.len > 0: cfg.host = u.hostname
       if u.port.len > 0:
         try: cfg.port = Port(parseInt(u.port))
         except ValueError: discard
+      if u.username.len > 0: cfg.username = u.username
       if u.password.len > 0: cfg.password = u.password
       if u.path.len > 1 and u.path.startsWith("/"):
         try: cfg.db = parseInt(u.path[1..^1])
@@ -164,7 +322,21 @@ proc executeRawRedis*(args: openArray[string]): JsonNode =
     sock.connect(cfg.host, cfg.port, cfg.timeoutMs)
     try: sock.setSockOpt(OptNoDelay, true)
     except CatchableError: discard
-    if cfg.password.len > 0:
+    if cfg.tls:
+      when defined(ssl):
+        let caFile = getEnv("VINE_REDIS_TLS_CA", getEnv("RHIZO_REDIS_TLS_CA", "")).strip()
+        let insecure = getEnv("VINE_REDIS_TLS_INSECURE", "").strip().toLowerAscii in ["1", "true", "yes"]
+        let verifyMode = if insecure: CVerifyNone else: CVerifyPeer
+        let ctx = newContext(verifyMode = verifyMode, caFile = caFile)
+        ctx.wrapConnectedSocket(sock, handshakeAsClient, cfg.host)
+      else:
+        try: sock.close()
+        except CatchableError: discard
+        return nil
+    if cfg.username.len > 0:
+      sock.send(formatRespCommand(["AUTH", cfg.username, cfg.password]))
+      discard sock.readRespResponse(cfg.timeoutMs)
+    elif cfg.password.len > 0:
       sock.send(formatRespCommand(["AUTH", cfg.password]))
       discard sock.readRespResponse(cfg.timeoutMs)
     if cfg.db > 0:
@@ -187,6 +359,18 @@ proc isRedisAvailable*(): bool =
   let avail = (res != nil and (res.kind == JString and res.getStr() == "PONG"))
   gRedisAvailable = some(avail)
   return avail
+
+proc getRedisTimeUnix*(): int64 =
+  if isRedisAvailable():
+    let res = executeRawRedis(["TIME"])
+    if res != nil and res.kind == JArray and res.len > 0:
+      let secNode = res[0]
+      if secNode.kind == JInt:
+        return secNode.getBiggestInt()
+      elif secNode.kind == JString:
+        try: return parseBiggestInt(secNode.getStr().strip())
+        except ValueError: discard
+  return getTime().toUnix()
 
 proc isInactiveFallbackState(st: string): bool =
   let u = st.toUpperAscii
@@ -246,6 +430,7 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
       let buildCommand = if args.len > 17: args[17] else: ""
       let seedId = if args.len > 18: args[18] else: ""
       let sharedRaw = if args.len > 19: args[19] else: ""
+      let repoId = if args.len > 20: args[20].strip().toLowerAscii else: ""
 
       let ownedParsed = if ownedRaw.len > 0: parseJsonStringList(%*{"p": ownedRaw}, "p") else: @[]
       let sealedParsed = if sealedRaw.len > 0: parseJsonStringList(%*{"p": sealedRaw}, "p") else: @[]
@@ -283,7 +468,8 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
           let sibParent = sib.getOrDefault("parent_branch").getStr(sib.getOrDefault("base_branch").getStr("main"))
           let sibProj = sib.getOrDefault("project").getStr("").toLowerAscii
           let sibCanon = sib.getOrDefault("canonical_repo").getStr("")
-          let sameRepo = if canonicalRepo.len > 0 and sibCanon.len > 0: sibCanon == canonicalRepo else: sibProj == project
+          let sibRepoId = sib.getOrDefault("repo_id").getStr("")
+          let sameRepo = isSameRepo(repoId, canonicalRepo, sibRepoId, sibCanon, project, sibProj)
           if sameRepo and sibParent == parentBranch:
             let sibOwned = parseJsonStringList(sib, "owned_paths")
             let sibShared = parseJsonStringList(sib, "shared_paths")
@@ -318,6 +504,7 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
         "orchestrator": orchestrator,
         "created_by": createdBy,
         "canonical_repo": canonicalRepo,
+        "repo_id": repoId,
         "machine_id": machineId,
         "tool": tool,
         "owned_paths": ownedJsonStr,
@@ -345,10 +532,8 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
         "audit_ticket_hash": ""
       }
       gFallbackStrands[strandId] = s
-      if strandPath.len > 0:
-        if machineId.len > 0:
-          gFallbackByPath[machineId & ":" & strandPath] = strandId
-        gFallbackByPath[strandPath] = strandId
+      if strandPath.len > 0 and machineId.len > 0:
+        gFallbackByPath[machineId & ":" & strandPath] = strandId
       var res = copy(s)
       res["status"] = %"OK"
       return res
@@ -527,9 +712,8 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
       gFallbackStrands[strandId] = s
       let p = s.getOrDefault("strand_path").getStr("")
       let m = s.getOrDefault("machine_id").getStr("")
-      if p.len > 0:
-        if m.len > 0: gFallbackByPath.del(m & ":" & p)
-        gFallbackByPath.del(p)
+      if p.len > 0 and m.len > 0:
+        gFallbackByPath.del(m & ":" & p)
       var res = newJObject()
       res["status"] = %"OK"
       res["id"] = %strandId
@@ -581,9 +765,13 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
 
     of "get":
       let query = if args.len > 0: args[0].toLowerAscii else: ""
+      let reqMachine = if args.len > 1: args[1] else: ""
       var targetId = query
-      if not gFallbackStrands.hasKey(targetId) and gFallbackByPath.hasKey(args[0]):
-        targetId = gFallbackByPath[args[0]].toLowerAscii
+      if not gFallbackStrands.hasKey(targetId):
+        if reqMachine.len > 0 and gFallbackByPath.hasKey(reqMachine & ":" & args[0]):
+          targetId = gFallbackByPath[reqMachine & ":" & args[0]].toLowerAscii
+        elif reqMachine.len == 0 and gFallbackByPath.hasKey(args[0]):
+          targetId = gFallbackByPath[args[0]].toLowerAscii
       if not gFallbackStrands.hasKey(targetId):
         var err = newJObject(); err["error"] = %("Strand '" & query & "' does not exist"); return err
       var res = newJObject()
@@ -595,8 +783,9 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
       let p = if args.len > 0: args[0] else: ""
       let m = if args.len > 1: args[1] else: ""
       var targetId = ""
-      if m.len > 0 and gFallbackByPath.hasKey(m & ":" & p):
-        targetId = gFallbackByPath[m & ":" & p]
+      if m.len > 0:
+        if gFallbackByPath.hasKey(m & ":" & p):
+          targetId = gFallbackByPath[m & ":" & p]
       elif gFallbackByPath.hasKey(p):
         targetId = gFallbackByPath[p]
       if targetId.len == 0 or not gFallbackStrands.hasKey(targetId):
@@ -629,9 +818,8 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
         let s = gFallbackStrands[strandId]
         let p = s.getOrDefault("strand_path").getStr("")
         let m = s.getOrDefault("machine_id").getStr("")
-        if p.len > 0:
-          if m.len > 0: gFallbackByPath.del(m & ":" & p)
-          gFallbackByPath.del(p)
+        if p.len > 0 and m.len > 0:
+          gFallbackByPath.del(m & ":" & p)
         gFallbackStrands.del(strandId)
       var res = newJObject()
       res["status"] = %"OK"
@@ -898,7 +1086,8 @@ proc createStrandRedis*(
   sealedPaths: seq[string] = @[],
   buildCommand: string = "",
   seedId: string = "",
-  sharedPaths: seq[string] = @[]
+  sharedPaths: seq[string] = @[],
+  repoId: string = ""
 ): JsonNode =
   let effMachine = if machineId.len > 0: machineId else: getMachineId()
   let effParent = if parentBranch.len > 0: parentBranch else: baseBranch
@@ -911,7 +1100,7 @@ proc createStrandRedis*(
     strandId, project, strandPath, branch, baseBranch, baseCommit,
     author, authorPubkey, orchestrator, canonicalRepo,
     effMachine, tool, effParent, effMergeBase, effCreatedBy,
-    ownedJson, sealedJson, buildCommand, seedId, sharedJson
+    ownedJson, sealedJson, buildCommand, seedId, sharedJson, repoId
   ])
 
 proc submitStrandRedis*(
@@ -992,7 +1181,7 @@ proc changelogClearRedis*(project: string, epic: string): JsonNode =
   return evalStrandLua("changelog_clear", [project, epic])
 
 proc inspectStrandRedis*(strandId: string, inspectedTreeSha: string = ""): JsonNode =
-  return evalStrandLua("inspect", [strandId, inspectedTreeSha])
+  return evalStrandLua("inspect", [strandId, inspectedTreeSha, getMachineId()])
 
 proc ratifyStrandRedis*(
   strandId: string,
@@ -1041,7 +1230,7 @@ proc updateGateRedis*(
   return evalStrandLua("update_gate", [strandId, state, gateToken, mergeTreeSha, testOutputHash, extraJson])
 
 proc getStrandRedis*(idOrPath: string): JsonNode =
-  let res = evalStrandLua("get", [idOrPath])
+  let res = evalStrandLua("get", [idOrPath, getMachineId()])
   if res != nil and res.kind == JObject and res.hasKey("strand"):
     return res["strand"]
   return res

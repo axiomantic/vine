@@ -2,7 +2,7 @@
 # disjoint path ownership (--own), contract sealing (--seal), epic branch lifecycle,
 # in-place epic weaving, and the Epic-to-Main integration gate.
 
-import std/[unittest, os, osproc, strutils, json, tables, times, net]
+import std/[unittest, os, osproc, strutils, json, tables, times, net, nativesockets]
 import tripwire
 import tripwire/plugins/osproc as nfos
 import config, redis_client, gate, strand, weave, crypto, test_helpers
@@ -2325,4 +2325,328 @@ shared_paths = ["src/registry.nim"]
         check md.contains("`src/shared.txt`")
         check md.contains("diff --cc src/shared.txt")
         check md.contains("line1-combined")
+
+  test "Multi-Host Phase 1: Redis URL/TLS parsing, machine_id persistence, repo_id normalization & priority":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+      let origVineUrl = getEnv("VINE_REDIS_URL")
+      let origRhizoUrl = getEnv("RHIZO_REDIS_URL")
+      let origRedisUrl = getEnv("REDIS_URL")
+      let origVineMid = getEnv("VINE_MACHINE_ID")
+      let origRhizoMid = getEnv("RHIZO_MACHINE_ID")
+      let origRhizoHost = getEnv("RHIZO_HOSTNAME")
+      let origHostname = getEnv("HOSTNAME")
+      let origHome = getEnv("HOME")
+      defer:
+        putEnv("VINE_REDIS_URL", origVineUrl)
+        putEnv("RHIZO_REDIS_URL", origRhizoUrl)
+        putEnv("REDIS_URL", origRedisUrl)
+        putEnv("VINE_MACHINE_ID", origVineMid)
+        putEnv("RHIZO_MACHINE_ID", origRhizoMid)
+        putEnv("RHIZO_HOSTNAME", origRhizoHost)
+        putEnv("HOSTNAME", origHostname)
+        putEnv("HOME", origHome)
+
+      delEnv("RHIZO_REDIS_URL")
+      delEnv("REDIS_URL")
+
+      putEnv("VINE_REDIS_URL", "rediss://alice:s3cr3t@redis.example.com:6380/2")
+      let c1 = loadRedisConfig()
+      check c1.tls == true
+      check c1.host == "redis.example.com"
+      check c1.port == Port(6380)
+      check c1.username == "alice"
+      check c1.password == "s3cr3t"
+      check c1.db == 2
+
+      putEnv("VINE_REDIS_URL", "valkeys://bob:pw@vk.example.com:6381/5")
+      let c2 = loadRedisConfig()
+      check c2.tls == true
+      check c2.host == "vk.example.com"
+      check c2.port == Port(6381)
+      check c2.username == "bob"
+      check c2.password == "pw"
+      check c2.db == 5
+
+      putEnv("VINE_REDIS_URL", "redis://:passonly@127.0.0.1:6379/0")
+      let c3 = loadRedisConfig()
+      check c3.tls == false
+      check c3.host == "127.0.0.1"
+      check c3.port == Port(6379)
+      check c3.username == ""
+      check c3.password == "passonly"
+      check c3.db == 0
+
+      # getMachineId persists UUID when hostname is empty / localhost (and loadOrCreatePersistedMachineId works on any host)
+      let fakeHome = testTmpDir / "fake_home_mid"
+      createDir(fakeHome)
+      delEnv("VINE_MACHINE_ID")
+      delEnv("RHIZO_MACHINE_ID")
+      putEnv("RHIZO_HOSTNAME", "localhost")
+      putEnv("HOSTNAME", "localhost")
+      putEnv("HOME", fakeHome)
+      let p1 = loadOrCreatePersistedMachineId()
+      let p2 = loadOrCreatePersistedMachineId()
+      check p1.len == 36
+      check p1.toLowerAscii != "localhost"
+      check p1 == p2
+      check fileExists(fakeHome / ".config" / "vine" / "machine_id")
+      check readFile(fakeHome / ".config" / "vine" / "machine_id").strip() == p1
+      let realHost = getHostName().strip().toLowerAscii
+      if realHost.len == 0 or realHost == "localhost":
+        check getMachineId() == p1
+      else:
+        check getMachineId().len > 0
+        check getMachineId().toLowerAscii != "localhost"
+
+      # normalizeRepoUrl handles SCP SSH, ssh://, HTTPS, .git, default/custom ports, trailing slash
+      check normalizeRepoUrl("git@github.com:Org/Repo.git") == "github.com/org/repo"
+      check normalizeRepoUrl("ssh://git@github.com:22/Org/Repo.git/") == "github.com/org/repo"
+      check normalizeRepoUrl("https://user:tok@github.com:443/Org/Repo.git") == "github.com/org/repo"
+      check normalizeRepoUrl("https://git.corp.local:8443/Team/Svc.git/") == "git.corp.local:8443/team/svc"
+      check normalizeRepoUrl("ssh://git@git.corp.local:2222/Team/Svc.git") == "git.corp.local:2222/team/svc"
+
+      # resolveRepoId priority: vine.toml [repo] id -> origin URL -> root commit SHA
+      let ridRepo = createRepo("repo-id-priority")
+      commitFile(ridRepo, "a.txt", "hello\n", "root commit")
+      let rootSha = gitOk(ridRepo, "rev-list --max-parents=0 HEAD").splitLines()[0].strip().toLowerAscii
+      check resolveRepoId(ridRepo) == rootSha
+
+      discard gitOk(ridRepo, "remote add origin git@github.com:Acme/Widget.git")
+      check resolveRepoId(ridRepo) == "github.com/acme/widget"
+
+      commitFile(ridRepo, "vine.toml", """
+[repo]
+id = "acme/widget-explicit"
+""", "explicit repo id")
+      check resolveRepoId(ridRepo) == "acme/widget-explicit"
+
+      # getRedisTimeUnix returns sensible Unix epoch
+      let rt = getRedisTimeUnix()
+      check rt > 1_700_000_000'i64
+
+  test "Multi-Host Phase 1: Cross-host repo_id overlap, by_path isolation, ghost-prune, prune --all-machines, remote status & fail-closed guards":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+      let origVineMid = getEnv("VINE_MACHINE_ID")
+      defer:
+        putEnv("VINE_MACHINE_ID", origVineMid)
+
+      let repo = createRepo("proj")
+      commitFile(repo, "src/core.nim", "const V* = 1\n", "init core")
+      let headSha = gitOk(repo, "rev-parse HEAD")
+      let sharedStrandPath = "/workspace/proj/s1"
+      let sharedRepoId = "github.com/org/proj"
+      let hostA = "host-a-" & $getCurrentProcessId()
+      let hostB = "host-b-" & $getCurrentProcessId()
+      let tidB = nextId("remote-b")
+      let tidA = nextId("local-a")
+      let tidLegacy1 = nextId("legacy-1")
+      let tidLegacy2 = nextId("legacy-2")
+
+      # Seed Host B strand with /home/b/proj and shared repo_id
+      let resB = createStrandRedis(
+        strandId = tidB,
+        project = "proj",
+        strandPath = sharedStrandPath,
+        branch = "strand/" & tidB,
+        baseBranch = "main",
+        baseCommit = headSha,
+        author = "worker-b",
+        authorPubkey = "worker-b",
+        orchestrator = "orch-1",
+        canonicalRepo = "/home/b/proj",
+        machineId = hostB,
+        ownedPaths = @["src/core.nim"],
+        repoId = sharedRepoId
+      )
+      check resB != nil and not resB.hasKey("error")
+      check resB["repo_id"].getStr() == sharedRepoId
+
+      # Verify get/list return repo_id
+      let gotB = getStrandRedis(tidB)
+      check gotB["repo_id"].getStr() == sharedRepoId
+      check gotB["machine_id"].getStr() == hostB
+
+      # Verify zero bare strand_path entry in strands:by_path
+      if isRedisAvailable():
+        let cfg = loadRedisConfig()
+        let bareVal = executeRawRedis(["HGET", cfg.prefix & "strands:by_path", sharedStrandPath])
+        check bareVal == nil or bareVal.kind == JNull
+        let bVal = executeRawRedis(["HGET", cfg.prefix & "strands:by_path", hostB & ":" & sharedStrandPath])
+        check bVal != nil and bVal.kind == JString and bVal.getStr().toLowerAscii == tidB.toLowerAscii
+      else:
+        check not gFallbackByPath.hasKey(sharedStrandPath)
+        check gFallbackByPath.hasKey(hostB & ":" & sharedStrandPath)
+
+      # 1. Overlapping --own on Host A (different canonical_repo /Users/a/proj, SAME repo_id) rejected atomically
+      let resAOverlap = createStrandRedis(
+        strandId = tidA,
+        project = "proj",
+        strandPath = sharedStrandPath,
+        branch = "strand/" & tidA,
+        baseBranch = "main",
+        baseCommit = headSha,
+        author = "worker-a",
+        authorPubkey = "worker-a",
+        orchestrator = "orch-1",
+        canonicalRepo = "/Users/a/proj",
+        machineId = hostA,
+        ownedPaths = @["src/core.nim"],
+        repoId = sharedRepoId
+      )
+      check resAOverlap != nil and resAOverlap.hasKey("error")
+      check resAOverlap["error"].getStr().contains("Ownership overlap")
+
+      # 2. Legacy hash lacking repo_id falls back safely to canonical_repo
+      let leg1 = createStrandRedis(
+        strandId = tidLegacy1,
+        project = "proj",
+        strandPath = "/workspace/proj/leg1",
+        branch = "strand/" & tidLegacy1,
+        baseBranch = "main",
+        baseCommit = headSha,
+        author = "w1",
+        authorPubkey = "w1",
+        orchestrator = "orch-1",
+        canonicalRepo = "/legacy/repo-one",
+        machineId = hostA,
+        ownedPaths = @["src/leg.nim"],
+        repoId = ""
+      )
+      check leg1 != nil and not leg1.hasKey("error")
+      # Different canonical_repo without repo_id -> allowed
+      let leg2 = createStrandRedis(
+        strandId = tidLegacy2,
+        project = "proj",
+        strandPath = "/workspace/proj/leg2",
+        branch = "strand/" & tidLegacy2,
+        baseBranch = "main",
+        baseCommit = headSha,
+        author = "w2",
+        authorPubkey = "w2",
+        orchestrator = "orch-1",
+        canonicalRepo = "/legacy/repo-two",
+        machineId = hostB,
+        ownedPaths = @["src/leg.nim"],
+        repoId = ""
+      )
+      check leg2 != nil and not leg2.hasKey("error")
+      # Same canonical_repo without repo_id -> rejected
+      let legConflict = createStrandRedis(
+        strandId = nextId("legacy-conflict"),
+        project = "proj",
+        strandPath = "/workspace/proj/leg3",
+        branch = "strand/leg3",
+        baseBranch = "main",
+        baseCommit = headSha,
+        author = "w3",
+        authorPubkey = "w3",
+        orchestrator = "orch-1",
+        canonicalRepo = "/legacy/repo-one",
+        machineId = hostB,
+        ownedPaths = @["src/leg.nim"],
+        repoId = ""
+      )
+      check legConflict != nil and legConflict.hasKey("error")
+
+      # 6. strands:by_path lookup/delete on Host A does NOT overwrite or delete Host B's mapping
+      let resANonOverlap = createStrandRedis(
+        strandId = tidA,
+        project = "proj",
+        strandPath = sharedStrandPath,
+        branch = "strand/" & tidA,
+        baseBranch = "main",
+        baseCommit = headSha,
+        author = "worker-a",
+        authorPubkey = "worker-a",
+        orchestrator = "orch-1",
+        canonicalRepo = "/Users/a/proj",
+        machineId = hostA,
+        ownedPaths = @["src/other.nim"],
+        repoId = sharedRepoId
+      )
+      check resANonOverlap != nil and not resANonOverlap.hasKey("error")
+      check resolveStrandByPathRedis(sharedStrandPath, hostA)["id"].getStr().toLowerAscii == tidA.toLowerAscii
+      check resolveStrandByPathRedis(sharedStrandPath, hostB)["id"].getStr().toLowerAscii == tidB.toLowerAscii
+      discard pruneStrandRedis(tidA)
+      check resolveStrandByPathRedis(sharedStrandPath, hostA) == nil
+      check resolveStrandByPathRedis(sharedStrandPath, hostB)["id"].getStr().toLowerAscii == tidB.toLowerAscii
+
+      # Switch local host to Host A for safety guard checks
+      putEnv("VINE_MACHINE_ID", hostA)
+
+      # 3. vine new on Host A with same task ID does NOT ghost-prune Host B's live strand
+      let (_, ghostCode) = doStrandNew(
+        taskId = tidB,
+        repoDirParam = repo,
+        branchParam = "strand/" & tidB & "-dup",
+        forceWorktree = true
+      )
+      check ghostCode != 0
+      let stillAlive = getStrandRedis(tidB)
+      check stillAlive != nil and not stillAlive.hasKey("error")
+      check stillAlive["machine_id"].getStr() == hostB
+
+      # 5. gate / submit / audit inspect / audit approve / audit reject / weave fail closed with remote_strand_owner
+      let (gRes, gCode) = doBraidGate(branchParam = tidB, strandDirParam = tidB)
+      check gCode != 0
+      check gRes["status"].getStr() == "remote_strand_owner"
+      check gRes["error"].getStr().contains(hostB)
+
+      let (subRes, subCode) = doStrandSubmit(strandDirParam = tidB, authorParam = "vine-worker-a")
+      check subCode != 0
+      check subRes["status"].getStr() == "remote_strand_owner"
+      check subRes["error"].getStr().contains(hostB)
+
+      let (inspRes, inspCode) = doStrandAuditInspect(taskIdParam = tidB)
+      check inspCode != 0
+      check inspRes["status"].getStr() == "remote_strand_owner"
+      check inspRes["error"].getStr().contains(hostB)
+
+      let (appRes, appCode) = doStrandAudit("approve", strandDirParam = tidB, auditorParam = "vine-auditor-a", evidenceParam = "src/core.nim:V")
+      check appCode != 0
+      check appRes["status"].getStr() == "remote_strand_owner"
+      check appRes["error"].getStr().contains(hostB)
+
+      let (rejRes, rejCode) = doStrandAudit("reject", strandDirParam = tidB, auditorParam = "vine-auditor-a", reasonParam = "defect")
+      check rejCode != 0
+      check rejRes["status"].getStr() == "remote_strand_owner"
+      check rejRes["error"].getStr().contains(hostB)
+
+      let (wRes, wCode) = doBraidWeave(branchParam = tidB, strandDirParam = tidB)
+      check wCode != 0
+      check wRes["status"].getStr() == "remote_strand_owner"
+      check wRes["message"].getStr().contains(hostB)
+
+      # 7. vine status on Host A reports remote: true, machine_id, repo_id without running git -C on nonexistent path
+      let stJsonRes = runVineInProcess(["status", tidB, "--json"])
+      check stJsonRes.code == 0
+      let stJson = parseJson(stJsonRes.outStr)
+      check stJson["remote"].getBool() == true
+      check stJson["machine_id"].getStr() == hostB
+      check stJson["repo_id"].getStr() == sharedRepoId
+      let stHumanRes = runVineInProcess(["status", tidB])
+      check stHumanRes.code == 0
+      check stHumanRes.outStr.contains(hostB)
+      check stHumanRes.outStr.contains("[REMOTE]")
+
+      # 4. vine prune --apply on Host A skips Host B's strand; --all-machines removes Redis entry only
+      let prLocal = doStrandPrune(repoDirParam = repo, maxAgeHours = 0.0, dryRun = false, allMachines = false)
+      var prunedIdsLocal: seq[string] = @[]
+      for p in prLocal["pruned"]:
+        prunedIdsLocal.add(p["task_id"].getStr().toLowerAscii)
+      check tidB.toLowerAscii notin prunedIdsLocal
+      let bAfterLocalPrune = getStrandRedis(tidB)
+      check bAfterLocalPrune != nil and not bAfterLocalPrune.hasKey("error")
+
+      let prAll = doStrandPrune(repoDirParam = repo, maxAgeHours = 0.0, dryRun = false, allMachines = true)
+      var foundBRemoteGc = false
+      for p in prAll["pruned"]:
+        if p["task_id"].getStr().toLowerAscii == tidB.toLowerAscii:
+          foundBRemoteGc = true
+          check p["remote_gc"].getBool() == true
+      check foundBRemoteGc == true
+      let bAfterAllPrune = getStrandRedis(tidB)
+      check bAfterAllPrune == nil or bAfterAllPrune.hasKey("error")
 teardownSuite()
