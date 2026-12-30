@@ -82,13 +82,24 @@ vine sync [--parent <branch>]
 ```
 - Performs fast-forward or rebase onto updated trunk.
 
-### `vine prune`
-Cleans up merged, abandoned, or orphaned workspace directories.
+### `vine own <task-id>`
+Inspects or updates a strand's declared `owned_paths` write-set atomically in Redis.
 ```bash
-vine prune [--all] [--dry-run]
+vine own <task_id> [--task <id>] [--add <paths>] [--remove <paths>] [--set <paths>] [--repo <path>] [--json]
 ```
-- Removes workspaces whose branches have been merged or deleted.
-- Calls `rift prune` to free snapshot metadata.
+- `--add <paths>` / `--remove <paths>`: Incrementally add or remove relative path/glob patterns (comma-separated or repeatable).
+- `--set <paths>`: Replace `owned_paths` wholesale (`""` clears; mutually exclusive with `--add`/`--remove`).
+- Rejects inactive strands and active sibling ownership overlaps on the same repo and `parent_branch` (exit `9`).
+- Clears stale `gate_token`, `audit_token`, and `inspected_tree_sha` and resets `state`/`status`/`lifecycle_state` to `PROVISIONED` when mutating a gated, submitted, or ratified strand.
+
+### `vine prune [task_id]` *(aliases: `sweep`, `drop`)*
+Cleans up merged, abandoned, orphaned, or specifically targeted workspace directories.
+```bash
+vine prune [task_id] [--task <id>] [--repo <path>] [--max-age <hours>] [--all-machines] [--apply]
+```
+- When `<task_id>` (or `--task <id>` / `--task-id <id>`) is given, targets only that single strand regardless of status or age (with `reason: "targeted"`), refusing unknown IDs (`not_found`, exit `1`) and remote-host strands unless `--all-machines` is passed (`remote_strand_blocked`, exit `1`).
+- Without `<task_id>`, removes workspaces whose status is merged/woven/closed or whose age exceeds `--max-age`.
+- Defaults to dry-run; pass `--apply` to delete worktrees, directories, and Redis records (applying report TTL).
 
 ### `vine guide install`
 Installs or updates the canonical `VINE GUIDE` block in the repository's `AGENTS.md`.

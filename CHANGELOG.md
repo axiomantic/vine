@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`vine own` Command & Atomic `update_ownership` Lua Action (`scripts/strand.lua`, `src/redis_client.nim`, `src/strand.nim`, `src/vine.nim`, `tests/test_contracts_and_gates.nim`)**: Added `vine own <task_id> [--add <paths>] [--remove <paths>] [--set <paths>] [--repo <path>] [--json]` backed by atomic `update_ownership` in `scripts/strand.lua` (with matching `inProcessTest` fallback and `updateOwnershipRedis`). Rejects inactive strands and active sibling ownership overlaps on the same repo and `parent_branch` (exit `9`, honoring strand and repo `shared_paths`), checks `vine.toml` `[ownership]`, supports clearing `owned_paths` to `[]` via `--set ""`, and clears stale `gate_token`, `audit_token`, and `inspected_tree_sha` while resetting `state`/`status`/`lifecycle_state` to `PROVISIONED`.
+- **Targeted `vine prune [task_id]` & `drop` Alias (`src/strand.nim`, `src/vine.nim`, `tests/test_contracts_and_gates.nim`)**: Extended `doStrandPrune` with optional `taskIdParam` (keeping batch callers 100% backward compatible) and updated `vine prune`/`sweep`/`drop` to accept positional `<task_id>` or `--task`/`--task-id`. Removes only the targeted strand regardless of status or age (`reason: "targeted"`), returns exit `1` with `not_found` for unknown IDs, and blocks remote-host strands with `remote_strand_blocked` (exit `1`) unless `--all-machines` is passed.
+
 ## [0.2.38] - 2026-12-29
 
 ### Added

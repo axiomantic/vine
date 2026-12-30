@@ -30,7 +30,8 @@ proc printHelp*() =
   echo "  vine weave [branch] [--base <ref>] [--parent <ref>] [--remote <name>] [--push] [--dir <path>] [--force] [--force-retest] [--timeout <sec>] [--allow-no-tests] [--allow-no-changelog] [--allow-unaudited] [--test-command <cmd>] [--no-notify]"
   echo "  vine report <task_id> [--name <file>] [--list] [--json]"
   echo "  vine changelog [entry] [--dir <path>] [--section <sec>] [--epic <branch>] [--local] [--list] [--assemble] [--ensure-unreleased] [--check] [--json]"
-  echo "  vine prune [--repo <path>] [--max-age <hours>] [--all-machines] [--apply]"
+  echo "  vine own <task_id> [--add <paths>] [--remove <paths>] [--set <paths>] [--repo <path>] [--json]"
+  echo "  vine prune [task_id] [--task <id>] [--repo <path>] [--max-age <hours>] [--all-machines] [--apply]"
   echo "  vine update [--check] [--apply] [--skip <pkg@ver>] [--disable] [--enable] [--json]"
   echo "  vine guide <install|uninstall|check> [path]"
   echo "  vine config <init|show> [path]"
@@ -218,10 +219,22 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --check               Verify changelog has entries under Unreleased"
     echo "  --json                Output structured JSON"
     return true
-  of "prune":
-    echo "Usage: vine prune [--repo <path>] [--max-age <hours>] [--all-machines] [--apply]"
+  of "own":
+    echo "Usage: vine own <task_id> [--task <id>] [--add <paths>] [--remove <paths>] [--set <paths>] [--repo <path>] [--json]"
     echo ""
     echo "Options:"
+    echo "  --task, --task-id     Target task ID"
+    echo "  --add <paths>         Add relative path/glob pattern(s) (comma-separated or repeatable)"
+    echo "  --remove <paths>      Remove relative path/glob pattern(s) (comma-separated or repeatable)"
+    echo "  --set <paths>         Replace owned paths (mutually exclusive with --add/--remove; \"\" clears)"
+    echo "  --repo, -r <path>     Path to canonical repository"
+    echo "  --json                Output result as JSON"
+    return true
+  of "prune":
+    echo "Usage: vine prune [task_id] [--task <id>] [--repo <path>] [--max-age <hours>] [--all-machines] [--apply]"
+    echo ""
+    echo "Options:"
+    echo "  --task, --task-id     Prune only the specified task ID"
     echo "  --repo <path>         Target repository directory"
     echo "  --max-age <hours>     Maximum workspace age before pruning (default: 48)"
     echo "  --all-machines        Include remote-host strands (Redis-only GC; never deletes local dirs)"
@@ -1282,8 +1295,74 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       stderr.writeLine msg
     quit(code)
 
-  of "prune", "sweep":
+  of "own":
+    var taskId = ""
     var repoDir = ""
+    var addPaths: seq[string] = @[]
+    var removePaths: seq[string] = @[]
+    var setPaths: seq[string] = @[]
+    var useSet = false
+    var jsonOut = false
+    var i = 1
+    while i < args.len:
+      let a = args[i]
+      if a == "--json": jsonOut = true
+      elif (a in ["--task", "--task-id", "--strand"]) and i + 1 < args.len:
+        taskId = args[i+1]; inc i
+      elif a.startsWith("--task="): taskId = a[7..^1]
+      elif a.startsWith("--task-id="): taskId = a[10..^1]
+      elif a.startsWith("--strand="): taskId = a[9..^1]
+      elif (a in ["--repo", "-r"]) and i + 1 < args.len:
+        repoDir = args[i+1]; inc i
+      elif a.startsWith("--repo="): repoDir = a[7..^1]
+      elif a == "--add" and i + 1 < args.len:
+        appendCsvOption(addPaths, args[i+1]); inc i
+      elif a.startsWith("--add="): appendCsvOption(addPaths, a[6..^1])
+      elif a == "--remove" and i + 1 < args.len:
+        appendCsvOption(removePaths, args[i+1]); inc i
+      elif a.startsWith("--remove="): appendCsvOption(removePaths, a[9..^1])
+      elif a == "--set" and i + 1 < args.len:
+        useSet = true
+        appendCsvOption(setPaths, args[i+1]); inc i
+      elif a.startsWith("--set="):
+        useSet = true
+        appendCsvOption(setPaths, a[6..^1])
+      elif not a.startsWith("-") and taskId.len == 0:
+        taskId = a
+      elif a.startsWith("-"):
+        stderr.writeLine("Error: Unknown option " & a & " for vine own")
+        stderr.writeLine("Valid options: --task (--task-id, --strand), --add, --remove, --set, --repo (-r), --json")
+        quit(2)
+      inc i
+    if taskId.len == 0:
+      stderr.writeLine("Usage: vine own <task_id> [--task <id>] [--add <paths>] [--remove <paths>] [--set <paths>] [--repo <path>] [--json]")
+      quit(1)
+    if useSet and (addPaths.len > 0 or removePaths.len > 0):
+      stderr.writeLine("Error: --set cannot be combined with --add or --remove")
+      quit(2)
+    let (res, code) = doStrandOwn(taskId, addPaths, removePaths, setPaths, useSet, repoDir)
+    if code != 0:
+      if jsonOut:
+        stderr.writeLine(pretty(res))
+      else:
+        stderr.writeLine("[ERROR] " & res.getOrDefault("error").getStr(pretty(res)))
+      quit(code)
+    if jsonOut:
+      echo pretty(res)
+    else:
+      var ownedList: seq[string] = @[]
+      if res.hasKey("owned_paths") and res["owned_paths"].kind == JArray:
+        for p in res["owned_paths"]: ownedList.add(p.getStr())
+      echo "Strand Ownership: " & res{"task_id"}.getStr("")
+      echo "  State         : " & res{"state"}.getStr("")
+      echo "  Owned Paths   : " & (if ownedList.len > 0: ownedList.join(", ") else: "(none)")
+      if res.getOrDefault("tokens_cleared").getBool(false):
+        echo "  Tokens Cleared: true (reset to PROVISIONED)"
+    quit(0)
+
+  of "prune", "sweep", "drop":
+    var repoDir = ""
+    var taskId = ""
     var maxAge = 24.0
     var dryRun = true
     var allMachines = false
@@ -1292,6 +1371,10 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       let a = args[i]
       if a == "--apply": dryRun = false
       elif a == "--all-machines": allMachines = true
+      elif (a in ["--task", "--task-id"]) and i + 1 < args.len:
+        taskId = args[i+1]; inc i
+      elif a.startsWith("--task="): taskId = a[7..^1]
+      elif a.startsWith("--task-id="): taskId = a[10..^1]
       elif (a in ["--repo", "-r"]) and i + 1 < args.len:
         repoDir = args[i+1]; inc i
       elif a.startsWith("--repo="): repoDir = a[7..^1]
@@ -1302,13 +1385,17 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a.startsWith("--max-age="):
         try: maxAge = parseFloat(a[10..^1])
         except ValueError: discard
+      elif not a.startsWith("-") and taskId.len == 0:
+        taskId = a
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine prune")
-        stderr.writeLine("Valid options: --repo (-r), --max-age, --all-machines, --apply")
+        stderr.writeLine("Valid options: --task (--task-id), --repo (-r), --max-age, --all-machines, --apply")
         quit(2)
       inc i
-    let res = doStrandPrune(repoDir, maxAge, dryRun, allMachines)
+    let res = doStrandPrune(repoDir, maxAge, dryRun, allMachines, taskId)
     echo pretty(res)
+    if res.getOrDefault("status").getStr("") in ["not_found", "remote_strand_blocked"]:
+      quit(1)
 
   of "report", "reports":
     var taskId = ""

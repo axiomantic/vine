@@ -17,7 +17,8 @@
 --                  "resolve_path", "update_gate", "prune", "delete", "set_audit_ticket",
 --                  "inspect", "seal_epic", "get_epic_seal", "mark_epic_pending",
 --                  "record_epic_verification", "sync_base", "changelog_add",
---                  "changelog_list", "changelog_clear", "alloc_audit_round")
+--                  "changelog_list", "changelog_clear", "alloc_audit_round",
+--                  "update_ownership")
 -- ARGV[3..]: action-specific parameters
 
 local prefix = ARGV[1]
@@ -2016,6 +2017,166 @@ elseif action == "alloc_audit_round" then
         id = strand_id,
         audit_round = round
     })
+
+--------------------------------------------------------------------------------
+-- 21. ACTION: update_ownership
+-- ARGV[3]: strand_id
+-- ARGV[4]: owned_paths_json (JSON array or comma-separated)
+-- ARGV[5]: repo_shared_paths_json (optional JSON array or comma-separated)
+--------------------------------------------------------------------------------
+elseif action == "update_ownership" then
+    local strand_id = string.lower(ARGV[3] or "")
+    if strand_id == "" then
+        return redis.error_reply("ERR: Missing strand_id")
+    end
+
+    if not ensure_strand_loaded(strand_id) then
+        return redis.error_reply("ERR: Strand '" .. strand_id .. "' does not exist")
+    end
+    local strand_key = prefix .. "strand:" .. strand_id
+
+    local meta = redis.call('HMGET', strand_key,
+        "state", "project", "parent_branch", "base_branch",
+        "canonical_repo", "repo_id", "shared_paths",
+        "gate_token", "audit_token", "inspected_tree_sha")
+    local old_state = meta[1] or ""
+    if is_inactive_state(old_state) then
+        return redis.error_reply("ERR: Cannot update ownership on inactive strand '" .. strand_id .. "' (state: " .. old_state .. ")")
+    end
+
+    local project = string.lower(meta[2] or "")
+    local parent_branch = non_empty(meta[3], meta[4] or "main")
+    local canonical_repo = meta[5] or ""
+    local repo_id = string.lower(meta[6] or "")
+    local strand_shared_raw = meta[7] or ""
+    local gate_token = meta[8] or ""
+    local audit_token = meta[9] or ""
+    local inspected_tree_sha = meta[10] or ""
+
+    local owned_list, owned_err = parse_pattern_list(ARGV[4] or "")
+    if not owned_list then
+        return redis.error_reply("ERR: " .. owned_err)
+    end
+    local repo_shared_list, rs_err = parse_pattern_list(ARGV[5] or "")
+    if not repo_shared_list then
+        return redis.error_reply("ERR: " .. rs_err)
+    end
+    local strand_shared = parse_pattern_list(strand_shared_raw) or {}
+    local shared_list = {}
+    local seen_shared = {}
+    for _, sp in ipairs(strand_shared) do
+        if not seen_shared[sp] then seen_shared[sp] = true; table.insert(shared_list, sp) end
+    end
+    for _, sp in ipairs(repo_shared_list) do
+        if not seen_shared[sp] then seen_shared[sp] = true; table.insert(shared_list, sp) end
+    end
+
+    -- Enforce pairwise ownership disjointness against active siblings on same parent_branch
+    if #owned_list > 0 then
+        local candidate_prefixes = { prefix }
+        if mirror_to_vine and prefix == "rhizo:" then
+            table.insert(candidate_prefixes, "vine:")
+        elseif mirror_to_rhizo then
+            table.insert(candidate_prefixes, "rhizo:")
+        end
+        local checked_sids = {}
+        for _, pfx in ipairs(candidate_prefixes) do
+            local sids = redis.call('SMEMBERS', pfx .. "strands")
+            for _, sid in ipairs(sids) do
+                local sid_low = string.lower(sid)
+                if sid_low ~= strand_id and not checked_sids[sid_low] then
+                    checked_sids[sid_low] = true
+                    local sk = pfx .. "strand:" .. sid_low
+                    if redis.call('EXISTS', sk) == 1 then
+                        local smeta = redis.call('HMGET', sk, "state", "parent_branch", "base_branch", "project", "canonical_repo", "owned_paths", "shared_paths", "repo_id")
+                        local sst = smeta[1] or ""
+                        if not is_inactive_state(sst) then
+                            local sparent = non_empty(smeta[2], smeta[3] or "main")
+                            local sproj = string.lower(smeta[4] or "")
+                            local scanon = smeta[5] or ""
+                            local srepo_id = smeta[8] or ""
+                            local same_repo = is_same_repo(repo_id, canonical_repo, srepo_id, scanon, project, sproj)
+                            if same_repo and sparent == parent_branch and smeta[6] and smeta[6] ~= "" then
+                                local sib_owned = parse_pattern_list(smeta[6])
+                                local sib_shared_raw = parse_pattern_list(smeta[7] or "") or {}
+                                local sib_shared = {}
+                                local seen_sib = {}
+                                for _, sp in ipairs(sib_shared_raw) do
+                                    if not seen_sib[sp] then seen_sib[sp] = true; table.insert(sib_shared, sp) end
+                                end
+                                for _, sp in ipairs(repo_shared_list) do
+                                    if not seen_sib[sp] then seen_sib[sp] = true; table.insert(sib_shared, sp) end
+                                end
+                                if sib_owned and #sib_owned > 0 then
+                                    for _, p1 in ipairs(owned_list) do
+                                        for _, p2 in ipairs(sib_owned) do
+                                            if patterns_overlap(p1, p2) then
+                                                local overlap_shared = (is_pattern_covered_by_list(p1, shared_list) and is_pattern_covered_by_list(p1, sib_shared)) or
+                                                                       (is_pattern_covered_by_list(p2, shared_list) and is_pattern_covered_by_list(p2, sib_shared))
+                                                if not overlap_shared then
+                                                    return redis.error_reply("ERR: Ownership overlap on parent_branch '" .. parent_branch .. "' with active strand '" .. sid_low .. "': '" .. p1 .. "' overlaps '" .. p2 .. "'")
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local owned_json = encode_json_array(owned_list)
+    local upper_state = string.upper(old_state)
+    local tokens_cleared = (
+        upper_state == "GATE_PASSED" or
+        upper_state == "SUBMITTED" or
+        upper_state == "RATIFIED" or
+        gate_token ~= "" or
+        audit_token ~= "" or
+        inspected_tree_sha ~= ""
+    )
+
+    local effective_state = old_state
+    if tokens_cleared then
+        effective_state = "PROVISIONED"
+        redis.call('HSET', strand_key,
+            "owned_paths", owned_json,
+            "gate_token", "",
+            "audit_token", "",
+            "inspected_tree_sha", "",
+            "state", "PROVISIONED",
+            "status", "PROVISIONED",
+            "lifecycle_state", "PROVISIONED"
+        )
+        update_strand_state(strand_id, old_state, "PROVISIONED", project)
+        mirror_strand_fields(strand_id, old_state, "PROVISIONED", project, {
+            owned_paths = owned_json,
+            gate_token = "",
+            audit_token = "",
+            inspected_tree_sha = "",
+            state = "PROVISIONED",
+            status = "PROVISIONED",
+            lifecycle_state = "PROVISIONED"
+        }, nil)
+    else
+        redis.call('HSET', strand_key, "owned_paths", owned_json)
+        mirror_strand_fields(strand_id, nil, nil, nil, {
+            owned_paths = owned_json
+        }, nil)
+    end
+
+    publish_monitor("update_ownership", strand_id, project, effective_state)
+
+    return string.format(
+        '{"status":"OK","id":%s,"owned_paths":%s,"state":%s,"tokens_cleared":%s}',
+        cjson.encode(strand_id),
+        owned_json,
+        cjson.encode(effective_state),
+        tokens_cleared and "true" or "false"
+    )
 
 else
     return redis.error_reply("ERR: Unknown strand action '" .. action .. "'")

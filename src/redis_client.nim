@@ -1115,6 +1115,95 @@ proc evalStrandLua*(action: string, args: openArray[string]): JsonNode =
         "audit_round": nextVal
       }
 
+    of "update_ownership":
+      let strandId = if args.len > 0: args[0].toLowerAscii else: ""
+      if strandId.len == 0:
+        var err = newJObject(); err["error"] = %"ERR: Missing strand_id"; return err
+      if not gFallbackStrands.hasKey(strandId):
+        var err = newJObject(); err["error"] = %("ERR: Strand '" & strandId & "' does not exist"); return err
+      var s = gFallbackStrands[strandId]
+      let oldState = s.getOrDefault("state").getStr("")
+      if isInactiveFallbackState(oldState):
+        var err = newJObject()
+        err["error"] = %("ERR: Cannot update ownership on inactive strand '" & strandId & "' (state: " & oldState & ")")
+        return err
+
+      let ownedRaw = if args.len > 1: args[1] else: "[]"
+      let repoSharedRaw = if args.len > 2: args[2] else: "[]"
+      let ownedParsed = if ownedRaw.len > 0: parseJsonStringList(%*{"p": ownedRaw}, "p") else: @[]
+      let repoSharedParsed = if repoSharedRaw.len > 0: parseJsonStringList(%*{"p": repoSharedRaw}, "p") else: @[]
+      let strandSharedParsed = parseJsonStringList(s, "shared_paths")
+
+      var normOwned: seq[string] = @[]
+      for p in ownedParsed:
+        let np = normalizeRelPath(p)
+        if np.len == 0:
+          var err = newJObject(); err["error"] = %("ERR: Invalid ownership pattern: " & p); return err
+        if np notin normOwned: normOwned.add(np)
+
+      var normShared: seq[string] = @[]
+      for p in strandSharedParsed & repoSharedParsed:
+        let np = normalizeRelPath(p)
+        if np.len > 0 and np notin normShared: normShared.add(np)
+
+      var normRepoShared: seq[string] = @[]
+      for p in repoSharedParsed:
+        let np = normalizeRelPath(p)
+        if np.len > 0 and np notin normRepoShared: normRepoShared.add(np)
+
+      let parentBranch = s.getOrDefault("parent_branch").getStr(s.getOrDefault("base_branch").getStr("main"))
+      let project = s.getOrDefault("project").getStr("").toLowerAscii
+      let canonicalRepo = s.getOrDefault("canonical_repo").getStr("")
+      let repoId = s.getOrDefault("repo_id").getStr("")
+
+      if normOwned.len > 0:
+        for sid, sib in gFallbackStrands:
+          if sid.toLowerAscii == strandId: continue
+          let sst = sib.getOrDefault("state").getStr("")
+          if isInactiveFallbackState(sst): continue
+          let sibParent = sib.getOrDefault("parent_branch").getStr(sib.getOrDefault("base_branch").getStr("main"))
+          let sibProj = sib.getOrDefault("project").getStr("").toLowerAscii
+          let sibCanon = sib.getOrDefault("canonical_repo").getStr("")
+          let sibRepoId = sib.getOrDefault("repo_id").getStr("")
+          let sameRepo = isSameRepo(repoId, canonicalRepo, sibRepoId, sibCanon, project, sibProj)
+          if sameRepo and sibParent == parentBranch:
+            let sibOwned = parseJsonStringList(sib, "owned_paths")
+            let sibShared = parseJsonStringList(sib, "shared_paths") & normRepoShared
+            for p1 in normOwned:
+              for p2 in sibOwned:
+                if patternsOverlap(p1, p2):
+                  let overlapShared = (patternCoveredByList(p1, normShared) and patternCoveredByList(p1, sibShared)) or
+                                      (patternCoveredByList(p2, normShared) and patternCoveredByList(p2, sibShared))
+                  if not overlapShared:
+                    var err = newJObject()
+                    err["error"] = %("ERR: Ownership overlap on parent_branch '" & parentBranch & "' with active strand '" & sid & "': '" & p1 & "' overlaps '" & p2 & "'")
+                    return err
+
+      let upperState = oldState.toUpperAscii
+      let gateTok = s.getOrDefault("gate_token").getStr("")
+      let auditTok = s.getOrDefault("audit_token").getStr("")
+      let inspSha = s.getOrDefault("inspected_tree_sha").getStr("")
+      let tokensCleared = (upperState in ["GATE_PASSED", "SUBMITTED", "RATIFIED"] or
+                           gateTok.len > 0 or auditTok.len > 0 or inspSha.len > 0)
+      var effectiveState = oldState
+      s["owned_paths"] = %($(%normOwned))
+      if tokensCleared:
+        effectiveState = "PROVISIONED"
+        s["gate_token"] = %""
+        s["audit_token"] = %""
+        s["inspected_tree_sha"] = %""
+        s["state"] = %"PROVISIONED"
+        s["status"] = %"PROVISIONED"
+        s["lifecycle_state"] = %"PROVISIONED"
+      gFallbackStrands[strandId] = s
+      return %*{
+        "status": "OK",
+        "id": strandId,
+        "owned_paths": normOwned,
+        "state": effectiveState,
+        "tokens_cleared": tokensCleared
+      }
+
     else:
       var err = newJObject()
       err["error"] = %("Unknown action: " & action)
@@ -1316,6 +1405,9 @@ proc resolveStrandByPathRedis*(path: string, machineId: string = ""): JsonNode =
 
 proc pruneStrandRedis*(strandId: string): JsonNode =
   return evalStrandLua("prune", [strandId])
+
+proc updateOwnershipRedis*(strandId: string, ownedPaths: seq[string], repoSharedPaths: seq[string] = @[]): JsonNode =
+  return evalStrandLua("update_ownership", [strandId, $(%ownedPaths), $(%repoSharedPaths)])
 
 # --- SESSION RESOLUTION HELPERS ---
 

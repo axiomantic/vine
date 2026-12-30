@@ -137,7 +137,8 @@ Rhizo, Garden, and Vine coordinate all multi-agent work through the **Work Item 
 | `vine audit status` / `vine audit set-ticket` | Query audit state or register a delivery ticket SHA-256 hash in Redis. |
 | `vine weave [<task_id>] [--base <ref>]` | Lead Orchestrator fast-forwards ratified strand into `--base` and prunes workspace. |
 | `vine sync [--parent <ref>] [--rebase]` | Re-sync diverged parent/epic changes (merge by default, returning `conflicted_files` on conflict), refresh `intended_merge_base`, and clear stale Key 2/Key 3 tokens. |
-| `vine prune [--max-age <hours>]` | Garbage-collect merged, stale, or abandoned strands. |
+| `vine own <task_id> [--add <paths>] [--remove <paths>] [--set <paths>] [--repo <path>] [--json]` | Inspect or atomically update `owned_paths` (enforcing sibling disjointness and clearing stale Key 2/3 tokens). |
+| `vine prune [task_id] [--task <id>] [--max-age <hours>] [--all-machines] [--apply]` | Garbage-collect merged/stale strands, or target a single `<task_id>` (alias `drop`). |
 | `vine guide <install\|check\|uninstall>` | Manage the Vine Coordination Guide block in `AGENTS.md`. |
 
 ### Standard Operating Procedure (Summary)

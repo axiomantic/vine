@@ -2918,4 +2918,140 @@ id = "acme/widget-explicit"
       check pfRes["status"].getStr() == "remote_push_failed"
       let mFail = getStrandRedis(tidFail)
       check mFail["state"].getStr() != "SUBMITTED"
+
+  test "vine own updates ownership, rejects sibling overlaps, clears stale tokens; targeted vine prune removes only target":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+      let repo = createRepo("own-and-prune-repo")
+      commitFile(repo, "src/a.nim", "proc a*(): int = 1\n", "add a")
+      commitFile(repo, "src/b.nim", "proc b*(): int = 2\n", "add b")
+      commitFile(repo, "src/c.nim", "proc c*(): int = 3\n", "add c")
+
+      let tidA = nextId("own-a")
+      let tidB = nextId("own-b")
+      let (mA, cA) = doStrandNew(tidA, repoDirParam = repo, parentBranch = "main", ownPaths = @["src/a.nim"])
+      check cA == 0
+      let dirA = mA["strand_path"].getStr()
+      let (mB, cB) = doStrandNew(tidB, repoDirParam = repo, parentBranch = "main", ownPaths = @["src/b.nim"])
+      check cB == 0
+      let dirB = mB["strand_path"].getStr()
+
+      # 1. Edit outside owned scope fails gate with ExitGateOwnershipViolation (9),
+      #    then vine own --add expands owned_paths and gate passes (0).
+      commitFile(dirA, "src/c.nim", "proc c*(): int = 30\n", "edit c outside own")
+      let (gFail, gFailCode) = doBraidGate(
+        strandDirParam = dirA, baseRefParam = "main",
+        allowNoChangelog = true, testCmdParam = "nim check --hints:off src/c.nim"
+      )
+      check gFailCode == ExitGateOwnershipViolation
+      check gFail["status"].getStr() == "ownership_violation"
+
+      let addOut = runVineInProcess(["own", tidA, "--add", "src/c.nim", "--json"])
+      check addOut.code == 0
+      let addJson = parseJson(addOut.outStr)
+      check addJson["status"].getStr() == "updated"
+      check addJson["owned_paths"] == % @["src/a.nim", "src/c.nim"]
+
+      let (gPass, gPassCode) = doBraidGate(
+        strandDirParam = dirA, baseRefParam = "main",
+        allowNoChangelog = true, testCmdParam = "nim check --hints:off src/c.nim"
+      )
+      check gPassCode == 0
+      check gPass["status"].getStr() == "green"
+
+      # 2. Overlapping sibling ownership via --add and --set is rejected with exit 9 and preserves original owned_paths
+      let (ovAdd, ovAddCode) = doStrandOwn(tidA, addPaths = @["src/b.nim"])
+      check ovAddCode == ExitGateOwnershipViolation
+      check ovAdd["status"].getStr() == "ownership_conflict"
+      check parseJsonStringList(getStrandRedis(tidA), "owned_paths") == @["src/a.nim", "src/c.nim"]
+
+      let (ovSet, ovSetCode) = doStrandOwn(tidA, setPaths = @["src/b.nim"], useSet = true)
+      check ovSetCode == ExitGateOwnershipViolation
+      check ovSet["status"].getStr() == "ownership_conflict"
+      check parseJsonStringList(getStrandRedis(tidA), "owned_paths") == @["src/a.nim", "src/c.nim"]
+
+      # 3. --remove / --set clears stale gate_token, audit_token, inspected_tree_sha and resets state to PROVISIONED
+      discard updateGateRedis(tidA, "GATE_PASSED", "tok-gate-123", "tree-abc", "out-xyz")
+      discard inspectStrandRedis(tidA, "tree-abc")
+      let ratified = ratifyStrandRedis(tidA, "vine-auditor-pub", "vine-auditor-z", "tok-audit-456", "ok")
+      check ratified["status"].getStr() == "OK"
+      check ratified["state"].getStr() == "RATIFIED"
+
+      let (remRes, remCode) = doStrandOwn(tidA, removePaths = @["src/c.nim"])
+      check remCode == 0
+      check remRes["status"].getStr() == "updated"
+      check remRes["owned_paths"] == % @["src/a.nim"]
+      check remRes["state"].getStr() == "PROVISIONED"
+      check remRes["tokens_cleared"].getBool() == true
+      let mAfterRem = getStrandRedis(tidA)
+      check mAfterRem["state"].getStr() == "PROVISIONED"
+      check mAfterRem["status"].getStr() == "PROVISIONED"
+      check mAfterRem["lifecycle_state"].getStr() == "PROVISIONED"
+      check mAfterRem.getOrDefault("gate_token").getStr("") == ""
+      check mAfterRem.getOrDefault("audit_token").getStr("") == ""
+      check mAfterRem.getOrDefault("inspected_tree_sha").getStr("") == ""
+
+      # --set with empty string clears owned_paths to [] and rejects combining --set with --add/--remove
+      let badCombo = runVineInProcess(["own", tidA, "--set", "src/a.nim", "--add", "src/c.nim"])
+      check badCombo.code == 2
+      let clearRes = runVineInProcess(["own", tidA, "--set", "", "--json"])
+      check clearRes.code == 0
+      let clearJson = parseJson(clearRes.outStr)
+      check clearJson["owned_paths"] == newJArray()
+      check parseJsonStringList(getStrandRedis(tidA), "owned_paths").len == 0
+
+      # 4. Targeted prune removes ONLY targetId (worktree + Redis) while leaving active sibling untouched
+      let unknownPrune = doStrandPrune(repoDirParam = repo, dryRun = false, taskIdParam = "nonexistent-task-xyz")
+      check unknownPrune["status"].getStr() == "not_found"
+      check unknownPrune["pruned_count"].getInt() == 0
+
+      let dropUnknownCli = runVineInProcess(["drop", "nonexistent-task-xyz", "--repo", repo])
+      check dropUnknownCli.code == 1
+
+      # Remote strand blocked without --all-machines
+      let tidRemote = nextId("own-remote")
+      let remoteRes = createStrandRedis(
+        strandId = tidRemote,
+        project = "own-and-prune-repo",
+        strandPath = "/tmp/remote-path/" & tidRemote,
+        branch = "strand/" & tidRemote,
+        baseBranch = "main",
+        baseCommit = gitOk(repo, "rev-parse main"),
+        author = "remote-worker",
+        authorPubkey = "remote-worker",
+        orchestrator = "orch",
+        canonicalRepo = repo,
+        machineId = "other-host-999"
+      )
+      check remoteRes["status"].getStr() == "OK"
+      let remBlocked = doStrandPrune(repoDirParam = repo, dryRun = false, allMachines = false, taskIdParam = tidRemote)
+      check remBlocked["status"].getStr() == "remote_strand_blocked"
+      check remBlocked["pruned_count"].getInt() == 0
+      check getStrandRedis(tidRemote).hasKey("id")
+
+      # Remote strand allowed with --all-machines (Redis-only GC)
+      let remAllowed = doStrandPrune(repoDirParam = repo, dryRun = false, allMachines = true, taskIdParam = tidRemote)
+      check remAllowed["pruned_count"].getInt() == 1
+      check remAllowed["pruned"][0]["task_id"].getStr() == tidRemote
+      check remAllowed["pruned"][0]["reason"].getStr() == "targeted"
+      check remAllowed["pruned"][0]["remote_gc"].getBool() == true
+
+      # Local targeted prune removes tidA only; tidB stays intact
+      let targetPrune = doStrandPrune(repoDirParam = repo, dryRun = false, taskIdParam = tidA)
+      check targetPrune["pruned_count"].getInt() == 1
+      check targetPrune["pruned"][0]["task_id"].getStr() == tidA
+      check targetPrune["pruned"][0]["reason"].getStr() == "targeted"
+      check not dirExists(dirA)
+      let aAfter = getStrandRedis(tidA)
+      check aAfter == nil or aAfter.hasKey("error")
+      check dirExists(dirB)
+      let bAfter = getStrandRedis(tidB)
+      check bAfter != nil and not bAfter.hasKey("error") and bAfter.getOrDefault("id").getStr() == tidB
+
+      # Cleanup tidB via targeted CLI drop alias
+      let dropB = runVineInProcess(["drop", tidB, "--repo", repo, "--apply"])
+      check dropB.code == 0
+      let dropBJson = parseJson(dropB.outStr)
+      check dropBJson["pruned_count"].getInt() == 1
+      check not dirExists(dirB)
 teardownSuite()

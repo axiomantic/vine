@@ -615,64 +615,275 @@ proc resolveStrandAuditor*(explicitAuditor: string = ""): string =
   return ""
 
 
-proc doStrandPrune*(repoDirParam: string = "", maxAgeHours: float = 24.0, dryRun: bool = true, allMachines: bool = false): JsonNode =
-  let listData = doStrandList(repoDirParam, includeAll = false, includeWoven = true)
+proc doStrandOwn*(
+  taskIdParam: string,
+  addPaths: seq[string] = @[],
+  removePaths: seq[string] = @[],
+  setPaths: seq[string] = @[],
+  useSet: bool = false,
+  repoDirParam: string = ""
+): tuple[output: JsonNode, exitCode: int] =
+  let tidInput = taskIdParam.strip()
+  if tidInput.len == 0 or tidInput.startsWith("-"):
+    return (%*{
+      "status": "error",
+      "error": "Invalid task ID: '" & taskIdParam & "'."
+    }, 1)
+
+  let strand = getStrandRedis(tidInput)
+  if strand == nil or strand.kind != JObject or strand.hasKey("error") or
+     (not strand.hasKey("id") and not strand.hasKey("task_id")):
+    return (%*{
+      "status": "not_found",
+      "task_id": tidInput,
+      "error": "Strand '" & tidInput & "' not found"
+    }, 1)
+
+  let taskId = strand.getOrDefault("id").getStr(strand.getOrDefault("task_id").getStr(tidInput))
+  let currentState = strand.getOrDefault("state").getStr(strand.getOrDefault("status").getStr(""))
+  let currentOwned = parseJsonStringList(strand, "owned_paths")
+
+  if currentState.toUpperAscii in ["WOVEN", "MERGED", "WEAVED", "CLOSED", "ABANDONED"]:
+    return (%*{
+      "status": "inactive",
+      "task_id": taskId,
+      "state": currentState,
+      "error": "Cannot update ownership on inactive strand '" & taskId & "' (state: " & currentState & ")"
+    }, 1)
+
+  if not useSet and addPaths.len == 0 and removePaths.len == 0:
+    return (%*{
+      "status": "ok",
+      "task_id": taskId,
+      "owned_paths": currentOwned,
+      "state": currentState
+    }, 0)
+
+  let strandCanon = strand.getOrDefault("canonical_repo").getStr("")
+  let canonRepo = if strandCanon.len > 0 and dirExists(strandCanon): strandCanon
+                  elif repoDirParam.len > 0: repoDirParam.normalizedPath
+                  else: getCurrentDir()
+  let projectName = strand.getOrDefault("project").getStr(canonRepo.splitPath.tail)
+  let parentBranch = strand.getOrDefault("parent_branch").getStr(strand.getOrDefault("base_branch").getStr("main"))
+  let cfg = loadVineConfig(startDir = canonRepo)
+
+  let repoSharedParsed = parsePatternList(canonRepo, cfg.sharedPaths)
+  if not repoSharedParsed.ok:
+    return (%*{
+      "status": "error",
+      "task_id": taskId,
+      "error": "Invalid [ownership].shared_paths pattern: " & repoSharedParsed.err
+    }, 9)
+  let repoSharedPaths = repoSharedParsed.patterns
+
+  let strandSharedParsed = parsePatternList(canonRepo, parseJsonStringList(strand, "shared_paths"))
+  let effectiveSharedPaths = (if strandSharedParsed.ok: strandSharedParsed.patterns else: @[]) & repoSharedPaths
+
+  let currentParsed = parsePatternList(canonRepo, currentOwned)
+  let baseOwned = if currentParsed.ok: currentParsed.patterns else: currentOwned
+
+  var nextOwned: seq[string] = @[]
+  if useSet:
+    let setParsed = parsePatternList(canonRepo, setPaths)
+    if not setParsed.ok:
+      return (%*{
+        "status": "error",
+        "task_id": taskId,
+        "error": "Invalid --set path pattern: " & setParsed.err
+      }, 9)
+    nextOwned = setParsed.patterns
+  else:
+    let addParsed = parsePatternList(canonRepo, addPaths)
+    if not addParsed.ok:
+      return (%*{
+        "status": "error",
+        "task_id": taskId,
+        "error": "Invalid --add path pattern: " & addParsed.err
+      }, 9)
+    let remParsed = parsePatternList(canonRepo, removePaths)
+    if not remParsed.ok:
+      return (%*{
+        "status": "error",
+        "task_id": taskId,
+        "error": "Invalid --remove path pattern: " & remParsed.err
+      }, 9)
+    for p in baseOwned:
+      if p notin remParsed.patterns and p notin nextOwned:
+        nextOwned.add(p)
+    for p in addParsed.patterns:
+      if p notin nextOwned:
+        nextOwned.add(p)
+
+  if nextOwned.len > 0 and cfg.ownership.len > 0:
+    let redisList = listStrandsRedis("", projectName)
+    var activeById = initTable[string, JsonNode]()
+    if redisList != nil and redisList.kind == JObject and redisList.hasKey("strands") and redisList["strands"].kind == JArray:
+      for s in redisList["strands"]:
+        let sid = s.getOrDefault("id").getStr(s.getOrDefault("task_id").getStr("")).toLowerAscii
+        if sid.len > 0 and sid != taskId.toLowerAscii:
+          activeById[sid] = s
+    for otherTask, otherRawPats in cfg.ownership:
+      let otherLow = otherTask.toLowerAscii
+      if otherLow == taskId.toLowerAscii: continue
+      if activeById.hasKey(otherLow):
+        let sib = activeById[otherLow]
+        let sst = sib.getOrDefault("state").getStr(sib.getOrDefault("status").getStr("")).toUpperAscii
+        if sst in ["WOVEN", "MERGED", "WEAVED", "CLOSED", "ABANDONED"]: continue
+        let sibParent = sib.getOrDefault("parent_branch").getStr(sib.getOrDefault("base_branch").getStr("main"))
+        if sibParent != parentBranch: continue
+      let otherParsed = parsePatternList(canonRepo, otherRawPats)
+      if not otherParsed.ok:
+        return (%*{
+          "status": "error",
+          "task_id": taskId,
+          "error": "Invalid [ownership] config for '" & otherTask & "': " & otherParsed.err
+        }, 1)
+      for p1 in nextOwned:
+        for p2 in otherParsed.patterns:
+          if patternsOverlap(p1, p2):
+            let overlapShared = (patternCoveredByList(p1, effectiveSharedPaths) and patternCoveredByList(p1, repoSharedPaths)) or
+                                (patternCoveredByList(p2, effectiveSharedPaths) and patternCoveredByList(p2, repoSharedPaths))
+            if not overlapShared:
+              return (%*{
+                "status": "ownership_conflict",
+                "task_id": taskId,
+                "error": "Ownership conflict against vine.toml [ownership] entry '" & otherTask & "': '" & p1 & "' overlaps '" & p2 & "'"
+              }, 9)
+
+  let updateRes = updateOwnershipRedis(taskId, nextOwned, repoSharedPaths)
+  if updateRes == nil or updateRes.kind != JObject or updateRes.hasKey("error"):
+    let errText = if updateRes != nil and updateRes.kind == JObject:
+                    updateRes.getOrDefault("error").getStr("Failed to update ownership in Redis")
+                  else:
+                    "Failed to update ownership in Redis"
+    if errText.contains("Ownership overlap"):
+      return (%*{
+        "status": "ownership_conflict",
+        "task_id": taskId,
+        "error": errText
+      }, 9)
+    return (%*{
+      "status": "error",
+      "task_id": taskId,
+      "error": errText
+    }, 1)
+
+  let newState = updateRes.getOrDefault("state").getStr(currentState)
+  let tokensCleared = updateRes.getOrDefault("tokens_cleared").getBool(false)
+  return (%*{
+    "status": "updated",
+    "task_id": taskId,
+    "previous_owned_paths": currentOwned,
+    "owned_paths": nextOwned,
+    "state": newState,
+    "tokens_cleared": tokensCleared
+  }, 0)
+
+proc doStrandPrune*(repoDirParam: string = "", maxAgeHours: float = 24.0, dryRun: bool = true, allMachines: bool = false, taskIdParam: string = ""): JsonNode =
   var pruned = newJArray()
   let nowEpoch = getRedisTimeUnix().float
   let localMachineId = getMachineId()
 
-  for item in listData["strands"]:
-    let path = item{"strand_path"}.getStr("")
-    let status = item{"status"}.getStr(item{"state"}.getStr(""))
-    let taskId = item{"task_id"}.getStr(item{"id"}.getStr(""))
+  proc computeAgeHours(item: JsonNode): float =
     let createdNode = item{"created_at"}
     let createdAt = if createdNode != nil and createdNode.kind == JInt: $createdNode.getBiggestInt()
                     elif createdNode != nil and createdNode.kind == JString: createdNode.getStr("")
                     else: ""
-    let canonRepo = item{"canonical_repo"}.getStr("")
-    let strandMachine = item{"machine_id"}.getStr("").strip()
-    let isRemote = strandMachine.len > 0 and strandMachine != localMachineId
-    if isRemote and not allMachines:
-      continue
-    var ageHours = 0.0
-
+    result = 0.0
     try:
       if createdAt.len > 0:
         if createdAt.contains('T'):
           let dt = parse(createdAt, "yyyy-MM-dd'T'HH:mm:ss'Z'", utc())
-          ageHours = (nowEpoch - dt.toTime().toUnix().float) / 3600.0
+          result = (nowEpoch - dt.toTime().toUnix().float) / 3600.0
         else:
-          ageHours = (nowEpoch - parseFloat(createdAt)) / 3600.0
+          result = (nowEpoch - parseFloat(createdAt)) / 3600.0
     except CatchableError: discard
 
+  proc executePruneItem(item: JsonNode, reason: string, isRemote: bool, ageHours: float): JsonNode =
+    let path = item{"strand_path"}.getStr("")
+    let taskId = item{"task_id"}.getStr(item{"id"}.getStr(""))
+    let canonRepo = item{"canonical_repo"}.getStr("")
+    let strandMachine = item{"machine_id"}.getStr("").strip()
+    if not dryRun:
+      if not isRemote and path.len > 0 and dirExists(path):
+        if canonRepo.len > 0 and dirExists(canonRepo):
+          discard execCmdEx("git -C " & quoteShell(canonRepo) & " worktree remove --force " & quoteShell(path))
+          discard execCmdEx("git -C " & quoteShell(canonRepo) & " worktree prune")
+        else:
+          discard execCmdEx("git worktree remove --force " & quoteShell(path))
+        if dirExists(path):
+          try: removeDir(path)
+          except CatchableError: discard
+        if dirExists(path.parentDir()):
+          try: removeDir(path.parentDir())
+          except CatchableError: discard
+      if taskId.len > 0:
+        discard expireStrandReports(taskId, ReportTtlSeconds)
+        discard pruneStrandRedis(taskId)
+    var prunedItem = newJObject()
+    prunedItem["strand_path"] = %path
+    prunedItem["task_id"] = %taskId
+    prunedItem["age_hours"] = %ageHours
+    if strandMachine.len > 0:
+      prunedItem["machine_id"] = %strandMachine
+    if isRemote:
+      prunedItem["remote_gc"] = %true
+    prunedItem["reason"] = %reason
+    return prunedItem
+
+  if taskIdParam.strip().len > 0:
+    let targetLow = taskIdParam.strip().toLowerAscii
+    var targetItem: JsonNode = nil
+    let direct = getStrandRedis(targetLow)
+    if direct != nil and direct.kind == JObject and not direct.hasKey("error") and
+       direct.getOrDefault("id").getStr(direct.getOrDefault("task_id").getStr("")).toLowerAscii == targetLow:
+      targetItem = direct
+    else:
+      let listData = doStrandList(repoDirParam, includeAll = true, includeWoven = true)
+      if listData.hasKey("strands") and listData["strands"].kind == JArray:
+        for item in listData["strands"]:
+          let tid = item{"task_id"}.getStr(item{"id"}.getStr("")).toLowerAscii
+          if tid == targetLow:
+            targetItem = item
+            break
+    if targetItem == nil:
+      return %*{
+        "dry_run": dryRun,
+        "status": "not_found",
+        "error": "Strand '" & taskIdParam.strip() & "' not found",
+        "pruned_count": 0,
+        "pruned": pruned
+      }
+    let taskId = targetItem{"task_id"}.getStr(targetItem{"id"}.getStr(""))
+    let strandMachine = targetItem{"machine_id"}.getStr("").strip()
+    let isRemote = strandMachine.len > 0 and strandMachine != localMachineId
+    if isRemote and not allMachines:
+      return %*{
+        "dry_run": dryRun,
+        "status": "remote_strand_blocked",
+        "error": "Strand '" & taskId & "' belongs to remote host '" & strandMachine & "'; pass --all-machines for Redis-only GC.",
+        "pruned_count": 0,
+        "pruned": pruned
+      }
+    pruned.add(executePruneItem(targetItem, "targeted", isRemote, computeAgeHours(targetItem)))
+    var res = newJObject()
+    res["dry_run"] = %dryRun
+    res["pruned_count"] = %(pruned.len)
+    res["pruned"] = pruned
+    return res
+
+  let listData = doStrandList(repoDirParam, includeAll = false, includeWoven = true)
+  for item in listData["strands"]:
+    let status = item{"status"}.getStr(item{"state"}.getStr(""))
+    let strandMachine = item{"machine_id"}.getStr("").strip()
+    let isRemote = strandMachine.len > 0 and strandMachine != localMachineId
+    if isRemote and not allMachines:
+      continue
+    let ageHours = computeAgeHours(item)
     let shouldPrune = (status in ["WEAVED", "WOVEN", "MERGED", "CLOSED"]) or (ageHours >= maxAgeHours)
     if shouldPrune:
-      if not dryRun:
-        if not isRemote and path.len > 0 and dirExists(path):
-          if canonRepo.len > 0 and dirExists(canonRepo):
-            discard execCmdEx("git -C " & quoteShell(canonRepo) & " worktree remove --force " & quoteShell(path))
-            discard execCmdEx("git -C " & quoteShell(canonRepo) & " worktree prune")
-          else:
-            discard execCmdEx("git worktree remove --force " & quoteShell(path))
-          if dirExists(path):
-            try: removeDir(path)
-            except CatchableError: discard
-          if dirExists(path.parentDir()):
-            try: removeDir(path.parentDir())
-            except CatchableError: discard
-        if taskId.len > 0:
-          discard expireStrandReports(taskId, ReportTtlSeconds)
-          discard pruneStrandRedis(taskId)
-      var prunedItem = newJObject()
-      prunedItem["strand_path"] = %path
-      prunedItem["task_id"] = %taskId
-      prunedItem["age_hours"] = %ageHours
-      if strandMachine.len > 0:
-        prunedItem["machine_id"] = %strandMachine
-      if isRemote:
-        prunedItem["remote_gc"] = %true
-      prunedItem["reason"] = if status in ["WEAVED", "WOVEN", "MERGED", "CLOSED"]: %status else: %"expired"
-      pruned.add(prunedItem)
+      let reason = if status in ["WEAVED", "WOVEN", "MERGED", "CLOSED"]: status else: "expired"
+      pruned.add(executePruneItem(item, reason, isRemote, ageHours))
 
   var res = newJObject()
   res["dry_run"] = %dryRun

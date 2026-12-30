@@ -17,7 +17,8 @@
 | `vine changelog [entry]` | Appends entry to changelog under `## [Unreleased]`, or queues idempotently in Redis on `epic/*` child strands without touching `CHANGELOG.md`. Supports `--ensure-unreleased`, `--section <sec>`, `--epic <branch>`, `--local`, `--list`, `--assemble`, `--check`, and `--json`. | `vine changelog "Add feature"` |
 | `vine list` | Displays active strands, branch mappings, and manifests. | `vine list` |
 | `vine sync [--parent <ref>] [--rebase]` | Re-synchronizes diverged parent/epic changes into active strand (merge by default, surfacing `conflicted_files` and next steps on conflict) and calls `sync_base` in Redis to refresh `base_commit` / `intended_merge_base` and clear stale Key 2/Key 3 fields (clearing `ExitGateStaleContract` and `ExitGateBaseDiverged`). | `vine sync` |
-| `vine prune [--max-age <hours>]` | Garbage collects stale, merged, or abandoned strands. | `vine prune` |
+| `vine own <task_id>` | Inspects or atomically updates a strand's `owned_paths` (`--add`, `--remove`, `--set`, `--repo`, `--json`). Enforces active sibling disjointness on the same repo and `parent_branch` (exit `9`) and clears stale `gate_token`, `audit_token`, and `inspected_tree_sha`, resetting state to `PROVISIONED`. | `vine own task-101 --add "src/auth/helpers.nim"` |
+| `vine prune [task_id]` | Garbage collects stale/merged/abandoned strands, or targets a single strand by `<task_id>` / `--task <id>` (alias `drop`) regardless of status or age while leaving siblings untouched. Blocks remote-host strands unless `--all-machines` is set. | `vine prune task-101 --apply` |
 | `vine guide <install\|check\|uninstall>` | Manages the Vine Coordination Guide in `AGENTS.md`. | `vine guide install` |
 
 ### Complete `vine submit` & `vine audit` Flag Reference
