@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Key 3 In-Scope `LOW` Defect Blocking & Out-of-Scope Disposition (`src/gate.nim`, `skills/vine/SKILL.md`, `SKILL.md`, `skills/vine/references/cli_and_sop.md`, `docs/two_key_gate.md`)**: Appended severity exit condition and out-of-scope disposition clauses to `Key3AuditRubric` (emitted by `vine audit inspect`) and synced Vine skill and gate documentation so Key 3 blocks on 0 open defects of any severity (`CRIT`, `HIGH`, `MED`, or `LOW`; reserving `INFO` strictly for zero-code-change factual observations) inside the strand's diff and mandates an `Out-of-Scope Defects & Debt Spotted` section (or `None`) in every Auditor Report for the Lead Orchestrator to fix or sow via `garden plant` before the next wave.
+
 ## [0.2.39] - 2026-12-30
 
 ### Added

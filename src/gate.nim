@@ -770,7 +770,9 @@ const Key3AuditRubric* = """1. Pillar 1 (Closed-Circuit Two-Point Diff): Provide
    - Arbitrary "sufficiency" concepts or magic count/score/hop thresholds (count >= N, score > X, "hasSufficient...") as a proxy for structural or semantic completeness;
    - Word, substring, or prefix matching (contains, startsWith, static keyword lists) to classify intent, infer state, or decide control flow where structural AST/type/schema/state-machine/model evaluation belongs;
    - Hardcoded canned templates or domain/benchmark spoofing instead of dynamic data-driven synthesis;
-   - Static word-blacklist pseudo-gates pretending to be semantic quality gates."""
+   - Static word-blacklist pseudo-gates pretending to be semantic quality gates.
+Severity Exit Condition: Key 3 blocks on 0 open defects of any severity (CRIT, HIGH, MED, or LOW) inside the strand's diff (unused imports, lock bugs, edge cases, and stale comments MUST trigger `vine audit reject` and be fixed before weave; reserve INFO strictly for factual observations requiring zero code change).
+Out-of-Scope Disposition: Every Auditor Report MUST include an `Out-of-Scope Defects & Debt Spotted` section (listing every real out-of-scope bug, failing test, monolith, or tech debt observed, or `None`) for the Lead Orchestrator to fix or sow via `garden plant` before moving to the next wave."""
 
 proc matchesSealedContentHash*(content, expectedHash: string): bool =
   ## Compare sealed contract content against an expected SHA-256 hex digest,

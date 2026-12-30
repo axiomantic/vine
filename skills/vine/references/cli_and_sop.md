@@ -121,12 +121,12 @@ The independent **Adversarial Auditor** inspects the strand at `strand_path`:
    - **Pillar 4 (Aggressive Replacement Purge — `CRIT-UNPURGED-LEGACY`)**: All obsolete code, shims, and fallbacks deleted in the same strand. Key 3 `@auditor` MUST reject (`vine audit reject --defect CRIT-UNPURGED-LEGACY ...`) whenever any `DELETE`-disposition legacy path, dual-write shim, or fallback remains in the diff or untouched in base files.
    - **Pillar 5 (Structural Assertion Rigor)**: Full object equality (`assert actual == expected`) and negative controls strictly for tests guarding real runtime behavior or wire/schema/security contracts. Never demand tests for non-behavioral edits or ask to tighten prose-policing tests; reject prose-policing, proof-of-edit, constant-mirroring, and mock-call echo tests as `CRIT-TEST-BLOAT`.
    - **Pillar 6 (Anti-Heuristic & Non-Arbitrary Decision Logic — Overrides Pillar 3)**: Reject (`CRIT-HEURISTIC-HANDWAVE` / `CRIT-HEURISTIC-SPEC`) any diff relying on arbitrary "sufficiency" concepts or magic count/score/hop thresholds (`count >= N`, `score > X`, `hasSufficient...`), word/substring/prefix matching (`contains`, `startsWith`, static keyword lists) to classify intent or decide control flow where structural AST/type/schema/state-machine/model evaluation belongs, hardcoded canned templates, or static word-blacklist pseudo-gates.
-3. If defects are found:
+3. If any defect of any severity (`CRIT`, `HIGH`, `MED`, or `LOW` — including unused imports, lock bugs, edge cases, or stale comments) is found inside the strand's diff:
    ```bash
    vine audit reject --reason "Defect description" --auditor <auditor_agent_id>
    ```
    Worker remediates findings inside the strand through the **Delta Re-Pump Loop** and re-submits with `vine submit` (which clears inspection state).
-4. If 0 defects remain:
+4. If 0 open defects of any severity (`CRIT`, `HIGH`, `MED`, or `LOW`; reserve `INFO` strictly for factual observations requiring zero code change) remain inside the strand's diff, include an **`Out-of-Scope Defects & Debt Spotted`** section (listing every real out-of-scope bug, failing test, monolith, or tech debt observed, or `None`) in the Auditor Report for the Lead Orchestrator to fix or sow via `garden plant` before moving to the next wave:
    ```bash
    vine audit approve <task_id> --auditor <auditor_agent_id> --ticket <hex> --evidence "Verified <file>:<symbol> and test <test_file>"
    ```
