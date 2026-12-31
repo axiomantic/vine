@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.44] - 2026-12-31
+
 ### Fixed
 - Harden hasHelpFlag against flag values matching 'help' and add active-strand --help/-h no-mutation regression tests.
+
+### Changed
+- **Version Bump (`package.json`, `src/vine.nim`, `vine.nimble`)**: Bumped version to 0.2.44.
 
 ## [0.2.43] - 2026-12-31
 
@@ -635,7 +640,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `braid guide install|check|uninstall`: Embeds the standard Braid Coordination Guide directly into repository `AGENTS.md` files.
 - **NPM Multi-Architecture Packaging**: Published as `@axiomantic/braid` on npm with cross-platform native binary wrappers for macOS, Linux, and Windows.
 
-[Unreleased]: https://github.com/axiomantic/vine/compare/v0.2.43...HEAD
+[Unreleased]: https://github.com/axiomantic/vine/compare/v0.2.44...HEAD
+[0.2.44]: https://github.com/axiomantic/vine/compare/v0.2.43...v0.2.44
 [0.2.43]: https://github.com/axiomantic/vine/compare/v0.2.42...v0.2.43
 [0.2.42]: https://github.com/axiomantic/vine/compare/v0.2.41...v0.2.42
 [0.1.0]: https://github.com/axiomantic/vine/releases/tag/v0.1.0
