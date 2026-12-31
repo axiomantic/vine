@@ -1,0 +1,11 @@
+id = "replace-line-prefix-toml-seed-rewriter-in-src-weave-nim-651-677-with-table-multiline-safe-update-and-fix-duplicate-step-5-comment"
+title = "Replace line-prefix TOML seed rewriter in src/weave.nim:651-677 with table/multiline-safe update and fix duplicate Step 5 comment"
+season = "spring"
+sunlight = "medium"
+tags = ["vine", "refactor", "debt"]
+status = "SOWN"
+created_at = "2026-12-31T02:57:31Z"
+updated_at = "2026-12-31T05:53:03Z"
+framing_status = "FRAMED"
+frame_authority = "AUTONOMOUS_DEFAULT"
+frame_packet = "# PROBLEM FRAME PACKET\n- Target: src/weave.nim Step 6 seed auto-harvest rewriter\n- Invariant: Extract rewriteSeedTomlWoven(content, nowIso) using table-header and multiline (\"\"\"/''') aware state machine that updates only top-level status/updated_at, inserts missing top-level keys before the first [table], and preserves framing keys byte-for-byte with single trailing newline.\n- Break-It: Seed with multiline frame_packet containing status= and [subtable] containing status=."
