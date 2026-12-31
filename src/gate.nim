@@ -3668,7 +3668,8 @@ proc doStrandAudit*(
                       else:
                         ""
 
-    if effEvidence.len < 20:
+    let contentLen = evClean.len + notesClean.len
+    if contentLen < 20:
       var errObj = newJObject()
       errObj["status"] = %"audit_violation"
       errObj["error"] = %"Audit evidence required: 'vine audit approve' requires substantive verification evidence (--evidence <text> >= 20 chars). Generic rubber-stamps (e.g. 'LGTM') are rejected. Cite the specific file(s), symbols, and test assertions verified under the Six Pillars."
@@ -3688,9 +3689,11 @@ proc doStrandAudit*(
           changedBasenames.add(baseName)
 
     var hasCitedFile = false
-    let lowerEvidence = effEvidence.toLowerAscii
+    let lowerEv = evClean.toLowerAscii
+    let lowerNotes = notesClean.toLowerAscii
     for baseName in changedBasenames:
-      if lowerEvidence.contains(baseName.toLowerAscii):
+      let baseLower = baseName.toLowerAscii
+      if lowerEv.contains(baseLower) or lowerNotes.contains(baseLower):
         hasCitedFile = true
         break
 

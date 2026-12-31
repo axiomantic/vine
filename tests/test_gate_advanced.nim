@@ -1826,11 +1826,12 @@ writeFile(getEnv("VINE_EVAL_PROBE_OUT"),
   test "audit approve preserves both --evidence and --notes without overwriting":
     sandbox:
       allow(nfos.osprocPluginInstance)
-      proc prepareStrand(label: string): tuple[repo, strandPath, reportDir, taskId: string] =
+      proc prepareStrand(label: string, relPath = "src/check.nim"): tuple[repo, strandPath, reportDir, taskId: string] =
         let repo = createTestGitRepo("audit_notes_" & label)
-        createDir(repo / "src")
-        writeFile(repo / "src" / "check.nim", "proc val*(): int = 1\n")
-        gitRun(repo, "add src/check.nim")
+        let repoTarget = repo / relPath
+        createDir(repoTarget.parentDir())
+        writeFile(repoTarget, "proc val*(): int = 1\n")
+        gitRun(repo, "add " & quoteShell(relPath))
         gitRun(repo, "commit -q -m \"init check\"")
 
         let taskId = "task-notes-" & label & "-" & $getCurrentProcessId()
@@ -1840,8 +1841,8 @@ writeFile(getEnv("VINE_EVAL_PROBE_OUT"),
         let projName = resolveProjectName(strandPath, newRes)
         let reportDir = getVineReportDir(projName, taskId)
 
-        writeFile(strandPath / "src" / "check.nim", "proc val*(): int = 2\n")
-        gitRun(strandPath, "add src/check.nim")
+        writeFile(strandPath / relPath, "proc val*(): int = 2\n")
+        gitRun(strandPath, "add " & quoteShell(relPath))
         gitRun(strandPath, "commit -q -m \"feat: bump val\"")
 
         let (_, subCode) = doStrandSubmit(
@@ -1875,6 +1876,18 @@ writeFile(getEnv("VINE_EVAL_PROBE_OUT"),
       ])
       check negCli.code == ExitGateAuditViolation
       check parseJson(negCli.outStr)["status"].getStr() == "audit_violation"
+
+      let negCombinedCli = runVineInProcess([
+        "audit", "approve", s1.taskId,
+        "--dir", s1.strandPath,
+        "--auditor", "vine-auditor-notes",
+        "--evidence", "check.nim",
+        "--notes", "lgtm",
+        "--no-notify",
+        "--json"
+      ])
+      check negCombinedCli.code == ExitGateAuditViolation
+      check parseJson(negCombinedCli.outStr)["status"].getStr() == "audit_violation"
 
       let cliBoth = runVineInProcess([
         "audit", "approve", s1.taskId,
@@ -1960,7 +1973,21 @@ writeFile(getEnv("VINE_EVAL_PROBE_OUT"),
       check cliEvOnly.code == 0
       check parseJson(cliEvOnly.outStr)["evidence"].getStr() == ev
 
+      # (e) Negative control: synthetic "\nNotes: " separator must not satisfy citation for a file named "notes"
+      let s6 = prepareStrand("notes_basename", relPath = "notes")
+      defer:
+        cleanupStrand(s6.repo, s6.strandPath)
+        try: removeDir(s6.reportDir) except CatchableError: discard
 
-
-
-
+      let negSepCite = runVineInProcess([
+        "audit", "approve", s6.taskId,
+        "--dir", s6.strandPath,
+        "--auditor", "vine-auditor-notes",
+        "--evidence", "Verified implementation logic.",
+        "--notes", "ok",
+        "--no-notify",
+        "--json"
+      ])
+      check negSepCite.code == ExitGateAuditViolation
+      check parseJson(negSepCite.outStr)["status"].getStr() == "audit_violation"
+      check parseJson(negSepCite.outStr)["error"].getStr().contains("must cite at least one actual changed file")
