@@ -981,6 +981,53 @@ test_command = "pytest tests/ -v"
       check rBad.errStr.contains("Invalid task ID: '--invalid-flag'")
       check gitRun(repoDir, "branch --list \"*invalid*\"").outStr.strip() == ""
 
+      check hasHelpFlag(@["help"]) == true
+      check hasHelpFlag(@["reject", "--help"]) == true
+      check hasHelpFlag(@["reject", "-h"]) == true
+      check hasHelpFlag(@["reject", "--reason", "help"]) == false
+      check hasHelpFlag(@["--commit", "help"]) == false
+      check hasHelpFlag(@["--", "--help"]) == false
+      check hasHelpFlag(@["reject", "help"]) == false
+
+      # Active-strand --help/-h calls must never mutate HEAD, working tree, or Redis manifest
+      let taskId = nextTaskId("task-help-nomut")
+      let rNew = runVineInProcess(["new", taskId, "--repo", repoDir, "--branch", "strand/" & taskId, "--worktree"])
+      check rNew.code == 0
+      let strandPath = parseJson(rNew.outStr)["strand_path"].getStr()
+      defer: cleanupStrand(repoDir, strandPath)
+
+      commitFile(strandPath, "src/noop.nim", "let x = 1\n", "feat: active strand commit")
+
+      let origCwd = getCurrentDir()
+      setCurrentDir(strandPath)
+      defer: setCurrentDir(origCwd)
+
+      let headBefore = gitRun(strandPath, "rev-parse HEAD").outStr.strip()
+      let manifestBefore = getStrandRedis(taskId)
+      check manifestBefore != nil
+      check manifestBefore.kind == JObject
+      check manifestBefore.hasKey("status")
+
+      let helpChecks = [
+        (args: @["audit", "reject", "--help"], expected: "Usage: vine audit"),
+        (args: @["audit", "reject", "-h"], expected: "Usage: vine audit"),
+        (args: @["audit", "approve", "--help"], expected: "Usage: vine audit"),
+        (args: @["audit", "approve", "-h"], expected: "Usage: vine audit"),
+        (args: @["submit", "--help"], expected: "Usage: vine submit"),
+        (args: @["weave", "--help"], expected: "Usage: vine weave"),
+        (args: @["prune", "--help"], expected: "Usage: vine prune"),
+        (args: @["sync", "--help"], expected: "Usage: vine sync")
+      ]
+      for hc in helpChecks:
+        let rh = runVineInProcess(hc.args)
+        check rh.code == 0
+        check rh.outStr.contains(hc.expected)
+
+      check gitRun(strandPath, "rev-parse HEAD").outStr.strip() == headBefore
+      check gitRun(strandPath, "status --short").outStr.strip() == ""
+      let manifestAfter = getStrandRedis(taskId)
+      check manifestAfter == manifestBefore
+
   test "25: test_vine_delivery_ticket_verification":
     sandbox:
       allow(nfos.osprocPluginInstance)

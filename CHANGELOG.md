@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Harden hasHelpFlag against flag values matching 'help' and add active-strand --help/-h no-mutation regression tests.
+
 ## [0.2.43] - 2026-12-31
 
 ### Fixed

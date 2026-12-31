@@ -41,10 +41,12 @@ proc printHelp*() =
   echo "  --help, -h       Print help"
 
 proc hasHelpFlag*(args: seq[string]): bool =
-  for a in args:
+  for idx, a in args:
     if a == "--":
       return false
-    if a in ["--help", "-h", "help"]:
+    if a in ["--help", "-h"]:
+      return true
+    if idx == 0 and a == "help":
       return true
   return false
 
