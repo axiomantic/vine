@@ -3,9 +3,9 @@ title = "Replace line-prefix TOML seed rewriter in src/weave.nim:651-677 with ta
 season = "spring"
 sunlight = "medium"
 tags = ["vine", "refactor", "debt"]
-status = "SOWN"
+status = "WOVEN"
 created_at = "2026-12-31T02:57:31Z"
-updated_at = "2026-12-31T05:53:03Z"
+updated_at = "2026-12-31T06:17:29Z"
 framing_status = "FRAMED"
 frame_authority = "AUTONOMOUS_DEFAULT"
 frame_packet = "# PROBLEM FRAME PACKET\n- Target: src/weave.nim Step 6 seed auto-harvest rewriter\n- Invariant: Extract rewriteSeedTomlWoven(content, nowIso) using table-header and multiline (\"\"\"/''') aware state machine that updates only top-level status/updated_at, inserts missing top-level keys before the first [table], and preserves framing keys byte-for-byte with single trailing newline.\n- Break-It: Seed with multiline frame_packet containing status= and [subtable] containing status=."
