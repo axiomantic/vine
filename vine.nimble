@@ -1,7 +1,7 @@
 import std/[algorithm, os, strutils]
 
 # Package
-version = "0.2.42"
+version = "0.2.43"
 author = "Axiomantic"
 description = "Zero-Cost Rift CoW Workspaces & Zero-Mirage Git Weaving Engine"
 license = "MIT"

@@ -52,7 +52,7 @@
   - `--task <id>` (aliases `--task-id`, `--strand`): Target task/strand ID.
   - `--auditor <agent_id>` (aliases `--agent`, `--agent-id`, `--id`): Unique auditor agent ID (e.g. `rhizo-kestrel` from `rhizo name`; never a role title unless `--allow-role-id`).
   - `--ticket <hex>` (alias `--token`): Delivery ticket hex from `rhizo listen` / `rhizo drain` (`STRAND_SUBMITTED` delivery; strictly required on `approve`).
-  - `--evidence <text>` (alias `--notes`): Substantive verification evidence citing changed files and symbols (>= 20 chars; strictly required on `approve`).
+  - `--evidence <text>` / `--notes <text>`: Substantive verification evidence citing changed files and symbols (>= 20 chars combined; strictly required on `approve`). `--notes` is a standalone fallback when `--evidence` is omitted and is appended (`\nNotes: ...`) when both are supplied.
   - `--reason <text>`: Defect summary / rejection reason (strictly required on `reject`).
   - `--findings <file>`: Path to audit findings file on `reject` (or inline reason text fallback).
   - `--dir <path>` (`-d`): Explicit path to strand directory.
