@@ -112,8 +112,8 @@ suite "Vine Comprehensive In-Process Verification Suite (39 Tests)":
     check r2.outStr.contains("Created")
     check fileExists(target)
     let content = readFile(target)
-    check GuideVersion == "v1.9"
-    check content.contains("<!-- BEGIN VINE GUIDE [v1.9] -->")
+    check GuideVersion == "v1.10"
+    check content.contains("<!-- BEGIN VINE GUIDE [v1.10] -->")
     check content.contains("<!-- END VINE GUIDE -->")
     check content.contains("Vine Workspace & Strand Coordination Guide")
     check content.contains("skills/vine/SKILL.md")
@@ -1615,7 +1615,25 @@ test_command = "pytest tests/ -v"
       let seedFallbackPath = repoDir / ".garden" / "seeds" / (taskFallbackId & ".toml")
       commitFile(repoDir, "ROADMAP.md", roadmapSentinel, "chore: add roadmap")
       createDir(repoDir / ".garden" / "seeds")
-      writeFile(seedExplicitPath, "id = \"seed-alpha\"\ntitle = \"Alpha Seed\"\nstatus = \"IN_PROGRESS\"\nupdated_at = \"2026-01-01T00:00:00Z\"\n")
+      let statusNoteLine = "status_note = \"leave me untouched\""
+      let framingStatusLine = "framing_status = \"FRAMED\""
+      let frameAuthorityLine = "frame_authority = \"AUTONOMOUS_DEFAULT\""
+      let frameRefLine = "frame_ref = \"frame-alpha-001\""
+      let embeddedPacket = "frame_packet = \"status = \\\"FAKE\\\"; updated_at = \\\"1999-01-01T00:00:00Z\\\"\""
+      let updatedAtNoteLine = "updated_at_note = \"keep me too\""
+      writeFile(
+        seedExplicitPath,
+        "id = \"seed-alpha\"\n" &
+        "title = \"Alpha Seed\"\n" &
+        "status = \"IN_PROGRESS\"\n" &
+        statusNoteLine & "\n" &
+        framingStatusLine & "\n" &
+        frameAuthorityLine & "\n" &
+        frameRefLine & "\n" &
+        embeddedPacket & "\n" &
+        "updated_at = \"2026-01-01T00:00:00Z\"\n" &
+        updatedAtNoteLine & "\n"
+      )
       writeFile(seedFallbackPath, "id = \"" & taskFallbackId & "\"\ntitle = \"Fallback Seed\"\nstatus = \"IN_PROGRESS\"\nupdated_at = \"2026-01-01T00:00:00Z\"\n")
       commitFile(repoDir, "src/main.nim", "echo \"seed init\"\n", "chore: add main")
 
@@ -1651,9 +1669,26 @@ test_command = "pytest tests/ -v"
       let rWeave1 = runVineInProcess(["weave", taskExplicit])
       check rWeave1.code == 0
       let seed1After = readFile(seedExplicitPath)
-      check seed1After.contains("status = \"WOVEN\"")
+      check seed1After.endsWith("\n") and not seed1After.endsWith("\n\n")
+      let seed1Lines = seed1After.splitLines()
+      check seed1Lines.contains("status = \"WOVEN\"")
+      check not seed1Lines.contains("status = \"IN_PROGRESS\"")
       check not seed1After.contains("2026-01-01T00:00:00Z")
-      check seed1After.contains("updated_at = \"20")
+      check seed1Lines.contains(statusNoteLine)
+      check seed1Lines.contains(framingStatusLine)
+      check seed1Lines.contains(frameAuthorityLine)
+      check seed1Lines.contains(frameRefLine)
+      check seed1Lines.contains(embeddedPacket)
+      check seed1Lines.contains(updatedAtNoteLine)
+      var updatedAtCount = 0
+      var statusCount = 0
+      for line in seed1Lines:
+        if line.startsWith("updated_at = \"20"):
+          inc updatedAtCount
+        if line.startsWith("status = "):
+          inc statusCount
+      check updatedAtCount == 1
+      check statusCount == 1
       check readFile(repoDir / "ROADMAP.md") == roadmapSentinel
 
       # 2. Fallback to task_id when --seed is omitted

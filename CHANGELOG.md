@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Key 3 Out-of-Scope Auto-Drain Rubric & Seed Framing Preservation (`src/gate.nim`, `src/guide.nim`, `AGENTS.md`, `skills/vine/SKILL.md`, `SKILL.md`, `skills/vine/references/cli_and_sop.md`, `tests/test_vine_comprehensive.nim`)**: Aligned `Key3AuditRubric` `Out-of-Scope Disposition`, bumped `GuideVersion` from `v1.9` to `v1.10` (syncing `AGENTS.md`), and updated Vine skill and SOP docs for first-class seed framing (`UNFRAMED` | `FRAMED` | `BYPASSED`), byte-for-byte framing preservation during `vine weave` auto-harvest, and continuous autonomous wave-by-wave auto-drain (`frame_authority = "AUTONOMOUS_DEFAULT"`, excluding pure `INFO`/cosmetic churn). Verified `src/weave.nim` line-by-line seed rewriter with a negative-control assertion in `tests/test_vine_comprehensive.nim` (`test_vine_seed_strand_linkage_and_weave`) covering `framing_status`, `frame_authority`, `frame_ref`, `status_note`, `updated_at_note`, and an embedded single-line escaped `frame_packet` containing literal `status = "FAKE"` and `updated_at = "1999-01-01T00:00:00Z"`.
+
 ## [0.2.40] - 2026-12-30
 
 ### Changed
