@@ -3,9 +3,9 @@ title = "Harden hasHelpFlag against positional/value 'help' and add active-stran
 season = "hardening"
 sunlight = "low"
 tags = ["vine", "cli", "help", "tests"]
-status = "SOWN"
+status = "WOVEN"
 created_at = "2026-12-31T15:26:20Z"
-updated_at = "2026-12-31T15:26:20Z"
+updated_at = "2026-12-31T15:35:15Z"
 framing_status = "FRAMED"
 frame_authority = "AUTONOMOUS_DEFAULT"
 frame_packet = "Target: src/vine.nim:43-49 (hasHelpFlag) and tests/test_vine_comprehensive.nim (test 24). Problem: hasHelpFlag matches 'help' anywhere in args[1..^1], so flag values like '--reason help' or '--commit help' trigger help instead of running the command; also test 24 does not verify --help/-h leaves an active strand untouched. Seam: extend existing hasHelpFlag proc in src/vine.nim (return true only for '--help'/'-h' before '--', or idx==0 and 'help'; return false on '--') and fold unit + active-strand zero-mutation regression assertions into test 24 in tests/test_vine_comprehensive.nim. No new modules or dependencies. Break-It check: run test 24 verifying '--reason help', '--commit help', '-- --help' return false, and running audit reject/approve, submit, weave, prune, sync with --help/-h inside a live strand leaves Redis manifest fields and git HEAD unchanged with exit 0."
