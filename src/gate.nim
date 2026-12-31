@@ -1375,6 +1375,7 @@ proc writeAuditMarkdownReport*(
   lines.add("")
   lines.add("## Verdict Details")
   lines.add("")
+  let findings = formatGateField(auditRes, "findings", "")
   if verdict == "AUDIT_REJECTED":
     let reason = resolveField(auditRes, manifest, "rejection_reason", "(none)")
     lines.add(reason)
@@ -1386,7 +1387,6 @@ proc writeAuditMarkdownReport*(
       if tags.len > 0:
         lines.add("")
         lines.add("- **Defect Codes**: " & tags.join(", "))
-    let findings = formatGateField(auditRes, "findings", "")
     if findings.len > 0:
       lines.add("")
       lines.add("### Findings")
@@ -1395,6 +1395,11 @@ proc writeAuditMarkdownReport*(
   else:
     let evidence = formatGateField(auditRes, "evidence", "(none)")
     lines.add(evidence)
+    if findings.len > 0:
+      lines.add("")
+      lines.add("### Detailed Review")
+      lines.add("")
+      lines.add(findings)
 
   var traceInfo = extractTraceRefFromNode(auditRes)
   if traceInfo.traceNode == nil and traceInfo.sha256Hex.len == 0:
@@ -1425,8 +1430,20 @@ proc writeAuditMarkdownReport*(
     lines.add(forensicsMd)
   lines.add("")
 
-  let content = lines.join("\n")
   let roundName = "audit-round-" & $roundNum & ".md"
+  let existingRoundPath = getVineReportDir(effProject, effTaskId) / roundName
+  if fileExists(existingRoundPath):
+    let existingRaw = try: readFile(existingRoundPath) except CatchableError: ""
+    let existingStripped = existingRaw.strip()
+    if existingStripped.len > 0 and
+       not existingStripped.startsWith("# Vine Key 3 Audit Report (Round ") and
+       existingStripped != findings.strip():
+      lines.add("## Auditor Review (Preserved)")
+      lines.add("")
+      lines.add(existingStripped)
+      lines.add("")
+
+  let content = lines.join("\n")
   let rRes = writeStrandReport(
     project = effProject,
     taskId = effTaskId,
@@ -2966,6 +2983,63 @@ proc doStrandSubmit*(
 
   return (res, 0)
 
+proc extractLockfileVersion(evalDir, gitRef, relPath: string): string =
+  if gitRef.len == 0 or relPath.len == 0:
+    return ""
+  let (showOut, showCode) = execCmdEx("git -C " & quoteShell(evalDir) & " show " & quoteShell(gitRef & ":" & relPath))
+  if showCode != 0 or showOut.strip().len == 0:
+    return ""
+  try:
+    let node = parseJson(showOut)
+    if node.kind == JObject:
+      if node.hasKey("version") and node["version"].kind == JString:
+        let v = node["version"].getStr("").strip()
+        if v.len > 0:
+          return v
+      if node.hasKey("packages") and node["packages"].kind == JObject:
+        let pkgs = node["packages"]
+        if pkgs.hasKey("") and pkgs[""].kind == JObject:
+          let rootPkg = pkgs[""]
+          if rootPkg.hasKey("version") and rootPkg["version"].kind == JString:
+            return rootPkg["version"].getStr("").strip()
+  except CatchableError:
+    discard
+  return ""
+
+proc collectOmittedLockfiles(evalDir, baseRef, headRef, diffRange: string): tuple[entries: JsonNode, summaryNote: string] =
+  var entries = newJArray()
+  var noteParts: seq[string] = @[]
+  let (numOut, numCode) = execCmdEx(
+    "git -C " & quoteShell(evalDir) & " diff --numstat " & quoteShell(diffRange) & " -- '*.lock' '*-lock.json'"
+  )
+  if numCode != 0 or numOut.strip().len == 0:
+    return (entries, "")
+  for line in numOut.splitLines():
+    let trimmed = line.strip()
+    if trimmed.len == 0: continue
+    let parts = line.split('\t')
+    if parts.len < 3: continue
+    let adds = try: parseInt(parts[0].strip()) except CatchableError: 0
+    let dels = try: parseInt(parts[1].strip()) except CatchableError: 0
+    let path = parts[2..^1].join("\t").strip()
+    if path.len == 0: continue
+    var item = newJObject()
+    item["path"] = %path
+    item["additions"] = %adds
+    item["deletions"] = %dels
+    var desc = path & " (+" & $adds & "/-" & $dels & ")"
+    if path.toLowerAscii.endsWith("-lock.json"):
+      let vFrom = extractLockfileVersion(evalDir, baseRef, path)
+      let vTo = extractLockfileVersion(evalDir, headRef, path)
+      if vFrom != vTo and (vFrom.len > 0 or vTo.len > 0):
+        item["version_from"] = %vFrom
+        item["version_to"] = %vTo
+        desc = path & " (" & (if vFrom.len > 0: vFrom else: "?") & " -> " & (if vTo.len > 0: vTo else: "?") & ", +" & $adds & "/-" & $dels & ")"
+    entries.add(item)
+    noteParts.add(desc)
+  let summaryNote = if noteParts.len > 0: "[Omitted lockfile hunks: " & noteParts.join("; ") & "]" else: ""
+  return (entries, summaryNote)
+
 proc doStrandAuditInspect*(
   strandDirParam: string = "",
   taskIdParam: string = "",
@@ -3065,6 +3139,21 @@ proc doStrandAuditInspect*(
         discard execCmdEx("git -C " & quoteShell(evalDir) & " fetch --no-tags " & quoteShell(remoteName) & " " & quoteShell("refs/heads/" & parentBranch & ":refs/heads/" & parentBranch))
 
   let diffBase = parentBranch
+  let (_, pbExistsCode) = execCmdEx("git -C " & quoteShell(evalDir) & " rev-parse --verify --quiet " & quoteShell(parentBranch))
+  if pbExistsCode == 0 and parentBranch.len > 0 and parentBranch != "HEAD":
+    let commitsBehind = countCommitsBehind(evalDir, parentBranch, branch = targetRef)
+    if commitsBehind > 0:
+      let msg = "Base branch '" & parentBranch & "' has diverged (" & $commitsBehind & " commit(s) behind '" & targetRef & "'). Fast-forward weave is impossible until synced."
+      return (%*{
+        "status": "base_diverged",
+        "task_id": tid,
+        "base_branch": parentBranch,
+        "commits_behind": commitsBehind,
+        "error": msg,
+        "message": msg,
+        "remediation": "Run 'vine sync' in the strand, resolve any conflicts, re-run 'vine submit', and obtain a fresh Key 3 audit."
+      }, ExitGateBaseDiverged)
+
   let mergeTreeSha = getMergeTreeSha(evalDir, parentBranch, targetRef)
   let recordedTreeSha = manifest.getOrDefault("merge_tree_sha").getStr("")
   if isRemoteInspect and recordedTreeSha.len > 0 and mergeTreeSha.len > 0 and mergeTreeSha.toLowerAscii != recordedTreeSha.toLowerAscii:
@@ -3156,6 +3245,8 @@ proc doStrandAuditInspect*(
   if inspectProofMd.len > 0:
     res["attached_execution_proof"] = %inspectProofMd
   var effectiveDiff = diffOut
+  var lockBaseRef = diffBase
+  var lockDiffRange = diffBase & "..." & targetRef
   if sinceLastReject:
     res["since_last_reject"] = %true
     if lastRejectedCommit.len > 0:
@@ -3167,10 +3258,18 @@ proc doStrandAuditInspect*(
       if deltaCode == 0:
         res["delta_diff"] = %deltaOut
         effectiveDiff = deltaOut
+        lockBaseRef = lastRejectedCommit
+        lockDiffRange = lastRejectedCommit & ".." & targetRef
       else:
         res["delta_note"] = %("Unable to compute delta diff from last_rejected_commit (" & lastRejectedCommit & "): " & deltaOut.strip())
     else:
       res["delta_note"] = %"No prior rejection commit recorded for this strand; showing full diff against base."
+  let omittedLockfiles = collectOmittedLockfiles(evalDir, lockBaseRef, targetRef, lockDiffRange)
+  if omittedLockfiles.entries.len > 0:
+    res["omitted_lockfiles"] = omittedLockfiles.entries
+    if effectiveDiff.len > 0 and not effectiveDiff.endsWith("\n"):
+      effectiveDiff.add("\n")
+    effectiveDiff.add(omittedLockfiles.summaryNote & "\n")
   res["diff"] = %effectiveDiff
   return (res, 0)
 
@@ -3515,6 +3614,24 @@ proc doStrandAudit*(
       errObj["error"] = %"Audit ticket violation: Missing or invalid --ticket <hex> from rhizo listen delivery."
       return (errObj, ExitGateAuditViolation)
 
+    let baseBranch = if baseRefParam.len > 0: baseRefParam
+                     elif manifest.hasKey("parent_branch") and manifest["parent_branch"].getStr().len > 0: manifest["parent_branch"].getStr()
+                     else: manifest.getOrDefault("base_branch").getStr("main")
+    let (_, bbExistsCode) = execCmdEx("git -C " & quoteShell(evalDir) & " rev-parse --verify --quiet " & quoteShell(baseBranch))
+    if bbExistsCode == 0 and baseBranch.len > 0 and baseBranch != "HEAD":
+      let commitsBehind = countCommitsBehind(evalDir, baseBranch, branch = targetRef)
+      if commitsBehind > 0:
+        let msg = "Base branch '" & baseBranch & "' has diverged (" & $commitsBehind & " commit(s) behind '" & targetRef & "'). Fast-forward weave is impossible until synced."
+        return (%*{
+          "status": "base_diverged",
+          "task_id": tid,
+          "base_branch": baseBranch,
+          "commits_behind": commitsBehind,
+          "error": msg,
+          "message": msg,
+          "remediation": "Run 'vine sync' in the strand, resolve any conflicts, re-run 'vine submit', and obtain a fresh Key 3 audit."
+        }, ExitGateBaseDiverged)
+
     let gateToken = manifest.getOrDefault("gate_token").getStr("")
     let recordedTreeSha = manifest.getOrDefault("merge_tree_sha").getStr("")
 
@@ -3542,10 +3659,7 @@ proc doStrandAudit*(
       errObj["error"] = %"Audit evidence required: 'vine audit approve' requires substantive verification evidence (--evidence <text> >= 20 chars). Generic rubber-stamps (e.g. 'LGTM') are rejected. Cite the specific file(s), symbols, and test assertions verified under the Six Pillars."
       return (errObj, ExitGateAuditViolation)
 
-    let baseBranchForDiff = if baseRefParam.len > 0: baseRefParam
-                            elif manifest.hasKey("parent_branch") and manifest["parent_branch"].getStr().len > 0: manifest["parent_branch"].getStr()
-                            else: manifest.getOrDefault("base_branch").getStr("main")
-    let (diffFilesOut, dfCode) = execCmdEx("git -C " & quoteShell(evalDir) & " diff --name-only " & quoteShell(baseBranchForDiff & "..." & targetRef))
+    let (diffFilesOut, dfCode) = execCmdEx("git -C " & quoteShell(evalDir) & " diff --name-only " & quoteShell(baseBranch & "..." & targetRef))
     var changedBasenames: seq[string] = @[]
     if dfCode == 0 and diffFilesOut.strip().len > 0:
       for line in diffFilesOut.splitLines():
@@ -3609,15 +3723,17 @@ proc doStrandAudit*(
         return (errObj, ExitGateAuditViolation)
 
     # Verify merge tree sha matches current git tree
-    let baseBranch = if baseRefParam.len > 0: baseRefParam
-                     elif manifest.hasKey("parent_branch") and manifest["parent_branch"].getStr().len > 0: manifest["parent_branch"].getStr()
-                     else: manifest.getOrDefault("base_branch").getStr("main")
     let currentTreeSha = getMergeTreeSha(evalDir, baseBranch, targetRef)
     if currentTreeSha.len > 0 and currentTreeSha != recordedTreeSha:
       var errObj = newJObject()
       errObj["status"] = %"audit_tree_diverged"
       errObj["error"] = %"Strand git tree has diverged since gate verification. Re-run 'vine gate' or 'vine submit'."
       return (errObj, ExitGateAuditViolation)
+
+    var findings = ""
+    if findingsFileParam.len > 0 and fileExists(findingsFileParam):
+      try: findings = readFile(findingsFileParam)
+      except CatchableError: discard
 
     let effectiveTreeSha = if currentTreeSha.len > 0: currentTreeSha else: recordedTreeSha
     let auditToken = computeAuditToken(gateToken, effectiveTreeSha, auditor)
@@ -3640,6 +3756,8 @@ proc doStrandAudit*(
     res["gate_token"] = %gateToken
     res["evidence"] = %effEvidence
     res["notes"] = %effEvidence
+    if findings.len > 0:
+      res["findings"] = %findings
     res["message"] = %"Key 3 Pre-Weave Adversarial Audit ratified. Strand is cleared for trunk weaving."
     let ratRep = attachAuditReport(res, effProject, tid, evalDir, manifest, headCommit = evalHeadSha, headRef = targetRef)
     if not ratRep.ok:
@@ -3695,6 +3813,7 @@ proc doAuditApprove*(
   strandDirParam: string = "",
   auditorParam: string = "",
   evidenceParam: string = "",
+  findingsFileParam: string = "",
   notesParam: string = "",
   noNotify: bool = false,
   ticketParam: string = "",
@@ -3706,6 +3825,7 @@ proc doAuditApprove*(
     action = "approve",
     strandDirParam = strandDirParam,
     auditorParam = auditorParam,
+    findingsFileParam = findingsFileParam,
     notesParam = notesParam,
     evidenceParam = evidenceParam,
     noNotify = noNotify,

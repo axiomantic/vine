@@ -72,7 +72,7 @@ proc cleanupStrand(repoDir, strandPath: string) =
     discard gitRun(repoDir, "worktree prune")
     try: removeDir(strandPath.parentDir()) except CatchableError: discard
 
-suite "Vine Comprehensive In-Process Verification Suite (39 Tests)":
+suite "Vine Comprehensive In-Process Verification Suite":
 
   teardown:
     try: setCurrentDir(initialWorkingDir) except CatchableError: discard
@@ -1712,6 +1712,102 @@ test_command = "pytest tests/ -v"
       check seed2After.contains("status = \"WOVEN\"")
       check not seed2After.contains("2026-01-01T00:00:00Z")
       check readFile(repoDir / "ROADMAP.md") == roadmapSentinel
+
+  test "rewriteSeedTomlWoven preserves multiline strings and subtables safely":
+    let nowIso = "2026-12-31T06:00:00Z"
+    let tq = "\"\"\""
+    let sampleWithTables =
+      "id = \"seed-ml-1\"\n" &
+      "framing_status = \"FRAMED\"\n" &
+      "frame_authority = \"AUTONOMOUS_DEFAULT\"\n" &
+      "frame_packet = '''\n" &
+      "status = \"TRAP_IN_LITERAL_ML\"\n" &
+      "[not_a_table]\n" &
+      "'''\n" &
+      "notes = " & tq & "escaped quote \\\" inside\n" &
+      "status = \"TRAP_IN_BASIC_ML\"\n" &
+      tq & "\n" &
+      "same_line = " & tq & "status = \"TRAP_SAME_LINE\"" & tq & "\n" &
+      "status = \"IN_PROGRESS\"\n" &
+      "updated_at = \"2026-01-01T00:00:00Z\"\n\n" &
+      "[extra]\n" &
+      "status = \"SUBTABLE_KEEP\"\n" &
+      "updated_at = \"1999-01-01T00:00:00Z\"\n"
+    let out1 = rewriteSeedTomlWoven(sampleWithTables, nowIso)
+    check out1.endsWith("\n") and not out1.endsWith("\n\n")
+    check out1.contains("status = \"TRAP_IN_LITERAL_ML\"")
+    check out1.contains("status = \"TRAP_IN_BASIC_ML\"")
+    check out1.contains("same_line = " & tq & "status = \"TRAP_SAME_LINE\"" & tq)
+    check out1.contains("status = \"WOVEN\"")
+    check not out1.contains("status = \"IN_PROGRESS\"")
+    check out1.contains("updated_at = \"" & nowIso & "\"")
+    check not out1.contains("2026-01-01T00:00:00Z")
+    check out1.contains("[extra]\nstatus = \"SUBTABLE_KEEP\"\nupdated_at = \"1999-01-01T00:00:00Z\"")
+    check out1.contains("framing_status = \"FRAMED\"")
+    check out1.contains("frame_authority = \"AUTONOMOUS_DEFAULT\"")
+
+    # Missing top-level keys are inserted before the first [table] header, not inside [extra]
+    let missingTop = """
+id = "seed-ml-2"
+
+[extra]
+status = "SUBTABLE_ONLY"
+updated_at = "2020-02-02T00:00:00Z"
+"""
+    let out2 = rewriteSeedTomlWoven(missingTop, nowIso)
+    check out2.endsWith("\n") and not out2.endsWith("\n\n")
+    let tablePos = out2.find("[extra]")
+    let statusPos = out2.find("status = \"WOVEN\"")
+    let updatedPos = out2.find("updated_at = \"" & nowIso & "\"")
+    check statusPos >= 0 and statusPos < tablePos
+    check updatedPos >= 0 and updatedPos < tablePos
+    check out2.contains("status = \"SUBTABLE_ONLY\"")
+    check out2.contains("updated_at = \"2020-02-02T00:00:00Z\"")
+
+    # Multiline status/updated_at values drop continuation lines through closing delimiter
+    let multilineKeys =
+      "id = \"seed-ml-3\"\n" &
+      "status = " & tq & "\n" &
+      "OLD_LINE_1\n" &
+      "OLD_LINE_2\n" &
+      tq & "\n" &
+      "updated_at = '''\n" &
+      "2025-01-01\n" &
+      "'''\n" &
+      "keep_me = true\n\n\n"
+    let out3 = rewriteSeedTomlWoven(multilineKeys, nowIso)
+    check out3.endsWith("\n") and not out3.endsWith("\n\n")
+    check not out3.contains("OLD_LINE_1")
+    check not out3.contains("OLD_LINE_2")
+    check not out3.contains("2025-01-01")
+    check out3.contains("status = \"WOVEN\"\nupdated_at = \"" & nowIso & "\"\nkeep_me = true\n")
+
+    # Multiline array nested elements are NOT treated as [table] headers
+    let nestedArray =
+      "id = \"seed-ml-4\"\n" &
+      "status_extra = \"KEEP_PREFIX_STATUS\"\n" &
+      "updated_at_ms = 12345\n" &
+      "matrix = [\n" &
+      "  [\"a\", \"b\"],\n" &
+      "]\n" &
+      "status = \"OPEN\"\n" &
+      "updated_at = \"2024-01-01T00:00:00Z\"\n"
+    let out4 = rewriteSeedTomlWoven(nestedArray, nowIso)
+    check out4.contains("status_extra = \"KEEP_PREFIX_STATUS\"")
+    check out4.contains("updated_at_ms = 12345")
+    check out4.contains("status = \"WOVEN\"")
+    check not out4.contains("status = \"OPEN\"")
+    check out4.contains("updated_at = \"" & nowIso & "\"")
+    check out4.endsWith("\n") and not out4.endsWith("\n\n")
+
+    # CRLF normalization and trailing blank lines stripped unconditionally
+    let crlfInput = "id = \"seed-crlf\"\r\nstatus = \"OPEN\"\r\nupdated_at = \"2024-01-01T00:00:00Z\"\r\n\r\n   \r\n"
+    let out5 = rewriteSeedTomlWoven(crlfInput, nowIso)
+    check not out5.contains("\r")
+    check out5 == "id = \"seed-crlf\"\nstatus = \"WOVEN\"\nupdated_at = \"" & nowIso & "\"\n"
+
+    # Empty input produces valid minimal woven seed with single trailing newline
+    check rewriteSeedTomlWoven("", nowIso) == "status = \"WOVEN\"\nupdated_at = \"" & nowIso & "\"\n"
 
   test "99: cleanup test workspaces and Redis keys":
     cleanupTestEnvironment()

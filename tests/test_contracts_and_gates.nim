@@ -2007,6 +2007,13 @@ task-static = ["src/static_only.nim"]
       # Advance main with a non-conflicting commit
       commitFile(repo, "src/other.nim", "proc otherVal*(): int = 42\n", "main: independent commit")
 
+      # doStrandAuditInspect MUST fail fast with ExitGateBaseDiverged (11) (never exit 6)
+      let (inspDiv, inspDivCode) = doStrandAuditInspect(strandDirParam = dir1, taskIdParam = tid1)
+      check inspDivCode == ExitGateBaseDiverged
+      check inspDiv["status"].getStr() == "base_diverged"
+      check inspDiv["commits_behind"].getInt() == 1
+      check inspDiv["base_branch"].getStr() == "main"
+
       # doBraidWeave MUST fail with ExitGateBaseDiverged (11) BEFORE audit_token check (not ExitGateAuditViolation = 6)
       let (wDiv, wDivCode) = doBraidWeave(tid1, baseRefParam = "main", strandDirParam = dir1)
       check wDivCode == ExitGateBaseDiverged
@@ -2144,6 +2151,38 @@ task-static = ["src/static_only.nim"]
       let healedManifest = getStrandRedis(tid3)
       check healedManifest["base_commit"].getStr() == newBaseSha
       check healedManifest["intended_merge_base"].getStr() == newBaseSha
+
+      # 5. Submitted-but-unratified strand fails fast with ExitGateBaseDiverged (11) on both inspect and approve
+      let tidDivAudit = nextId("diverged-audit-approve")
+      let (mDivA, cDivA) = doStrandNew(tidDivAudit, repoDirParam = repo, forceWorktree = true)
+      check cDivA == 0
+      let dirDivA = mDivA["strand_path"].getStr()
+      commitFile(dirDivA, "src/app.nim", "proc appVal*(): int = 11\n", "feat: app for audit divergence")
+      let (_, subDivACode) = doStrandSubmit(
+        strandDirParam = dirDivA,
+        authorParam = "vine-worker-diva",
+        allowNoChangelog = true,
+        testCmdParam = "nim check --hints:off src/app.nim"
+      )
+      check subDivACode == 0
+      let (_, inspDivACode) = doStrandAuditInspect(strandDirParam = dirDivA, taskIdParam = tidDivAudit)
+      check inspDivACode == 0
+      commitFile(repo, "src/other_div_audit.nim", "proc otherDiv*(): int = 99\n", "main: advance before approve")
+      let (inspDivA2, inspDivA2Code) = doStrandAuditInspect(strandDirParam = dirDivA, taskIdParam = tidDivAudit)
+      check inspDivA2Code == ExitGateBaseDiverged
+      check inspDivA2["status"].getStr() == "base_diverged"
+      check inspDivA2["commits_behind"].getInt() == 1
+      check inspDivA2["base_branch"].getStr() == "main"
+      let (appDivA, appDivACode) = doAuditApprove(
+        strandDirParam = dirDivA,
+        auditorParam = "vine-auditor-diva",
+        evidenceParam = "Verified src/app.nim:appVal before approve divergence.",
+        forceParam = false
+      )
+      check appDivACode == ExitGateBaseDiverged
+      check appDivA["status"].getStr() == "base_diverged"
+      check appDivA["commits_behind"].getInt() == 1
+      check appDivA["base_branch"].getStr() == "main"
 
   test "Immutable orig_base_commit and merge/shared-file forensics in vine audit inspect and audit markdown reports":
     sandbox:

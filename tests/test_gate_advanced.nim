@@ -1679,6 +1679,115 @@ writeFile(getEnv("VINE_EVAL_PROBE_OUT"),
       check wRes["status"].getStr() == "woven"
       check countLines(counter2) == 3
 
+  test "audit report preservation, --report-file on approve/reject, and lockfile version summary on inspect":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+      let repo = createTestGitRepo("audit_preserve_lockfile")
+      createDir(repo / "src")
+      writeFile(repo / "src" / "mod.nim", "proc val*(): int = 1\n")
+      writeFile(repo / "package-lock.json", """{"name": "demo", "version": "1.0.0", "lockfileVersion": 3, "packages": {"": {"name": "demo", "version": "1.0.0"}}}""" & "\n")
+      gitRun(repo, "add src/mod.nim package-lock.json")
+      gitRun(repo, "commit -q -m \"init lockfile and mod\"")
+
+      let taskId = "task-preserve-lock-" & $getCurrentProcessId()
+      let (newRes, newCode) = doStrandNew(taskId = taskId, repoDirParam = repo, forceWorktree = true)
+      check newCode == 0
+      let strandPath = newRes["strand_path"].getStr()
+      let projName = resolveProjectName(strandPath, newRes)
+      let reportDir = getVineReportDir(projName, taskId)
+      defer:
+        cleanupStrand(repo, strandPath)
+        try: removeDir(reportDir) except CatchableError: discard
+
+      writeFile(strandPath / "src" / "mod.nim", "proc val*(): int = 2\n")
+      writeFile(strandPath / "package-lock.json", """{"name": "demo", "version": "1.2.3", "lockfileVersion": 3, "packages": {"": {"name": "demo", "version": "1.2.3"}}}""" & "\n")
+      gitRun(strandPath, "add src/mod.nim package-lock.json")
+      gitRun(strandPath, "commit -q -m \"feat: bump lockfile and update mod\"")
+
+      let (_, subCode) = doStrandSubmit(
+        strandDirParam = strandPath,
+        authorParam = "vine-worker-preserve",
+        allowNoTests = true,
+        allowNoChangelog = true,
+        noNotify = true
+      )
+      check subCode == 0
+
+      # 1. Inspect surfaces omitted_lockfiles with version_from/version_to and summary note in diff
+      let (inspRes, inspCode) = doStrandAuditInspect(strandDirParam = strandPath, taskIdParam = taskId)
+      check inspCode == 0
+      check inspRes.hasKey("omitted_lockfiles")
+      check inspRes["omitted_lockfiles"].len == 1
+      let lf = inspRes["omitted_lockfiles"][0]
+      check lf["path"].getStr() == "package-lock.json"
+      check lf["version_from"].getStr() == "1.0.0"
+      check lf["version_to"].getStr() == "1.2.3"
+      check inspRes["diff"].getStr().contains("[Omitted lockfile hunks: package-lock.json (1.0.0 -> 1.2.3")
+
+      # 2. Pre-written audit-round-1.md is preserved on reject (locally and in Redis)
+      createDir(reportDir)
+      let customRejBody = "# Custom Auditor Notes Round 1\n\nFound missing check in mod.nim."
+      writeFile(reportDir / "audit-round-1.md", customRejBody & "\n")
+      let (_, rejCode) = doStrandAudit(
+        action = "reject",
+        strandDirParam = strandPath,
+        auditorParam = "vine-auditor-preserve",
+        reasonParam = "Missing check in mod.nim",
+        noNotify = true
+      )
+      check rejCode == 0
+      let r1Md = readFile(reportDir / "audit-round-1.md")
+      check r1Md.contains("- **Verdict**: AUDIT_REJECTED")
+      check r1Md.contains("## Auditor Review (Preserved)")
+      check r1Md.contains(customRejBody)
+      check readFile(reportDir / "audit-latest.md") == r1Md
+      let r1Redis = readStrandReport(taskId, "audit-round-1.md")
+      check r1Redis != nil
+      check r1Redis["content"].getStr().contains(customRejBody)
+
+      # 3. Rework, resubmit, inspect, pre-write audit-round-2.md, and approve with --report-file via CLI
+      writeFile(strandPath / "src" / "mod.nim", "proc val*(): int = 3\n")
+      gitRun(strandPath, "add src/mod.nim")
+      gitRun(strandPath, "commit -q -m \"fix: refine mod\"")
+      let (_, subCode2) = doStrandSubmit(
+        strandDirParam = strandPath,
+        authorParam = "vine-worker-preserve",
+        allowNoTests = true,
+        allowNoChangelog = true,
+        noNotify = true
+      )
+      check subCode2 == 0
+      let (_, inspCode2) = doStrandAuditInspect(strandDirParam = strandPath, taskIdParam = taskId)
+      check inspCode2 == 0
+
+      let customAppBody = "# Custom Auditor Notes Round 2\n\nAll Six Pillars verified clean."
+      writeFile(reportDir / "audit-round-2.md", customAppBody & "\n")
+      let reviewFile = reportDir / "detailed-review.md"
+      let detailedReview = "Detailed review body verifying src/mod.nim:val returns 3."
+      writeFile(reviewFile, detailedReview)
+
+      let cliApp = runVineInProcess([
+        "audit", "approve", taskId,
+        "--dir", strandPath,
+        "--auditor", "vine-auditor-preserve",
+        "--evidence", "Verified src/mod.nim:val and package-lock.json bump.",
+        "--report-file", reviewFile,
+        "--no-notify",
+        "--json"
+      ])
+      check cliApp.code == 0
+      let r2Md = readFile(reportDir / "audit-round-2.md")
+      check r2Md.contains("- **Verdict**: AUDIT_RATIFIED")
+      check r2Md.contains("### Detailed Review")
+      check r2Md.contains(detailedReview)
+      check r2Md.contains("## Auditor Review (Preserved)")
+      check r2Md.contains(customAppBody)
+      check readFile(reportDir / "audit-latest.md") == r2Md
+      let r2Redis = readStrandReport(taskId, "audit-round-2.md")
+      check r2Redis != nil
+      check r2Redis["content"].getStr().contains(detailedReview)
+      check r2Redis["content"].getStr().contains(customAppBody)
+
 
 
 

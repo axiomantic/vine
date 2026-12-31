@@ -65,6 +65,53 @@ proc isAgentActive*(agentName: string): bool =
 proc isOrchestratorActive*(orchestrator: string): bool =
   isAgentActive(orchestrator)
 
+proc queryActiveProjectAuditors*(project: string): seq[string] =
+  result = @[]
+  if project.len == 0 or not isRhizoAvailable(): return result
+  let (allOut, allCode) = execCmdEx(rhizoEnvPrefix() & "rhizo who --all --json")
+  if allCode != 0 or allOut.strip().len == 0:
+    return result
+  let projLower = project.toLowerAscii
+  var seen: seq[string] = @[]
+  try:
+    let roster = parseJson(allOut)
+    if roster.kind != JArray:
+      return result
+    for entry in roster:
+      if entry.kind != JObject: continue
+      let entryProj = entry.getOrDefault("project").getStr("").strip().toLowerAscii
+      if entryProj != projLower: continue
+      let agentName = entry.getOrDefault("agent").getStr("").strip()
+      if agentName.len == 0: continue
+      let status = entry.getOrDefault("status").getStr("").toUpperAscii
+      let listener = entry.getOrDefault("listener").getStr("").toUpperAscii
+      if not (status in ["ACTIVE", "BUSY"] or listener in ["LISTENING", "DETACHED"]):
+        continue
+      var isAuditor = false
+      let tagsNode = entry.getOrDefault("tags")
+      if tagsNode != nil:
+        if tagsNode.kind == JArray:
+          for t in tagsNode:
+            if t.getStr("").strip().toLowerAscii == "auditor":
+              isAuditor = true
+              break
+        elif tagsNode.kind == JString:
+          for part in tagsNode.getStr("").split(','):
+            if part.strip().toLowerAscii == "auditor":
+              isAuditor = true
+              break
+      if not isAuditor:
+        let roleLower = entry.getOrDefault("role").getStr("").toLowerAscii
+        if "audit" in roleLower or "audit" in agentName.toLowerAscii:
+          isAuditor = true
+      if isAuditor:
+        let agentLower = agentName.toLowerAscii
+        if agentLower notin seen:
+          seen.add(agentLower)
+          result.add(agentName)
+  except CatchableError:
+    discard
+
 proc queryElectedLeader*(project: string): string =
   if project.len == 0 or not isRhizoAvailable(): return ""
   let role = "orchestrator:" & project
@@ -387,6 +434,15 @@ proc notifyStrandEvent*(
     let targetLower = primaryTarget.toLowerAscii
     let orchLower = orchestrator.toLowerAscii
     case event
+    of "STRAND_SUBMITTED":
+      if primaryMode != "multicast_fallback":
+        let authorLower = author.toLowerAscii
+        for aud in queryActiveProjectAuditors(project):
+          let audLower = aud.toLowerAscii
+          if audLower != authorLower and audLower != targetLower and audLower != orchLower:
+            if sendRhizoDirect(aud, subject, bodyJson, project, sender):
+              secondaries.add(aud)
+
     of "AUDIT_RATIFIED", "AUDIT_REJECTED":
       if author.len > 0 and author.toLowerAscii != auditor.toLowerAscii and
          author.toLowerAscii != targetLower and author.toLowerAscii != orchLower:

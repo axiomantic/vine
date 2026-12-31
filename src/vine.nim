@@ -25,7 +25,7 @@ proc printHelp*() =
   echo "  vine collisions [--repo <path>] [--json]"
   echo "  vine gate [branch] [--base <ref>] [--parent <ref>] [--dir <path>] [--submit] [--author <name>] [--own <paths>] [--shared <paths>] [--seal <paths>] [--build-command <cmd>] [--timeout <sec>] [--skip-tests] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--skeleton] [--amend-contract] [--ensure-unreleased] [--test-command <cmd>] [--json] [-- <command...>]"
   echo "  vine submit [task_id|path] [--dir <path>] [--parent <ref>] [--author <name>] [--commit <msg>] [--own <paths>] [--shared <paths>] [--seal <paths>] [--build-command <cmd>] [--trace-ref <path|json>] [--skeleton] [--amend-contract] [--remote <name>] [--local-only] [--listen] [--timeout <sec>] [--force-retest] [--allow-no-tests] [--allow-test-only] [--allow-no-changelog] [--allow-defeat-devices] [--test-command <cmd>] [--no-notify] [--json]"
-  echo "  vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--remote <name>] [--auditor <name>] [--ticket <hex>] [--evidence <text>] [--reason <text>] [--defect <tag>] [--notes <text>] [--findings <file>] [--since-last-reject] [--dir <path>] [--force] [--listen] [--no-notify] [--json]"
+  echo "  vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--remote <name>] [--auditor <name>] [--ticket <hex>] [--evidence <text>] [--reason <text>] [--defect <tag>] [--notes <text>] [--findings <file>] [--report-file <file>] [--since-last-reject] [--dir <path>] [--force] [--listen] [--no-notify] [--json]"
   echo "  vine sync [--dir <path>] [--base <ref>] [--parent <ref>] [--remote <name>] [--rebase]"
   echo "  vine weave [branch] [--base <ref>] [--parent <ref>] [--remote <name>] [--push] [--dir <path>] [--force] [--force-retest] [--timeout <sec>] [--allow-no-tests] [--allow-no-changelog] [--allow-unaudited] [--test-command <cmd>] [--no-notify]"
   echo "  vine report <task_id> [--name <file>] [--list] [--json]"
@@ -154,7 +154,7 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --json                   Output submission result as JSON"
     return true
   of "audit":
-    echo "Usage: vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--auditor <agent_id>] [--ticket <hex>] [--evidence <text>] [--notes <text>] [--reason <text>] [--defect <tag>] [--findings <file>] [--since-last-reject] [--dir <path>] [--allow-role-id] [--no-notify] [--json]"
+    echo "Usage: vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--auditor <agent_id>] [--ticket <hex>] [--evidence <text>] [--notes <text>] [--reason <text>] [--defect <tag>] [--findings <file>] [--report-file <file>] [--since-last-reject] [--dir <path>] [--allow-role-id] [--no-notify] [--json]"
     echo ""
     echo "Options:"
     echo "  --task, --task-id        Target task ID"
@@ -168,7 +168,7 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --allow-role-id          Allow generic role titles as auditor ID"
     echo "  --force                  Bypass delivery ticket verification (reject only; banned on approve)"
     echo "  --listen, -l             Arm single-shot rhizo listener after audit completion"
-    echo "  --findings <file>        Path to audit findings file"
+    echo "  --findings, --report-file <file> Path to audit findings/review report file (approve and reject)"
     echo "  --since-last-reject      Diff against previous rejection commit on inspect"
     echo "  --dir, -d <path>         Path to strand directory"
     echo "  --no-notify              Silence Redis notifications"
@@ -852,7 +852,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
 
   of "audit":
     if args.len < 2:
-      stderr.writeLine("Usage: vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--auditor <name>] [--ticket <hex>] [--force] [--listen] [--evidence <text>] [--reason <text>] [--defect <tag>] [--notes <text>] [--findings <file>] [--dir <path>] [--json]")
+      stderr.writeLine("Usage: vine audit <approve|reject|inspect|status|set-ticket> [task_id|path] [--parent <ref>] [--auditor <name>] [--ticket <hex>] [--force] [--listen] [--evidence <text>] [--reason <text>] [--defect <tag>] [--notes <text>] [--findings <file>] [--report-file <file>] [--dir <path>] [--json]")
       quit(1)
     let subaction = args[1].toLowerAscii
     if subaction == "set-ticket":
@@ -936,12 +936,16 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a == "--defect" and i + 1 < args.len:
         defectCodes.add(args[i+1]); inc i
       elif a.startsWith("--defect="): defectCodes.add(a[9..^1])
-      elif a == "--findings" and i + 1 < args.len:
+      elif (a in ["--findings", "--report-file"]) and i + 1 < args.len:
         let val = args[i+1]; inc i
         if fileExists(val): findingsFile = val
         elif reason.len == 0: reason = val
       elif a.startsWith("--findings="):
         let val = a[11..^1]
+        if fileExists(val): findingsFile = val
+        elif reason.len == 0: reason = val
+      elif a.startsWith("--report-file="):
+        let val = a[14..^1]
         if fileExists(val): findingsFile = val
         elif reason.len == 0: reason = val
       elif (a in ["--evidence", "--notes"]) and i + 1 < args.len:
@@ -967,9 +971,9 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine audit " & subaction)
         if subaction in ["approve", "ratify"]:
-          stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --auditor (--agent, --agent-id, --id), --ticket (--token), --evidence (--notes), --dir (-d), --listen (-l), --allow-role-id, --force (-f), --json")
+          stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --auditor (--agent, --agent-id, --id), --ticket (--token), --evidence (--notes), --findings (--report-file), --dir (-d), --listen (-l), --allow-role-id, --force (-f), --json")
         elif subaction == "reject":
-          stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --auditor (--agent, --agent-id, --id), --ticket (--token), --reason (--notes, --findings), --defect, --dir (-d), --listen (-l), --allow-role-id, --force (-f), --json")
+          stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --auditor (--agent, --agent-id, --id), --ticket (--token), --reason (--notes, --findings, --report-file), --defect, --dir (-d), --listen (-l), --allow-role-id, --force (-f), --json")
         else:
           stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --dir (-d), --since-last-reject, --json")
         quit(2)

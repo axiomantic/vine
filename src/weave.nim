@@ -26,6 +26,152 @@ proc isTestFilePath*(relPath: string): bool =
       return true
   return false
 
+proc advanceTomlLine(line: string, mlDelim: var string, bracketDepth: var int) =
+  var i = 0
+  while i < line.len:
+    if mlDelim.len > 0:
+      if mlDelim == "\"\"\"":
+        if line[i] == '\\':
+          i += 2
+        elif i + 2 < line.len and line[i .. i + 2] == "\"\"\"":
+          mlDelim = ""
+          i += 3
+        else:
+          inc i
+      else:
+        if i + 2 < line.len and line[i .. i + 2] == "'''":
+          mlDelim = ""
+          i += 3
+        else:
+          inc i
+    else:
+      if line[i] == '#':
+        break
+      elif line[i] == '"':
+        if i + 2 < line.len and line[i .. i + 2] == "\"\"\"":
+          mlDelim = "\"\"\""
+          i += 3
+        else:
+          inc i
+          while i < line.len:
+            if line[i] == '\\':
+              i += 2
+            elif line[i] == '"':
+              inc i
+              break
+            else:
+              inc i
+      elif line[i] == '\'':
+        if i + 2 < line.len and line[i .. i + 2] == "'''":
+          mlDelim = "'''"
+          i += 3
+        else:
+          inc i
+          while i < line.len:
+            if line[i] == '\'':
+              inc i
+              break
+            else:
+              inc i
+      elif line[i] == '[':
+        inc bracketDepth
+        inc i
+      elif line[i] == ']':
+        if bracketDepth > 0:
+          dec bracketDepth
+        inc i
+      else:
+        inc i
+
+proc isTomlTableHeader(trimmed: string): bool =
+  if not trimmed.startsWith("["):
+    return false
+  let hashIdx = trimmed.find('#')
+  let effective = if hashIdx >= 0: trimmed[0 ..< hashIdx].strip() else: trimmed
+  return effective.endsWith("]") and effective.len >= 3
+
+proc isTomlKeyAssignment(trimmed, key: string): bool =
+  trimmed.startsWith(key) and trimmed.len > key.len and trimmed[key.len .. ^1].strip().startsWith("=")
+
+proc rewriteSeedTomlWoven*(content, nowIso: string): string =
+  let normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+  let sLines = normalized.splitLines()
+  var updated: seq[string] = @[]
+  var replacedStatus = false
+  var replacedUpdated = false
+  var inTable = false
+  var firstTableIdx = -1
+  var mlDelim = ""
+  var bracketDepth = 0
+  var skipContinuation = false
+
+  for sl in sLines:
+    if skipContinuation:
+      advanceTomlLine(sl, mlDelim, bracketDepth)
+      if mlDelim.len == 0:
+        skipContinuation = false
+      continue
+
+    if mlDelim.len > 0:
+      updated.add(sl)
+      advanceTomlLine(sl, mlDelim, bracketDepth)
+      continue
+
+    let trimmed = sl.strip()
+    if not inTable and bracketDepth == 0 and isTomlTableHeader(trimmed):
+      inTable = true
+      firstTableIdx = updated.len
+      updated.add(sl)
+      continue
+
+    if not inTable and bracketDepth == 0:
+      if not replacedStatus and isTomlKeyAssignment(trimmed, "status"):
+        updated.add("status = \"WOVEN\"")
+        replacedStatus = true
+        advanceTomlLine(sl, mlDelim, bracketDepth)
+        if mlDelim.len > 0:
+          skipContinuation = true
+        continue
+      elif not replacedUpdated and isTomlKeyAssignment(trimmed, "updated_at"):
+        updated.add("updated_at = \"" & nowIso & "\"")
+        replacedUpdated = true
+        advanceTomlLine(sl, mlDelim, bracketDepth)
+        if mlDelim.len > 0:
+          skipContinuation = true
+        continue
+
+    updated.add(sl)
+    advanceTomlLine(sl, mlDelim, bracketDepth)
+
+  var missing: seq[string] = @[]
+  if not replacedStatus:
+    missing.add("status = \"WOVEN\"")
+  if not replacedUpdated:
+    missing.add("updated_at = \"" & nowIso & "\"")
+
+  if missing.len > 0:
+    if firstTableIdx >= 0:
+      var insertAt = firstTableIdx
+      while insertAt > 0 and updated[insertAt - 1].strip().len == 0:
+        dec insertAt
+      var prefix = updated[0 ..< insertAt]
+      let suffix = updated[insertAt .. ^1]
+      for m in missing:
+        prefix.add(m)
+      if insertAt == 0 and suffix.len > 0 and suffix[0].strip().len > 0:
+        prefix.add("")
+      updated = prefix & suffix
+    else:
+      while updated.len > 0 and updated[^1].strip().len == 0:
+        updated.setLen(updated.len - 1)
+      for m in missing:
+        updated.add(m)
+
+  while updated.len > 0 and updated[^1].strip().len == 0:
+    updated.setLen(updated.len - 1)
+
+  return updated.join("\n") & "\n"
+
 proc doBraidWeave*(
   branchParam: string = "",
   baseRefParam: string = "",
@@ -634,7 +780,7 @@ proc doBraidWeave*(
     if sealCheck != nil and sealCheck.kind == JObject and sealCheck.getOrDefault("status").getStr("") == "OK":
       discard markEpicPendingRedis(projectName, baseBranch, "1", "custom_test_used")
 
-  # Step 5: Auto-harvest matching Garden task seed if .garden exists in canonicalRepo
+  # Step 6: Auto-harvest matching Garden task seed if .garden exists in canonicalRepo
   let gSeeds = canonicalRepo / ".garden" / "seeds"
   if dirExists(gSeeds):
     let seedId = if manifest != nil and manifest.hasKey("seed_id"): manifest["seed_id"].getStr("").strip() else: ""
@@ -650,28 +796,9 @@ proc doBraidWeave*(
     for c in candidates:
       if c.len > 0 and fileExists(gSeeds / (c & ".toml")):
         try:
-          var sLines = readFile(gSeeds / (c & ".toml")).splitLines()
-          var updated: seq[string] = @[]
           let nowIso = now().utc().format("yyyy-MM-dd'T'HH:mm:ss'Z'")
-          var replacedStatus = false
-          var replacedUpdated = false
-          for sl in sLines:
-            let trimmed = sl.strip()
-            if not replacedStatus and trimmed.startsWith("status") and trimmed.len > 6 and trimmed[6..^1].strip().startsWith("="):
-              updated.add("status = \"WOVEN\"")
-              replacedStatus = true
-            elif not replacedUpdated and trimmed.startsWith("updated_at") and trimmed.len > 10 and trimmed[10..^1].strip().startsWith("="):
-              updated.add("updated_at = \"" & nowIso & "\"")
-              replacedUpdated = true
-            else:
-              updated.add(sl)
-          while updated.len > 0 and updated[^1] == "":
-            updated.setLen(updated.len - 1)
-          if not replacedStatus:
-            updated.add("status = \"WOVEN\"")
-          if not replacedUpdated:
-            updated.add("updated_at = \"" & nowIso & "\"")
-          writeFile(gSeeds / (c & ".toml"), updated.join("\n") & "\n")
+          let rewritten = rewriteSeedTomlWoven(readFile(gSeeds / (c & ".toml")), nowIso)
+          writeFile(gSeeds / (c & ".toml"), rewritten)
         except CatchableError:
           discard
         break
