@@ -1823,6 +1823,143 @@ writeFile(getEnv("VINE_EVAL_PROBE_OUT"),
       check r2Redis["content"].getStr().contains(detailedReview)
       check r2Redis["content"].getStr().contains(customAppBody)
 
+  test "audit approve preserves both --evidence and --notes without overwriting":
+    sandbox:
+      allow(nfos.osprocPluginInstance)
+      proc prepareStrand(label: string): tuple[repo, strandPath, reportDir, taskId: string] =
+        let repo = createTestGitRepo("audit_notes_" & label)
+        createDir(repo / "src")
+        writeFile(repo / "src" / "check.nim", "proc val*(): int = 1\n")
+        gitRun(repo, "add src/check.nim")
+        gitRun(repo, "commit -q -m \"init check\"")
+
+        let taskId = "task-notes-" & label & "-" & $getCurrentProcessId()
+        let (newRes, newCode) = doStrandNew(taskId = taskId, repoDirParam = repo, forceWorktree = true)
+        check newCode == 0
+        let strandPath = newRes["strand_path"].getStr()
+        let projName = resolveProjectName(strandPath, newRes)
+        let reportDir = getVineReportDir(projName, taskId)
+
+        writeFile(strandPath / "src" / "check.nim", "proc val*(): int = 2\n")
+        gitRun(strandPath, "add src/check.nim")
+        gitRun(strandPath, "commit -q -m \"feat: bump val\"")
+
+        let (_, subCode) = doStrandSubmit(
+          strandDirParam = strandPath,
+          authorParam = "vine-worker-notes",
+          allowNoTests = true,
+          allowNoChangelog = true,
+          noNotify = true
+        )
+        check subCode == 0
+        let (_, inspCode) = doStrandAuditInspect(strandDirParam = strandPath, taskIdParam = taskId)
+        check inspCode == 0
+        return (repo, strandPath, reportDir, taskId)
+
+      let ev = "Verified src/check.nim:val returns 2 after edit."
+      let longNotes = "Verified src/check.nim:val via standalone notes."
+
+      # (d) Negative control + (a) --evidence then --notes via CLI
+      let s1 = prepareStrand("ev_first")
+      defer:
+        cleanupStrand(s1.repo, s1.strandPath)
+        try: removeDir(s1.reportDir) except CatchableError: discard
+
+      let negCli = runVineInProcess([
+        "audit", "approve", s1.taskId,
+        "--dir", s1.strandPath,
+        "--auditor", "vine-auditor-notes",
+        "--notes", "short",
+        "--no-notify",
+        "--json"
+      ])
+      check negCli.code == ExitGateAuditViolation
+      check parseJson(negCli.outStr)["status"].getStr() == "audit_violation"
+
+      let cliBoth = runVineInProcess([
+        "audit", "approve", s1.taskId,
+        "--dir", s1.strandPath,
+        "--auditor", "vine-auditor-notes",
+        "--evidence", ev,
+        "--notes", "ok",
+        "--no-notify",
+        "--json"
+      ])
+      check cliBoth.code == 0
+      let cliBothJson = parseJson(cliBoth.outStr)
+      check cliBothJson["evidence"].getStr() == ev & "\nNotes: ok"
+      check cliBothJson["notes"].getStr() == ev & "\nNotes: ok"
+      check readFile(s1.reportDir / "audit-round-1.md").contains(ev & "\nNotes: ok")
+
+      # (a2) Reversed order --notes=<val> before --evidence via CLI
+      let s2 = prepareStrand("notes_first")
+      defer:
+        cleanupStrand(s2.repo, s2.strandPath)
+        try: removeDir(s2.reportDir) except CatchableError: discard
+
+      let cliRev = runVineInProcess([
+        "audit", "approve", s2.taskId,
+        "--dir", s2.strandPath,
+        "--auditor", "vine-auditor-notes",
+        "--notes=ok",
+        "--evidence=" & ev,
+        "--no-notify",
+        "--json"
+      ])
+      check cliRev.code == 0
+      check parseJson(cliRev.outStr)["evidence"].getStr() == ev & "\nNotes: ok"
+
+      # (a3) doAuditApprove direct call with both evidenceParam and notesParam
+      let s3 = prepareStrand("proc_both")
+      defer:
+        cleanupStrand(s3.repo, s3.strandPath)
+        try: removeDir(s3.reportDir) except CatchableError: discard
+
+      let (procRes, procCode) = doAuditApprove(
+        strandDirParam = s3.strandPath,
+        auditorParam = "vine-auditor-notes",
+        evidenceParam = ev,
+        notesParam = "ok",
+        noNotify = true
+      )
+      check procCode == 0
+      check procRes["evidence"].getStr() == ev & "\nNotes: ok"
+      check procRes["notes"].getStr() == ev & "\nNotes: ok"
+
+      # (b) --notes alone still works as fallback without prefix/suffix
+      let s4 = prepareStrand("notes_only")
+      defer:
+        cleanupStrand(s4.repo, s4.strandPath)
+        try: removeDir(s4.reportDir) except CatchableError: discard
+
+      let cliNotesOnly = runVineInProcess([
+        "audit", "approve", s4.taskId,
+        "--dir", s4.strandPath,
+        "--auditor", "vine-auditor-notes",
+        "--notes", longNotes,
+        "--no-notify",
+        "--json"
+      ])
+      check cliNotesOnly.code == 0
+      check parseJson(cliNotesOnly.outStr)["evidence"].getStr() == longNotes
+
+      # (c) --evidence alone stays exact without "\nNotes: " suffix
+      let s5 = prepareStrand("ev_only")
+      defer:
+        cleanupStrand(s5.repo, s5.strandPath)
+        try: removeDir(s5.reportDir) except CatchableError: discard
+
+      let cliEvOnly = runVineInProcess([
+        "audit", "approve", s5.taskId,
+        "--dir", s5.strandPath,
+        "--auditor", "vine-auditor-notes",
+        "--evidence", ev,
+        "--no-notify",
+        "--json"
+      ])
+      check cliEvOnly.code == 0
+      check parseJson(cliEvOnly.outStr)["evidence"].getStr() == ev
+
 
 
 

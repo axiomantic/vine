@@ -162,7 +162,7 @@ proc printSubcommandHelp*(subcmd: string, args: seq[string] = @[]): bool =
     echo "  --auditor, --agent-id <id> Unique auditor agent ID (e.g. rhizo-kestrel from 'rhizo name'; never a role title like auditor)"
     echo "  --ticket, --token <h>    Delivery ticket hex from rhizo listen delivery (strictly required for approve)"
     echo "  --evidence <text>        Substantive verification evidence citing changed files and symbols (strictly required for approve)"
-    echo "  --notes <text>           Approval or review notes (alias for --evidence)"
+    echo "  --notes <text>           Approval or review notes (fallback when --evidence omitted; appended when both provided)"
     echo "  --reason <text>          Rejection reason (strictly required for reject)"
     echo "  --defect <tag>           Structured defect tag on reject (repeatable, arbitrary non-empty string)"
     echo "  --allow-role-id          Allow generic role titles as auditor ID"
@@ -956,10 +956,12 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
           stderr.writeLine("Error: --report-file path not found: " & val)
           quit(2)
         findingsFile = val
-      elif (a in ["--evidence", "--notes"]) and i + 1 < args.len:
+      elif a == "--evidence" and i + 1 < args.len:
         evidence = args[i+1]; inc i
       elif a.startsWith("--evidence="): evidence = a[11..^1]
-      elif a.startsWith("--notes="): evidence = a[8..^1]
+      elif a == "--notes" and i + 1 < args.len:
+        notes = args[i+1]; inc i
+      elif a.startsWith("--notes="): notes = a[8..^1]
       elif a == "--no-notify": noNotify = true
       elif a == "--since-last-reject": sinceLastReject = true
       elif a == "--remote" and i + 1 < args.len:
@@ -979,9 +981,9 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a.startsWith("-"):
         stderr.writeLine("Error: Unknown option " & a & " for vine audit " & subaction)
         if subaction in ["approve", "ratify"]:
-          stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --auditor (--agent, --agent-id, --id), --ticket (--token), --evidence (--notes), --findings (--report-file), --dir (-d), --listen (-l), --allow-role-id, --force (-f), --json")
+          stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --auditor (--agent, --agent-id, --id), --ticket (--token), --evidence, --notes, --findings (--report-file), --dir (-d), --listen (-l), --allow-role-id, --force (-f), --json")
         elif subaction == "reject":
-          stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --auditor (--agent, --agent-id, --id), --ticket (--token), --reason (--notes, --findings, --report-file), --defect, --dir (-d), --listen (-l), --allow-role-id, --force (-f), --json")
+          stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --auditor (--agent, --agent-id, --id), --ticket (--token), --reason (--findings, --report-file), --defect, --dir (-d), --listen (-l), --allow-role-id, --force (-f), --json")
         else:
           stderr.writeLine("Valid options: --task, --task-id, --strand, --parent (--base, -b), --dir (-d), --since-last-reject, --json")
         quit(2)

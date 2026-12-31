@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Fix vine audit --notes silently overwriting --evidence by preserving both and falling back to --notes only when --evidence is omitted
+
 ## [0.2.42] - 2026-12-31
 
 ### Fixed

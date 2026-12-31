@@ -3657,9 +3657,16 @@ proc doStrandAudit*(
       return (errObj, ExitGateAuditViolation)
 
     # Evidence-Bound Approval Verification (Inverting the Lazy-LLM Incentive Gradient)
-    let effEvidence = if evidenceParam.strip().len > 0: evidenceParam.strip()
-                      elif notesParam.strip().len > 0: notesParam.strip()
-                      else: ""
+    let evClean = evidenceParam.strip()
+    let notesClean = notesParam.strip()
+    let effEvidence = if evClean.len > 0 and notesClean.len > 0:
+                        evClean & "\nNotes: " & notesClean
+                      elif evClean.len > 0:
+                        evClean
+                      elif notesClean.len > 0:
+                        notesClean
+                      else:
+                        ""
 
     if effEvidence.len < 20:
       var errObj = newJObject()
