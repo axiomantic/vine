@@ -3010,7 +3010,7 @@ proc collectOmittedLockfiles(evalDir, baseRef, headRef, diffRange: string): tupl
   var entries = newJArray()
   var noteParts: seq[string] = @[]
   let (numOut, numCode) = execCmdEx(
-    "git -C " & quoteShell(evalDir) & " diff --numstat " & quoteShell(diffRange) & " -- '*.lock' '*-lock.json'"
+    "git -C " & quoteShell(evalDir) & " diff --numstat --no-renames " & quoteShell(diffRange) & " -- '*.lock' '*-lock.json'"
   )
   if numCode != 0 or numOut.strip().len == 0:
     return (entries, "")
@@ -3019,22 +3019,30 @@ proc collectOmittedLockfiles(evalDir, baseRef, headRef, diffRange: string): tupl
     if trimmed.len == 0: continue
     let parts = line.split('\t')
     if parts.len < 3: continue
-    let adds = try: parseInt(parts[0].strip()) except CatchableError: 0
-    let dels = try: parseInt(parts[1].strip()) except CatchableError: 0
+    let rawAdds = parts[0].strip()
+    let rawDels = parts[1].strip()
+    let isBinary = (rawAdds == "-" or rawDels == "-")
     let path = parts[2..^1].join("\t").strip()
     if path.len == 0: continue
     var item = newJObject()
     item["path"] = %path
-    item["additions"] = %adds
-    item["deletions"] = %dels
-    var desc = path & " (+" & $adds & "/-" & $dels & ")"
-    if path.toLowerAscii.endsWith("-lock.json"):
-      let vFrom = extractLockfileVersion(evalDir, baseRef, path)
-      let vTo = extractLockfileVersion(evalDir, headRef, path)
-      if vFrom != vTo and (vFrom.len > 0 or vTo.len > 0):
-        item["version_from"] = %vFrom
-        item["version_to"] = %vTo
-        desc = path & " (" & (if vFrom.len > 0: vFrom else: "?") & " -> " & (if vTo.len > 0: vTo else: "?") & ", +" & $adds & "/-" & $dels & ")"
+    var desc = ""
+    if isBinary:
+      item["binary"] = %true
+      desc = path & " (binary)"
+    else:
+      let adds = try: parseInt(rawAdds) except CatchableError: 0
+      let dels = try: parseInt(rawDels) except CatchableError: 0
+      item["additions"] = %adds
+      item["deletions"] = %dels
+      desc = path & " (+" & $adds & "/-" & $dels & ")"
+      if path.toLowerAscii.endsWith("-lock.json"):
+        let vFrom = extractLockfileVersion(evalDir, baseRef, path)
+        let vTo = extractLockfileVersion(evalDir, headRef, path)
+        if vFrom != vTo and (vFrom.len > 0 or vTo.len > 0):
+          item["version_from"] = %vFrom
+          item["version_to"] = %vTo
+          desc = path & " (" & (if vFrom.len > 0: vFrom else: "?") & " -> " & (if vTo.len > 0: vTo else: "?") & ", +" & $adds & "/-" & $dels & ")"
     entries.add(item)
     noteParts.add(desc)
   let summaryNote = if noteParts.len > 0: "[Omitted lockfile hunks: " & noteParts.join("; ") & "]" else: ""

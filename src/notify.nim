@@ -101,8 +101,8 @@ proc queryActiveProjectAuditors*(project: string): seq[string] =
               isAuditor = true
               break
       if not isAuditor:
-        let roleLower = entry.getOrDefault("role").getStr("").toLowerAscii
-        if "audit" in roleLower or "audit" in agentName.toLowerAscii:
+        let roleLower = entry.getOrDefault("role").getStr("").strip().toLowerAscii
+        if roleLower == "auditor":
           isAuditor = true
       if isAuditor:
         let agentLower = agentName.toLowerAscii

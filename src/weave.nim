@@ -83,11 +83,37 @@ proc advanceTomlLine(line: string, mlDelim: var string, bracketDepth: var int) =
       else:
         inc i
 
+proc stripTomlComment(line: string): string =
+  var i = 0
+  while i < line.len:
+    if line[i] == '#':
+      return line[0 ..< i]
+    elif line[i] == '"':
+      inc i
+      while i < line.len:
+        if line[i] == '\\':
+          i += 2
+        elif line[i] == '"':
+          inc i
+          break
+        else:
+          inc i
+    elif line[i] == '\'':
+      inc i
+      while i < line.len:
+        if line[i] == '\'':
+          inc i
+          break
+        else:
+          inc i
+    else:
+      inc i
+  return line
+
 proc isTomlTableHeader(trimmed: string): bool =
   if not trimmed.startsWith("["):
     return false
-  let hashIdx = trimmed.find('#')
-  let effective = if hashIdx >= 0: trimmed[0 ..< hashIdx].strip() else: trimmed
+  let effective = stripTomlComment(trimmed).strip()
   return effective.endsWith("]") and effective.len >= 3
 
 proc isTomlKeyAssignment(trimmed, key: string): bool =
@@ -108,7 +134,7 @@ proc rewriteSeedTomlWoven*(content, nowIso: string): string =
   for sl in sLines:
     if skipContinuation:
       advanceTomlLine(sl, mlDelim, bracketDepth)
-      if mlDelim.len == 0:
+      if mlDelim.len == 0 and bracketDepth == 0:
         skipContinuation = false
       continue
 
@@ -129,14 +155,14 @@ proc rewriteSeedTomlWoven*(content, nowIso: string): string =
         updated.add("status = \"WOVEN\"")
         replacedStatus = true
         advanceTomlLine(sl, mlDelim, bracketDepth)
-        if mlDelim.len > 0:
+        if mlDelim.len > 0 or bracketDepth > 0:
           skipContinuation = true
         continue
       elif not replacedUpdated and isTomlKeyAssignment(trimmed, "updated_at"):
         updated.add("updated_at = \"" & nowIso & "\"")
         replacedUpdated = true
         advanceTomlLine(sl, mlDelim, bracketDepth)
-        if mlDelim.len > 0:
+        if mlDelim.len > 0 or bracketDepth > 0:
           skipContinuation = true
         continue
 

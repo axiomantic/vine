@@ -1809,6 +1809,24 @@ updated_at = "2020-02-02T00:00:00Z"
     # Empty input produces valid minimal woven seed with single trailing newline
     check rewriteSeedTomlWoven("", nowIso) == "status = \"WOVEN\"\nupdated_at = \"" & nowIso & "\"\n"
 
+    # Quoted table headers containing '#' are recognized as tables (do not overwrite subtable keys)
+    let hashTableDouble = "[\"foo#bar\"] # trailing\nstatus = \"SUBTABLE_DOUBLE\"\nupdated_at = \"1999-01-01T00:00:00Z\"\n"
+    let out6 = rewriteSeedTomlWoven(hashTableDouble, nowIso)
+    check out6.find("status = \"WOVEN\"") < out6.find("[\"foo#bar\"]")
+    check out6.contains("status = \"SUBTABLE_DOUBLE\"")
+    check out6.contains("updated_at = \"1999-01-01T00:00:00Z\"")
+
+    let hashTableSingle = "['foo#bar']\nstatus = \"SUBTABLE_SINGLE\"\nupdated_at = \"1998-01-01T00:00:00Z\"\n"
+    let out7 = rewriteSeedTomlWoven(hashTableSingle, nowIso)
+    check out7.find("status = \"WOVEN\"") < out7.find("['foo#bar']")
+    check out7.contains("status = \"SUBTABLE_SINGLE\"")
+    check out7.contains("updated_at = \"1998-01-01T00:00:00Z\"")
+
+    # Multiline array status/updated_at values skip continuation lines through closing ']'
+    let multilineArray = "id = \"seed-ml-arr\"\nstatus = [\n  \"OPEN\",\n]\nupdated_at = [\n  \"2020-01-01\",\n]\nkeep = true\n"
+    let out8 = rewriteSeedTomlWoven(multilineArray, nowIso)
+    check out8 == "id = \"seed-ml-arr\"\nstatus = \"WOVEN\"\nupdated_at = \"" & nowIso & "\"\nkeep = true\n"
+
   test "99: cleanup test workspaces and Redis keys":
     cleanupTestEnvironment()
     check not dirExists(testTmpDir)

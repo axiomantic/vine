@@ -93,36 +93,44 @@ suite "Vine Strand Lifecycle Notifications & Multicast Suite":
         check leader == dummyLeader
         check isAgentActive(leader) == true
 
-  test "STRAND_SUBMITTED delivers to orchestrator_direct and active project auditors (same session included) excluding author":
+  test "STRAND_SUBMITTED delivers to orchestrator_direct/elected_leader and active project auditors with strict tag matching":
     sandbox:
       allow(nfos.osprocPluginInstance)
 
       if isRhizoAvailable():
         let proj = "vine-test-sub-aud"
+        let otherProj = "vine-test-other-aud"
         let pidStr = $getCurrentProcessId()
         let orchAgent = "test-sub-orch-" & pidStr
         let audAgent = "test-sub-auditor-" & pidStr
         let authorAgent = "test-sub-author-" & pidStr
+        let fakeAuditWorker = "test-sub-audit-worker-" & pidStr
+        let crossProjAud = "test-sub-cross-aud-" & pidStr
         let origSess = getEnv("RHIZO_SESSION_ID")
         putEnv("RHIZO_SESSION_ID", "shared-sess-" & pidStr)
         defer:
           if origSess.len > 0: putEnv("RHIZO_SESSION_ID", origSess) else: delEnv("RHIZO_SESSION_ID")
+          discard execCmdEx("rhizo leader resign orchestrator:" & proj & " --agent " & quoteShell(orchAgent))
           discard execCmdEx("rhizo close " & quoteShell(orchAgent))
           discard execCmdEx("rhizo close " & quoteShell(audAgent))
           discard execCmdEx("rhizo close " & quoteShell(authorAgent))
+          discard execCmdEx("rhizo close " & quoteShell(fakeAuditWorker))
+          discard execCmdEx("rhizo close " & quoteShell(crossProjAud))
 
         discard execCmdEx("rhizo --project " & quoteShell(proj) & " open " & quoteShell(orchAgent) & " " & quoteShell(proj & ",orchestrator"))
         discard execCmdEx("rhizo --project " & quoteShell(proj) & " open " & quoteShell(audAgent) & " " & quoteShell(proj & ",auditor"))
         discard execCmdEx("rhizo --project " & quoteShell(proj) & " open " & quoteShell(authorAgent) & " " & quoteShell(proj & ",auditor"))
+        discard execCmdEx("rhizo --project " & quoteShell(proj) & " open " & quoteShell(fakeAuditWorker) & " " & quoteShell(proj & ",worker"))
+        discard execCmdEx("rhizo --project " & quoteShell(otherProj) & " open " & quoteShell(crossProjAud) & " " & quoteShell(otherProj & ",auditor"))
 
-        let manifest = %*{
+        let manifestDirect = %*{
           "task_id": "task-test-sub-aud-sec",
           "project": proj,
           "orchestrator": orchAgent,
           "author": authorAgent,
           "branch": "strand/task-test-sub-aud-sec"
         }
-        let res = notifyStrandEvent(manifest, "STRAND_SUBMITTED", noNotify = false)
+        let res = notifyStrandEvent(manifestDirect, "STRAND_SUBMITTED", noNotify = false)
         check res["dispatched"].getBool() == true
         check res["primary_mode"].getStr() == "orchestrator_direct"
         check res["primary_target"].getStr() == orchAgent
@@ -132,6 +140,30 @@ suite "Vine Strand Lifecycle Notifications & Multicast Suite":
         check audAgent in secs
         check authorAgent notin secs
         check orchAgent notin secs
+        check fakeAuditWorker notin secs
+        check crossProjAud notin secs
+
+        # Also verify elected_leader primary mode delivers secondary direct notification to active project auditor
+        discard execCmdEx("rhizo leader acquire orchestrator:" & proj & " --agent " & quoteShell(orchAgent) & " --lease 30")
+        let manifestLeader = %*{
+          "task_id": "task-test-sub-aud-leader",
+          "project": proj,
+          "orchestrator": "",
+          "created_by": "",
+          "author": authorAgent,
+          "branch": "strand/task-test-sub-aud-leader"
+        }
+        let resLeader = notifyStrandEvent(manifestLeader, "STRAND_SUBMITTED", noNotify = false)
+        check resLeader["dispatched"].getBool() == true
+        check resLeader["primary_mode"].getStr() == "elected_leader"
+        check resLeader["primary_target"].getStr() == orchAgent
+        var leaderSecs: seq[string] = @[]
+        for item in resLeader["secondary_targets"]:
+          leaderSecs.add(item.getStr())
+        check audAgent in leaderSecs
+        check authorAgent notin leaderSecs
+        check fakeAuditWorker notin leaderSecs
+        check crossProjAud notin leaderSecs
 
   test "notifyStrandEvent routes to elected_leader when direct origin is absent but leader exists":
     sandbox:

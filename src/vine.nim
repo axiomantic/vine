@@ -936,7 +936,7 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
       elif a == "--defect" and i + 1 < args.len:
         defectCodes.add(args[i+1]); inc i
       elif a.startsWith("--defect="): defectCodes.add(a[9..^1])
-      elif (a in ["--findings", "--report-file"]) and i + 1 < args.len:
+      elif a == "--findings" and i + 1 < args.len:
         let val = args[i+1]; inc i
         if fileExists(val): findingsFile = val
         elif reason.len == 0: reason = val
@@ -944,10 +944,18 @@ proc main*(customArgs: seq[string] = @[], useCustomArgs: bool = false) =
         let val = a[11..^1]
         if fileExists(val): findingsFile = val
         elif reason.len == 0: reason = val
+      elif a == "--report-file" and i + 1 < args.len:
+        let val = args[i+1]; inc i
+        if not fileExists(val):
+          stderr.writeLine("Error: --report-file path not found: " & val)
+          quit(2)
+        findingsFile = val
       elif a.startsWith("--report-file="):
         let val = a[14..^1]
-        if fileExists(val): findingsFile = val
-        elif reason.len == 0: reason = val
+        if not fileExists(val):
+          stderr.writeLine("Error: --report-file path not found: " & val)
+          quit(2)
+        findingsFile = val
       elif (a in ["--evidence", "--notes"]) and i + 1 < args.len:
         evidence = args[i+1]; inc i
       elif a.startsWith("--evidence="): evidence = a[11..^1]

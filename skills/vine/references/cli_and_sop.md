@@ -123,12 +123,12 @@ The independent **Adversarial Auditor** inspects the strand at `strand_path`:
    - **Pillar 6 (Anti-Heuristic & Non-Arbitrary Decision Logic — Overrides Pillar 3)**: Reject (`CRIT-HEURISTIC-HANDWAVE` / `CRIT-HEURISTIC-SPEC`) any diff relying on arbitrary "sufficiency" concepts or magic count/score/hop thresholds (`count >= N`, `score > X`, `hasSufficient...`), word/substring/prefix matching (`contains`, `startsWith`, static keyword lists) to classify intent or decide control flow where structural AST/type/schema/state-machine/model evaluation belongs, hardcoded canned templates, or static word-blacklist pseudo-gates.
 3. If any defect of any severity (`CRIT`, `HIGH`, `MED`, or `LOW` — including unused imports, lock bugs, edge cases, or stale comments) is found inside the strand's diff:
    ```bash
-   vine audit reject <task_id> --reason "Defect description" --auditor <auditor_agent_id> [--ticket <hex>] [--defect <tag>]
+   vine audit reject <task_id> --reason "Defect description" --auditor <auditor_agent_id> [--ticket <hex>] [--defect <tag>] [--findings|--report-file <file>]
    ```
    Worker remediates findings inside the strand through the **Delta Re-Pump Loop** and re-submits with `vine submit` (which clears inspection state).
 4. If 0 open defects of any severity (`CRIT`, `HIGH`, `MED`, or `LOW`; reserve `INFO` strictly for factual observations requiring zero code change) remain inside the strand's diff, include an **`Out-of-Scope Defects & Debt Spotted`** section (listing every real out-of-scope bug, failing test, monolith, or tech debt observed, or `None`) in the Auditor Report for the Lead Orchestrator to fix or sow via `garden plant` (never sowing pure `INFO`/cosmetic churn), continuously auto-framing (`frame_authority = "AUTONOMOUS_DEFAULT"` in autonomous mode) and draining follow-up seeds wave-by-wave (pausing only for genuinely irreversible/destructive changes, unclear product direction, or explicit operator check-ins):
    ```bash
-   vine audit approve <task_id> --auditor <auditor_agent_id> --ticket <hex> --evidence "Verified <file>:<symbol> and test <test_file>"
+   vine audit approve <task_id> --auditor <auditor_agent_id> --ticket <hex> --evidence "Verified <file>:<symbol> and test <test_file>" [--findings|--report-file <file>]
    ```
    Requires authentic delivery ticket (cannot be bypassed with `--force`) and substantive verification evidence citing changed files and symbols (minimum 20 characters; cannot be bypassed with `--force`). Stamps cryptographic `audit_token` and transitions strand to `AUDIT_RATIFIED`. The Auditor only ratifies Key 3; the Lead Orchestrator executes `vine weave` (the Auditor is NEVER a merge clerk).
 

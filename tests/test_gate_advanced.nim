@@ -1686,7 +1686,9 @@ writeFile(getEnv("VINE_EVAL_PROBE_OUT"),
       createDir(repo / "src")
       writeFile(repo / "src" / "mod.nim", "proc val*(): int = 1\n")
       writeFile(repo / "package-lock.json", """{"name": "demo", "version": "1.0.0", "lockfileVersion": 3, "packages": {"": {"name": "demo", "version": "1.0.0"}}}""" & "\n")
-      gitRun(repo, "add src/mod.nim package-lock.json")
+      writeFile(repo / "old-lock.json", """{"name": "demo", "version": "0.1.0"}""" & "\n")
+      writeFile(repo / "bin.lock", "abc\x00def")
+      gitRun(repo, "add src/mod.nim package-lock.json old-lock.json bin.lock")
       gitRun(repo, "commit -q -m \"init lockfile and mod\"")
 
       let taskId = "task-preserve-lock-" & $getCurrentProcessId()
@@ -1701,8 +1703,10 @@ writeFile(getEnv("VINE_EVAL_PROBE_OUT"),
 
       writeFile(strandPath / "src" / "mod.nim", "proc val*(): int = 2\n")
       writeFile(strandPath / "package-lock.json", """{"name": "demo", "version": "1.2.3", "lockfileVersion": 3, "packages": {"": {"name": "demo", "version": "1.2.3"}}}""" & "\n")
-      gitRun(strandPath, "add src/mod.nim package-lock.json")
-      gitRun(strandPath, "commit -q -m \"feat: bump lockfile and update mod\"")
+      writeFile(strandPath / "bin.lock", "xyz\x00uvw\x00123")
+      gitRun(strandPath, "mv old-lock.json renamed-lock.json")
+      gitRun(strandPath, "add src/mod.nim package-lock.json bin.lock renamed-lock.json")
+      gitRun(strandPath, "commit -q -m \"feat: bump lockfile, rename lock, update binary lock and mod\"")
 
       let (_, subCode) = doStrandSubmit(
         strandDirParam = strandPath,
@@ -1713,18 +1717,49 @@ writeFile(getEnv("VINE_EVAL_PROBE_OUT"),
       )
       check subCode == 0
 
-      # 1. Inspect surfaces omitted_lockfiles with version_from/version_to and summary note in diff
+      # 1. Inspect surfaces omitted_lockfiles with version_from/version_to, binary flag, and --no-renames paths
       let (inspRes, inspCode) = doStrandAuditInspect(strandDirParam = strandPath, taskIdParam = taskId)
       check inspCode == 0
       check inspRes.hasKey("omitted_lockfiles")
-      check inspRes["omitted_lockfiles"].len == 1
-      let lf = inspRes["omitted_lockfiles"][0]
-      check lf["path"].getStr() == "package-lock.json"
-      check lf["version_from"].getStr() == "1.0.0"
-      check lf["version_to"].getStr() == "1.2.3"
-      check inspRes["diff"].getStr().contains("[Omitted lockfile hunks: package-lock.json (1.0.0 -> 1.2.3")
+      var byPath = initTable[string, JsonNode]()
+      for item in inspRes["omitted_lockfiles"]:
+        byPath[item["path"].getStr()] = item
+      check byPath.hasKey("package-lock.json")
+      check byPath["package-lock.json"]["version_from"].getStr() == "1.0.0"
+      check byPath["package-lock.json"]["version_to"].getStr() == "1.2.3"
+      check byPath.hasKey("bin.lock")
+      check byPath["bin.lock"]["binary"].getBool() == true
+      check not byPath["bin.lock"].hasKey("additions")
+      check byPath.hasKey("old-lock.json")
+      check byPath.hasKey("renamed-lock.json")
+      check inspRes["diff"].getStr().contains("[Omitted lockfile hunks:")
+      check inspRes["diff"].getStr().contains("package-lock.json (1.0.0 -> 1.2.3")
+      check inspRes["diff"].getStr().contains("bin.lock (binary)")
 
-      # 2. Pre-written audit-round-1.md is preserved on reject (locally and in Redis)
+      # 2. Missing --report-file fails closed with exit 2 on both reject and approve
+      let missingReport = reportDir / "does-not-exist.md"
+      let cliMissingRej = runVineInProcess([
+        "audit", "reject", taskId,
+        "--dir", strandPath,
+        "--auditor", "vine-auditor-preserve",
+        "--report-file", missingReport,
+        "--no-notify"
+      ])
+      check cliMissingRej.code == 2
+      check cliMissingRej.errStr.contains("--report-file path not found")
+
+      let cliMissingApp = runVineInProcess([
+        "audit", "approve", taskId,
+        "--dir", strandPath,
+        "--auditor", "vine-auditor-preserve",
+        "--evidence", "Verified src/mod.nim:val and package-lock.json bump.",
+        "--report-file=" & missingReport,
+        "--no-notify"
+      ])
+      check cliMissingApp.code == 2
+      check cliMissingApp.errStr.contains("--report-file path not found")
+
+      # 3. Pre-written audit-round-1.md is preserved on reject (locally and in Redis)
       createDir(reportDir)
       let customRejBody = "# Custom Auditor Notes Round 1\n\nFound missing check in mod.nim."
       writeFile(reportDir / "audit-round-1.md", customRejBody & "\n")
