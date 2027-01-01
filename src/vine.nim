@@ -7,7 +7,7 @@ import strand, gate, weave, guide, config, update, notify, crypto, redis_client,
 when defined(inProcessTest):
   template quit(code: int = 0) = testQuit(code)
 
-const Version* = "0.2.44"
+const Version* = "0.2.45"
 
 proc appendCsvOption(dest: var seq[string], raw: string) =
   for part in raw.split(','):

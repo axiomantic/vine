@@ -7,8 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.45] - 2027-01-01
+
 ### Changed
 - Make Out-of-Scope Auto-Drain rule priority-tiered across Key3AuditRubric, Vine Guide v1.11, AGENTS.md, skills, and docs (keep Key 3 strict on in-diff CRIT/HIGH/MED/LOW defects, always sow real out-of-scope debt with --sunlight, auto-drain blazing/high/medium and north-star seeds wave-by-wave, and keep sunlight=low as SOWN backlog unless intersecting active work or higher-priority goals are complete).
+- **Version Bump (`package.json`, `src/vine.nim`, `vine.nimble`)**: Bumped version to 0.2.45.
 
 ## [0.2.44] - 2026-12-31
 
@@ -643,7 +646,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `braid guide install|check|uninstall`: Embeds the standard Braid Coordination Guide directly into repository `AGENTS.md` files.
 - **NPM Multi-Architecture Packaging**: Published as `@axiomantic/braid` on npm with cross-platform native binary wrappers for macOS, Linux, and Windows.
 
-[Unreleased]: https://github.com/axiomantic/vine/compare/v0.2.44...HEAD
+[Unreleased]: https://github.com/axiomantic/vine/compare/v0.2.45...HEAD
+[0.2.45]: https://github.com/axiomantic/vine/compare/v0.2.44...v0.2.45
 [0.2.44]: https://github.com/axiomantic/vine/compare/v0.2.43...v0.2.44
 [0.2.43]: https://github.com/axiomantic/vine/compare/v0.2.42...v0.2.43
 [0.2.42]: https://github.com/axiomantic/vine/compare/v0.2.41...v0.2.42
