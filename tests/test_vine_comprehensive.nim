@@ -112,8 +112,8 @@ suite "Vine Comprehensive In-Process Verification Suite":
     check r2.outStr.contains("Created")
     check fileExists(target)
     let content = readFile(target)
-    check GuideVersion == "v1.10"
-    check content.contains("<!-- BEGIN VINE GUIDE [v1.10] -->")
+    check GuideVersion == "v1.11"
+    check content.contains("<!-- BEGIN VINE GUIDE [v1.11] -->")
     check content.contains("<!-- END VINE GUIDE -->")
     check content.contains("Vine Workspace & Strand Coordination Guide")
     check content.contains("skills/vine/SKILL.md")

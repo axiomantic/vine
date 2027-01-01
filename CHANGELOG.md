@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Make Out-of-Scope Auto-Drain rule priority-tiered across Key3AuditRubric, Vine Guide v1.11, AGENTS.md, skills, and docs (keep Key 3 strict on in-diff CRIT/HIGH/MED/LOW defects, always sow real out-of-scope debt with --sunlight, auto-drain blazing/high/medium and north-star seeds wave-by-wave, and keep sunlight=low as SOWN backlog unless intersecting active work or higher-priority goals are complete).
+
 ## [0.2.44] - 2026-12-31
 
 ### Fixed

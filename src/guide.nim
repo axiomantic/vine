@@ -5,13 +5,13 @@
 import std/[os, strutils]
 
 const
-  GuideVersion* = "v1.10"
+  GuideVersion* = "v1.11"
   BeginMarker* = "<!-- BEGIN VINE GUIDE [" & GuideVersion & "] -->"
   EndMarker* = "<!-- END VINE GUIDE -->"
   MarkerPrefix* = "<!-- BEGIN VINE GUIDE"
 
 const CanonicalGuideContent* = """
-<!-- BEGIN VINE GUIDE [v1.10] -->
+<!-- BEGIN VINE GUIDE [v1.11] -->
 <!-- DO NOT EDIT DIRECTLY: Managed by `vine guide install` -->
 
 ## Vine Workspace & Strand Coordination Guide
@@ -34,7 +34,7 @@ Never declare a task complete or weave into trunk without passing all three keys
 2. **Key 2 (Semantic & Changelog)**: Live build/test suite and changelog verification (`vine gate` / `vine submit`); supports `--own`, `--seal`, and Two-Phase Red-Before-Green `--skeleton` on `epic/*`.
 3. **Key 3 (Independent Adversarial Audit)**: The worker is NEVER the auditor (`vine submit` hands off). An independent auditor MUST run `vine audit inspect [<task_id>] [--since-last-reject]` before `vine audit approve --auditor <id> --ticket <hex> --evidence "<file:symbol>"` or `vine audit reject --reason "<defect>"` (`--force` is banned on `approve`; `--weave` is rejected on `audit`).
 * **Weave & Prune**: Only the Lead Orchestrator executes `vine weave` after Key 3 ratification (fast-forwarding `epic/*` in-place or enforcing Epic-to-Main integration on trunk, updating only top-level `status = "WOVEN"` and `updated_at` in matching `.garden/seeds/<id>.toml` while preserving `framing_status`, `frame_authority`, `frame_ref`, and `frame_packet` byte-for-byte, and pruning the strand).
-* **Out-of-Scope Auto-Drain**: On Key 3 completion, the Lead Orchestrator fixes or sows every real out-of-scope defect/debt via `garden plant` (never pure `INFO`/cosmetic churn), continuously auto-framing (`frame_authority = "AUTONOMOUS_DEFAULT"` in autonomous mode) and draining follow-up seeds wave-by-wave (pausing only for genuinely irreversible/destructive changes, unclear product direction, or explicit operator check-ins).
+* **Out-of-Scope Auto-Drain (Priority-Tiered)**: On Key 3 completion, the Lead Orchestrator fixes or sows every real out-of-scope bug, failing test, doc drift, monolith, V1/V2 coexistence, or tech debt via `garden plant` with appropriate `--sunlight` (`blazing` | `high` | `medium` | `low`; never pure `INFO`/cosmetic churn). Auto-frame (`frame_authority = "AUTONOMOUS_DEFAULT"` in autonomous mode) and immediately auto-drain `blazing`, `high`, `medium`, and north-star-relevant follow-up seeds wave-by-wave (pausing only for genuinely irreversible/destructive changes, unclear product direction, or explicit operator check-ins); keep `sunlight = "low"` out-of-scope debt tracked as `SOWN` backlog and do NOT auto-drain it ahead of higher-priority capability or north-star goals unless it directly intersects a file or subsystem touched in an active strand, all higher-priority north-star goals and optimizations are complete, or the operator explicitly asks for a hygiene sweep.
 <!-- END VINE GUIDE -->"""
 
 type GuideStatus* = enum
