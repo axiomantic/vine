@@ -3,9 +3,9 @@ title = "Make Out-of-Scope Auto-Drain rule priority-tiered (sow low debt, auto-d
 season = "hardening"
 sunlight = "high"
 tags = ["vine", "docs", "rubric", "auto-drain"]
-status = "SOWN"
+status = "WOVEN"
 created_at = "2027-01-01T00:34:06Z"
-updated_at = "2027-01-01T00:34:06Z"
+updated_at = "2027-01-01T00:43:49Z"
 framing_status = "FRAMED"
 frame_authority = "AUTONOMOUS_DEFAULT"
 frame_packet = "Target: src/gate.nim, src/guide.nim, AGENTS.md, skills/vine/SKILL.md, SKILL.md, skills/vine/references/cli_and_sop.md, docs/two_key_gate.md, tests/test_vine_comprehensive.nim, CHANGELOG.md. Problem: current Auto-Drain wording requires draining every out-of-scope follow-up seed wave-by-wave until empty regardless of priority, causing sunlight=low hygiene cascades to starve north-star work. Seam: update Key3AuditRubric, GuideVersion v1.11, AGENTS.md, root/skills SKILL.md, cli_and_sop.md, and docs/two_key_gate.md to keep Key 3 strict on in-diff CRIT/HIGH/MED/LOW defects, always sow real out-of-scope debt with --sunlight, auto-drain blazing/high/medium and north-star seeds wave-by-wave, and defer sunlight=low as SOWN backlog unless intersecting an active strand or higher-priority goals are complete (or explicit operator hygiene sweep). Break-It check: rg -n -i 'until empty|never park' returns 0 matches, diff -u SKILL.md skills/vine/SKILL.md is empty, and just test passes (7 suites, 109 OK, 0 failures)."
